@@ -42,6 +42,9 @@ pub struct Completion {
     pub filter_text: String,
     /// The server's ranking: completions sort by this, smallest first.
     pub sort_text: String,
+    /// The item as the server sent it. The server is asked about it again
+    /// when it is accepted, for edits that go with it such as an import.
+    pub source: serde_json::Value,
 }
 
 /// The completions on offer while a word is being typed.
@@ -67,6 +70,10 @@ pub struct CompletionView {
 
 /// Rows the completion menu shows at once.
 const MENU_ROWS: usize = 8;
+/// How long the pointer rests on a name before its documentation is asked for.
+const HOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+/// How much of a hover text is shown.
+const MAX_HOVER_LINES: usize = 24;
 
 fn is_identifier_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
@@ -215,11 +222,192 @@ impl Editor {
         let Some(menu) = self.completions.take() else {
             return;
         };
-        let text = menu.items[menu.fitting[menu.selected]].insert_text.clone();
+        let item = &menu.items[menu.fitting[menu.selected]];
         let cursor = self.cursor();
         self.buffer.break_undo_group();
-        self.edit(menu.anchor..cursor, &text, cx);
+        self.edit(menu.anchor..cursor, &item.insert_text, cx);
         self.buffer.break_undo_group();
+        if !item.source.is_null() {
+            cx.emit(EditorEvent::CompletionAccepted(item.source.clone()));
+        }
+    }
+
+    /// Applies several edits at once, as one undo step. The ranges are in
+    /// terms of the text as it is now and must not overlap. The cursor stays
+    /// on the text it was on.
+    pub fn apply_edits(&mut self, mut edits: Vec<(Range<usize>, String)>, cx: &mut Context<Self>) {
+        edits.retain(|(range, text)| self.buffer.slice(range.clone()) != *text);
+        edits.sort_by_key(|(range, _)| (range.start, range.end));
+        let (Some(first), Some(last)) = (edits.first(), edits.last()) else {
+            return;
+        };
+        // One replacement from the first edit to the last, with the text
+        // between the edits carried over.
+        let span = first.0.start..last.0.end;
+        let mut text = String::new();
+        let mut copied_to = span.start;
+        let cursor = self.cursor();
+        let mut new_cursor = cursor;
+        for (range, replacement) in &edits {
+            text.push_str(&self.buffer.slice(copied_to..range.start));
+            if range.end <= cursor {
+                new_cursor = new_cursor + replacement.len() - range.len();
+            } else if range.start < cursor {
+                // The cursor was inside what this edit replaces.
+                new_cursor = span.start + text.len() + replacement.len().min(cursor - range.start);
+            }
+            text.push_str(replacement);
+            copied_to = range.end;
+        }
+        self.buffer.break_undo_group();
+        self.buffer.replace(span.clone(), &text);
+        self.buffer.break_undo_group();
+        self.rebase_highlights(&span, text.len());
+        self.completions = None;
+        self.hover = None;
+        self.marked_range = None;
+        self.goal_column = None;
+        // Where the cursor was inside replaced text, the arithmetic above can
+        // land in the middle of a character.
+        let position = self.buffer.offset_to_position(new_cursor.min(self.buffer.len()));
+        let line = self.buffer.line(position.line);
+        let mut column = position.column.min(line.len());
+        while !line.is_char_boundary(column) {
+            column -= 1;
+        }
+        let new_cursor = self.buffer.line_start(position.line) + column;
+        self.selected_range = new_cursor..new_cursor;
+        self.selection_reversed = false;
+        cx.notify();
+    }
+
+    /// Where a suggestion for the rest of the line could go: the cursor, if
+    /// it stands alone at the end of a line of a file.
+    pub fn suggestion_point(&self) -> Option<usize> {
+        let cursor = self.cursor();
+        let position = self.buffer.offset_to_position(cursor);
+        let at_line_end = self.buffer.line(position.line)[position.column..].trim().is_empty();
+        let free = self.selected_range.is_empty() && self.completions.is_none() && self.marked_range.is_none();
+        (self.mode == Mode::Code && at_line_end && free).then_some(cursor)
+    }
+
+    /// Offers `text` as the rest of the line at `offset`, in dim letters
+    /// that Tab makes real. Dropped if the cursor is no longer there.
+    pub fn show_suggestion(&mut self, offset: usize, text: &str, cx: &mut Context<Self>) {
+        if self.suggestion_point() == Some(offset) && !text.is_empty() {
+            self.suggestion = Some((offset, text.replace('\t', "    ").into()));
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn suggestion_text(&self) -> Option<String> {
+        self.suggestion.as_ref().map(|(_, text)| text.to_string())
+    }
+
+    /// Tab on a suggestion: puts it into the file. Returns `false` if there
+    /// is none to take.
+    pub(super) fn accept_suggestion(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((offset, text)) = self.suggestion.take() else {
+            return false;
+        };
+        if offset != self.cursor() {
+            return false;
+        }
+        self.buffer.break_undo_group();
+        self.edit(offset..offset, &text, cx);
+        self.buffer.break_undo_group();
+        true
+    }
+
+    pub(super) fn close_suggestion(&mut self, cx: &mut Context<Self>) -> bool {
+        let was_shown = self.suggestion.take().is_some();
+        if was_shown {
+            cx.notify();
+        }
+        was_shown
+    }
+
+    /// The pointer moved over the editor with no button down: whatever
+    /// documentation is showing goes away, and if the pointer now rests on a
+    /// name, documentation for that is asked for.
+    pub(super) fn pointer_moved(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.mode != Mode::Code || self.buffer.language_name().is_none() {
+            return;
+        }
+        if self.hover.take().is_some() {
+            cx.notify();
+        }
+        self.hover_timer = None;
+        let inside = self
+            .layout
+            .as_ref()
+            .is_some_and(|layout| layout.bounds.contains(&position));
+        if !inside {
+            return;
+        }
+        self.hover_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HOVER_DELAY).await;
+            this.update(cx, |this, cx| {
+                this.hover_timer = None;
+                let offset = this.offset_for_point(position);
+                let on_name = this
+                    .buffer
+                    .slice(offset..this.buffer.next_boundary(offset))
+                    .chars()
+                    .next()
+                    .is_some_and(is_identifier_char);
+                if on_name {
+                    cx.emit(EditorEvent::HoverRequested(offset));
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Shows documentation for the name at `offset`.
+    pub fn show_hover(&mut self, offset: usize, text: &str, cx: &mut Context<Self>) {
+        let mut lines: Vec<&str> = text.trim().lines().take(MAX_HOVER_LINES + 1).collect();
+        if lines.is_empty() {
+            return;
+        }
+        if lines.len() > MAX_HOVER_LINES {
+            lines[MAX_HOVER_LINES] = "…";
+        }
+        // Tabs have no width of their own in the pop-up's text.
+        let text = lines.join("\n").replace('\t', "    ");
+        self.hover = Some((offset.min(self.buffer.len()), text.into()));
+        cx.notify();
+    }
+
+    pub(super) fn close_hover(&mut self, cx: &mut Context<Self>) -> bool {
+        self.hover_timer = None;
+        let was_open = self.hover.take().is_some();
+        if was_open {
+            cx.notify();
+        }
+        was_open
+    }
+
+    /// The documentation pop-up: its text, and the window position just
+    /// under the name it is about.
+    pub fn hover_view(&self) -> Option<(Point<Pixels>, SharedString)> {
+        let (offset, text) = self.hover.as_ref()?;
+        Some((self.point_below(*offset)?, text.clone()))
+    }
+
+    /// The window position just under the character at `offset`, by where
+    /// the last frame drew the text. `None` if that line is not on screen.
+    fn point_below(&self, offset: usize) -> Option<Point<Pixels>> {
+        let layout = self.layout.as_ref()?;
+        let position = self.row_position(offset);
+        let shaped = layout.lines.get(position.line.checked_sub(layout.first_line)?)?;
+        let row = self.buffer.slice(self.rows().range(&self.buffer, position.line));
+        let column = display::to_display_column(&row, position.column);
+        Some(point(
+            layout.text_origin.x + shaped.x_for_index(column),
+            layout.text_origin.y + layout.line_height * (position.line + 1) as f32,
+        ))
     }
 
     /// Keeps the menu in step with a character that was just typed, or asks
@@ -251,6 +439,11 @@ impl Editor {
         self.completions.is_some()
     }
 
+    #[cfg(test)]
+    pub fn has_hover(&self) -> bool {
+        self.hover.is_some()
+    }
+
     /// The labels on offer, best first.
     #[cfg(test)]
     pub fn completion_labels(&self) -> Vec<String> {
@@ -268,14 +461,7 @@ impl Editor {
     /// The completion menu, placed by where the last frame drew the text.
     pub fn completion_view(&self) -> Option<CompletionView> {
         let menu = self.completions.as_ref()?;
-        let layout = self.layout.as_ref()?;
-        let position = self.buffer.offset_to_position(menu.anchor);
-        let shaped = layout.lines.get(position.line.checked_sub(layout.first_line)?)?;
-        let column = display::to_display_column(&self.buffer.line(position.line), position.column);
-        let origin = point(
-            layout.text_origin.x + shaped.x_for_index(column),
-            layout.text_origin.y + layout.line_height * (position.line + 1) as f32,
-        );
+        let origin = self.point_below(menu.anchor)?;
         // The rows on show slide so that the selected one is among them.
         let first = (menu.selected + 1).saturating_sub(MENU_ROWS);
         let rows = menu.fitting[first..]
@@ -307,6 +493,7 @@ mod tests {
             insert_text: label.to_string(),
             filter_text: label.to_lowercase(),
             sort_text: sort_text.to_string(),
+            source: serde_json::Value::Null,
         }
     }
 
@@ -382,6 +569,93 @@ mod tests {
             editor.show_completions(8, vec![completion("value", "a")], cx);
             assert!(editor.completions.is_none());
         });
+    }
+
+    #[gpui::test]
+    fn several_edits_land_as_one_step_and_the_cursor_keeps_its_place(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| Editor::new(Buffer::from_text("fn  main( ) {\n  let x=1;\n}\n"), cx));
+        let editor = window.root(cx).unwrap();
+        editor.update(cx, |editor, cx| {
+            // The cursor is on the "x" of the second line.
+            editor.go_to(2, 7, cx);
+            editor.apply_edits(
+                vec![
+                    (21..22, " = ".to_string()),
+                    (2..3, String::new()),
+                    (9..10, String::new()),
+                    (14..16, "    ".to_string()),
+                    // An edit that changes nothing is no edit.
+                    (0..2, "fn".to_string()),
+                ],
+                cx,
+            );
+            assert_eq!(editor.text(), "fn main() {\n    let x = 1;\n}\n");
+            assert_eq!(editor.cursor_line_and_column(), (2, 9));
+            assert_eq!(&editor.text()[editor.cursor()..editor.cursor() + 1], "x");
+            // One undo takes all of it back.
+            editor.undo(cx);
+            assert_eq!(editor.text(), "fn  main( ) {\n  let x=1;\n}\n");
+            editor.apply_edits(Vec::new(), cx);
+            assert_eq!(editor.text(), "fn  main( ) {\n  let x=1;\n}\n");
+        });
+    }
+
+    #[gpui::test]
+    fn documentation_shows_under_the_name_and_goes_when_the_cursor_moves(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let mut buffer = Buffer::new_file(Path::new("a.rs"));
+        buffer.replace(0..0, "fn main() {\n    helper();\n}\n");
+        let window = cx.add_window(|window, cx| {
+            let editor = Editor::new(buffer, cx);
+            window.focus(&editor.focus_handle);
+            editor
+        });
+        let editor = window.root(cx).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        editor.update(&mut cx, |editor, cx| {
+            assert!(editor.hover_view().is_none());
+            editor.show_hover(16, "fn helper()\n\tDoes the work.\n", cx);
+            let (_, text) = editor.hover_view().unwrap();
+            assert_eq!(text, "fn helper()\n    Does the work.");
+            // Nothing to show is not shown.
+            editor.show_hover(16, "  \n", cx);
+            assert!(editor.hover_view().is_some());
+        });
+        cx.simulate_keystrokes("right");
+        editor.read_with(&cx, |editor, _| assert!(editor.hover_view().is_none()));
+
+        // A long text is cut off.
+        editor.update(&mut cx, |editor, cx| {
+            editor.show_hover(16, &"line\n".repeat(100), cx);
+            let (_, text) = editor.hover_view().unwrap();
+            assert_eq!(text.lines().count(), MAX_HOVER_LINES + 1);
+            assert!(text.ends_with("…"));
+        });
+        // Escape closes it without doing anything else.
+        cx.simulate_keystrokes("escape");
+        editor.read_with(&cx, |editor, _| assert!(editor.hover_view().is_none()));
+
+        // The pointer resting on a name asks for its documentation.
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let asked = asked.clone();
+            cx.subscribe(&editor, move |_, event, _| {
+                if let EditorEvent::HoverRequested(offset) = event {
+                    asked.borrow_mut().push(*offset);
+                }
+            })
+            .detach();
+        });
+        let over_helper = editor.read_with(&cx, |editor, _| {
+            let below = editor.point_below(18).unwrap();
+            point(below.x, below.y - px(5.))
+        });
+        cx.simulate_mouse_move(over_helper, None, gpui::Modifiers::default());
+        cx.executor().advance_clock(HOVER_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(asked.borrow().len(), 1);
+        assert!((16..22).contains(&asked.borrow()[0]), "{:?}", asked.borrow());
     }
 
     #[gpui::test]

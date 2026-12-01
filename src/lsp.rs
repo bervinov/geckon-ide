@@ -342,16 +342,72 @@ pub fn initialize_params(folder: &Path) -> Value {
                 "synchronization": {"didSave": true},
                 "publishDiagnostics": {},
                 "definition": {},
+                "hover": {"contentFormat": ["plaintext", "markdown"]},
+                "formatting": {},
+                "rename": {},
                 "completion": {
                     "completionItem": {
                         "snippetSupport": false,
-                        "insertReplaceSupport": false
+                        "insertReplaceSupport": false,
+                        // Edits that go with a completion, such as an import,
+                        // are asked for when it is accepted.
+                        "resolveSupport": {"properties": ["additionalTextEdits"]}
                     }
                 }
             },
             "workspace": {"workspaceFolders": true, "configuration": true}
         }
     })
+}
+
+/// The text of a hover answer, whose `contents` is a string, an object with
+/// a `value`, or a list of either. Markdown code fences are dropped, since
+/// the pop-up shows plain text.
+pub fn hover_text(contents: &Value) -> String {
+    let parts: Vec<&str> = match contents {
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part.as_str().or(part["value"].as_str()))
+            .collect(),
+        other => other.as_str().or(other["value"].as_str()).into_iter().collect(),
+    };
+    let text = parts.join("\n\n");
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("```"))
+        .collect();
+    lines.join("\n").trim().to_string()
+}
+
+/// The edits in a server's list of `TextEdit`s, as byte ranges of `buffer`
+/// and the text to put there.
+pub fn text_edits(encoding: Encoding, buffer: &Buffer, edits: &Value) -> Vec<(std::ops::Range<usize>, String)> {
+    edits
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|edit| {
+            let start = encoding.offset(buffer, &edit["range"]["start"]);
+            let end = encoding.offset(buffer, &edit["range"]["end"]);
+            (start..end.max(start), edit["newText"].as_str().unwrap_or_default().to_string())
+        })
+        .collect()
+}
+
+/// The files a `WorkspaceEdit` changes, each with its list of `TextEdit`s.
+/// Servers send either a map from address to edits or a list of documents.
+pub fn workspace_edits(edit: &Value) -> Vec<(PathBuf, Value)> {
+    let mut files = Vec::new();
+    if let Some(changes) = edit["changes"].as_object() {
+        for (uri, edits) in changes {
+            files.extend(uri_to_path(uri).map(|path| (path, edits.clone())));
+        }
+    }
+    for change in edit["documentChanges"].as_array().into_iter().flatten() {
+        let path = change["textDocument"]["uri"].as_str().and_then(uri_to_path);
+        files.extend(path.map(|path| (path, change["edits"].clone())));
+    }
+    files
 }
 
 /// The plain text of a completion that was written as a snippet: tab stops
@@ -515,6 +571,33 @@ mod tests {
         assert_eq!(snippet_text("cost: \\$5"), "cost: $5");
         assert_eq!(snippet_text("${1|one,two|}"), "");
         assert_eq!(snippet_text("plain"), "plain");
+    }
+
+    #[test]
+    fn hover_answers_come_in_several_shapes() {
+        assert_eq!(hover_text(&json!("plain text")), "plain text");
+        assert_eq!(hover_text(&json!({"kind": "markdown", "value": "```rust\nfn helper()\n```\n\nDoes the work."})), "fn helper()\n\nDoes the work.");
+        assert_eq!(hover_text(&json!([{"language": "go", "value": "func helper()"}, "Notes."])), "func helper()\n\nNotes.");
+        assert_eq!(hover_text(&Value::Null), "");
+    }
+
+    #[test]
+    fn edits_from_a_server_become_ranges_of_the_buffer() {
+        let buffer = Buffer::from_text("let é = 1;\nlet b = 2;\n");
+        let edits = json!([
+            {"range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}}, "newText": "a"},
+            {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 0}}, "newText": "// two\n"},
+        ]);
+        assert_eq!(
+            text_edits(Encoding::Utf16, &buffer, &edits),
+            [(4..6, "a".to_string()), (12..12, "// two\n".to_string())]
+        );
+        assert_eq!(text_edits(Encoding::Utf8, &buffer, &Value::Null), []);
+
+        let by_map = json!({"changes": {"file:///a.rs": [{"newText": "x"}]}});
+        let by_list = json!({"documentChanges": [{"textDocument": {"uri": "file:///b.rs", "version": 3}, "edits": []}]});
+        assert_eq!(workspace_edits(&by_map), [(PathBuf::from("/a.rs"), json!([{"newText": "x"}]))]);
+        assert_eq!(workspace_edits(&by_list), [(PathBuf::from("/b.rs"), json!([]))]);
     }
 
     #[test]

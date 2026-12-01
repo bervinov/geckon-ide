@@ -21,13 +21,17 @@ use gpui::{
 
 mod commands;
 mod intel;
+mod rows;
 
 pub use intel::{Completion, Diagnostic, Severity};
 
-use crate::buffer::Buffer;
+use rows::Rows;
+
+use crate::buffer::{Buffer, Position};
 use crate::display;
 use crate::edits::rebase;
 use crate::git::{self, LineChange};
+use crate::settings::Settings;
 use crate::syntax::Token;
 
 const BACKGROUND: u32 = 0x1e1f22;
@@ -62,8 +66,7 @@ const SCROLLBAR_INSET: f32 = 2.;
 /// The thumb never gets shorter than this, so it can always be grabbed.
 const SCROLLBAR_MIN_THUMB: f32 = 28.;
 
-const FONT_FAMILY: &str = "Menlo";
-const FONT_SIZE: f32 = 13.;
+/// The line height assumed before the first frame has measured the real one.
 const LINE_HEIGHT: f32 = 20.;
 
 actions!(
@@ -119,6 +122,8 @@ actions!(
         NextProblem,
         PreviousProblem,
         ShowCompletions,
+        ShowHover,
+        FormatDocument,
     ]
 );
 
@@ -180,6 +185,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f8", NextProblem, context),
         KeyBinding::new("shift-f8", PreviousProblem, context),
         KeyBinding::new("ctrl-space", ShowCompletions, context),
+        KeyBinding::new("cmd-i", ShowHover, context),
+        KeyBinding::new("alt-shift-f", FormatDocument, context),
     ]);
 }
 
@@ -213,6 +220,13 @@ pub enum EditorEvent {
     CompletionRequested,
     /// The user wants to see where the name at the cursor is defined.
     DefinitionRequested,
+    /// Documentation is wanted for the name at this offset.
+    HoverRequested(usize),
+    /// A completion was put into the file; this is the item as the language
+    /// server sent it.
+    CompletionAccepted(serde_json::Value),
+    /// The file should be laid out by its formatter.
+    FormatRequested,
 }
 
 enum Motion {
@@ -230,13 +244,20 @@ enum Motion {
 
 /// What the last frame drew, kept for mouse hit-testing and input-method queries.
 struct Layout {
-    /// Window position of line 0, column 0, with the scroll offset applied.
+    /// Window position of row 0, column 0, with the scroll offset applied.
     text_origin: Point<Pixels>,
     line_height: Pixels,
+    /// How the text was split into rows, and the version of the text that
+    /// split was made for.
+    rows: Rows,
+    version: u64,
+    /// The first row drawn.
     first_line: usize,
-    /// Shaped text of the visible lines, starting at `first_line`.
+    /// Shaped text of the visible rows, starting at `first_line`.
     lines: Vec<ShapedLine>,
     scrollbars: Vec<Scrollbar>,
+    /// The part of the window the editor was drawn in.
+    bounds: Bounds<Pixels>,
 }
 
 /// One scrollbar as it was drawn.
@@ -401,6 +422,13 @@ pub struct Editor {
     /// Problems a language server found, in text order.
     diagnostics: Vec<Diagnostic>,
     completions: Option<intel::CompletionMenu>,
+    /// Documentation on show: where the name it is about starts, and the text.
+    hover: Option<(usize, SharedString)>,
+    /// Counts down to asking for documentation once the pointer has come to rest.
+    hover_timer: Option<gpui::Task<()>>,
+    /// How the line could go on, as suggested by the AI: the offset it
+    /// belongs at, which is the cursor, and the text.
+    suggestion: Option<(usize, SharedString)>,
     /// The file as of the last commit, if it is in a git repository.
     git_base: Option<String>,
     /// The lines that differ from `git_base`, in order, and the version of
@@ -437,6 +465,9 @@ impl Editor {
             auto_closers: Vec::new(),
             diagnostics: Vec::new(),
             completions: None,
+            hover: None,
+            hover_timer: None,
+            suggestion: None,
             git_base: None,
             line_changes: Vec::new(),
             line_changes_version: None,
@@ -734,6 +765,8 @@ impl Editor {
     fn after_cursor_move(&mut self, cx: &mut Context<Self>) {
         self.auto_closers.clear();
         self.completions = None;
+        self.hover = None;
+        self.suggestion = None;
         self.goal_column = None;
         self.autoscroll = true;
         self.buffer.break_undo_group();
@@ -775,14 +808,38 @@ impl Editor {
         self.goal_column = goal_column;
     }
 
-    /// Offset one line above or below the cursor, and the visual column to keep.
+    /// How the last frame split the text into rows, if the text is still the
+    /// one it drew; otherwise one row per line, which is right for every
+    /// editor that does not wrap and close enough for one frame in those
+    /// that do.
+    fn rows(&self) -> &Rows {
+        const LINES: Rows = Rows::Lines;
+        match &self.layout {
+            Some(layout) if layout.version == self.buffer.version() => &layout.rows,
+            _ => &LINES,
+        }
+    }
+
+    /// The row an offset is shown in and its byte column in that row.
+    fn row_position(&self, offset: usize) -> Position {
+        let rows = self.rows();
+        let line = rows.row_of(&self.buffer, offset);
+        Position {
+            line,
+            column: offset - rows.range(&self.buffer, line).start,
+        }
+    }
+
+    /// Offset one row above or below the cursor, and the visual column to keep.
     fn vertical_target(&self, down: bool) -> (usize, usize) {
-        let position = self.buffer.offset_to_position(self.cursor());
-        let goal = self.goal_column.unwrap_or_else(|| {
-            display::to_visual_column(&self.buffer.line(position.line), position.column)
-        });
-        let line = if down {
-            if position.line + 1 >= self.buffer.line_count() {
+        let rows = self.rows();
+        let row_text = |row: usize| self.buffer.slice(rows.range(&self.buffer, row));
+        let position = self.row_position(self.cursor());
+        let goal = self
+            .goal_column
+            .unwrap_or_else(|| display::to_visual_column(&row_text(position.line), position.column));
+        let row = if down {
+            if position.line + 1 >= rows.count(&self.buffer) {
                 return (self.buffer.len(), goal);
             }
             position.line + 1
@@ -792,8 +849,14 @@ impl Editor {
             }
             position.line - 1
         };
-        let column = display::from_visual_column(&self.buffer.line(line), goal);
-        (self.buffer.line_start(line) + column, goal)
+        let text = row_text(row);
+        let mut column = display::from_visual_column(&text, goal);
+        // The end of a wrapped row is where the next one starts, and the
+        // cursor would show there; stay on this row instead.
+        if column == text.len() && !rows.ends_line(row) {
+            column = text.char_indices().next_back().map_or(0, |(index, _)| index);
+        }
+        (rows.range(&self.buffer, row).start + column, goal)
     }
 
     /// Replaces `range` with `text` and puts the cursor after the new text.
@@ -808,6 +871,13 @@ impl Editor {
         };
         // Whoever wants the completion menu to outlive an edit puts it back.
         self.completions = None;
+        self.hover = None;
+        // A suggestion survives the typing of its own first letters.
+        self.suggestion = self.suggestion.take().and_then(|(offset, suggested)| {
+            let rest = suggested.strip_prefix(text)?;
+            let typed_it = range == (offset..offset) && !text.is_empty() && !rest.is_empty();
+            typed_it.then(|| (offset + text.len(), rest.to_string().into()))
+        });
         self.buffer.replace(range.clone(), text);
         self.rebase_highlights(&range, text.len());
         let cursor = range.start + text.len();
@@ -878,6 +948,9 @@ impl Editor {
         if self.has_completions() {
             return self.close_completions(cx);
         }
+        if self.close_hover(cx) || self.close_suggestion(cx) {
+            return;
+        }
         match self.mode {
             // Escape in a file is for whoever shows it, e.g. to close a search bar.
             Mode::Code => {
@@ -916,6 +989,9 @@ impl Editor {
     fn indent(&mut self, cx: &mut Context<Self>) {
         if self.has_completions() {
             return self.accept_completion(cx);
+        }
+        if self.accept_suggestion(cx) {
+            return;
         }
         if self.mode == Mode::Line {
             cx.emit(EditorEvent::Tab);
@@ -962,7 +1038,7 @@ impl Editor {
         }
     }
 
-    fn undo(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
         if let Some(cursor) = self.buffer.undo() {
             self.restore_cursor(cursor, cx);
         }
@@ -1037,6 +1113,9 @@ impl Editor {
     /// goes on when the pointer leaves it.
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if !self.is_selecting && self.scroll_drag.is_none() {
+            if event.pressed_button.is_none() {
+                self.pointer_moved(event.position, cx);
+            }
             return;
         }
         if event.pressed_button != Some(MouseButton::Left) {
@@ -1077,6 +1156,7 @@ impl Editor {
             .layout
             .as_ref()
             .map_or(px(LINE_HEIGHT), |layout| layout.line_height);
+        self.hover = None;
         let delta = self.scroll_lock.filter(
             event.delta.pixel_delta(line_height),
             matches!(event.touch_phase, TouchPhase::Started),
@@ -1098,18 +1178,20 @@ impl Editor {
             return 0;
         }
         let line = row as usize;
-        if line >= self.buffer.line_count() {
+        let rows = self.rows();
+        if line >= rows.count(&self.buffer) {
             return self.buffer.len();
         }
+        let range = rows.range(&self.buffer, line);
         let column = line
             .checked_sub(layout.first_line)
             .and_then(|index| layout.lines.get(index))
             .map_or(0, |shaped| {
                 let display_column =
                     shaped.closest_index_for_x(position.x - layout.text_origin.x);
-                display::from_display_column(&self.buffer.line(line), display_column)
+                display::from_display_column(&self.buffer.slice(range.clone()), display_column)
             });
-        self.buffer.line_start(line) + column
+        range.start + column
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -1235,14 +1317,15 @@ impl EntityInputHandler for Editor {
     ) -> Option<Bounds<Pixels>> {
         let layout = self.layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
-        let position = self.buffer.offset_to_position(range.start);
+        let position = self.row_position(range.start);
         let shaped = layout
             .lines
             .get(position.line.checked_sub(layout.first_line)?)?;
-        let text = self.buffer.line(position.line);
+        let row = self.rows().range(&self.buffer, position.line);
+        let text = self.buffer.slice(row.clone());
         let start_x = shaped.x_for_index(display::to_display_column(&text, position.column));
-        // A range that continues on another line is reported up to this line's end.
-        let end_column = (range.end - self.buffer.line_start(position.line)).min(text.len());
+        // A range that continues on another row is reported up to this row's end.
+        let end_column = (range.end - row.start).min(text.len());
         let end_x = shaped.x_for_index(display::to_display_column(&text, end_column));
         let top = layout.text_origin.y + layout.line_height * position.line as f32;
         Some(Bounds::from_corners(
@@ -1272,14 +1355,15 @@ impl Focusable for Editor {
 
 impl Render for Editor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = Settings::get(cx);
         div()
             .key_context("Editor")
             .track_focus(&self.focus_handle)
             .size_full()
             .cursor(CursorStyle::IBeam)
-            .font_family(FONT_FAMILY)
-            .text_size(px(FONT_SIZE))
-            .line_height(px(LINE_HEIGHT))
+            .font_family(settings.font_family.clone())
+            .text_size(px(settings.font_size))
+            .line_height(px(settings.line_height()))
             .text_color(rgb(TEXT))
             .on_action(cx.listener(|this, _: &Backspace, _, cx| this.backspace(cx)))
             .on_action(cx.listener(|this, _: &Delete, _, cx| this.delete(cx)))
@@ -1334,6 +1418,13 @@ impl Render for Editor {
             .on_action(cx.listener(|_, _: &ShowCompletions, _, cx| {
                 cx.emit(EditorEvent::CompletionRequested)
             }))
+            .on_action(cx.listener(|this, _: &ShowHover, _, cx| {
+                let cursor = this.cursor();
+                cx.emit(EditorEvent::HoverRequested(cursor));
+            }))
+            .on_action(cx.listener(|_, _: &FormatDocument, _, cx| {
+                cx.emit(EditorEvent::FormatRequested)
+            }))
             .on_action(cx.listener(|_, _: &ShowCharacterPalette, window, _| {
                 window.show_character_palette()
             }))
@@ -1352,6 +1443,8 @@ struct EditorElement {
 struct PrepaintState {
     text_origin: Point<Pixels>,
     line_height: Pixels,
+    rows: Rows,
+    version: u64,
     first_line: usize,
     gutter_width: Pixels,
     lines: Vec<ShapedLine>,
@@ -1365,6 +1458,8 @@ struct PrepaintState {
     change_marks: Vec<PaintQuad>,
     highlights: Vec<PaintQuad>,
     selections: Vec<PaintQuad>,
+    /// A suggested end of the line, and where it is drawn.
+    ghost: Option<(ShapedLine, Point<Pixels>)>,
     cursor: Option<PaintQuad>,
     scrollbars: Vec<Scrollbar>,
     /// The scrollbar strips, over which the pointer is an arrow.
@@ -1442,12 +1537,23 @@ impl Element for EditorElement {
         };
         let cell_width = shape("0".into(), &[run(1, style.color)]).width;
 
+        // A message box wraps its lines to its width; a file does not.
+        let rows = {
+            let editor = self.editor.read(cx);
+            if editor.mode == Mode::Prompt {
+                let width = bounds.size.width - px(SCROLLBAR_TRACK);
+                Rows::wrapped(&editor.buffer, ((width / cell_width).floor() as usize).max(8))
+            } else {
+                Rows::Lines
+            }
+        };
+
         // Vertical scroll: follow the cursor if asked, then clamp to the text.
         let (scroll_y, max_y) = self.editor.update(cx, |editor, _| {
             // Brought up to date here, where the editor can be changed.
             editor.line_changes();
             if let Some(offset) = editor.reveal.take() {
-                let top = line_height * editor.buffer.offset_to_position(offset).line as f32;
+                let top = line_height * rows.row_of(&editor.buffer, offset) as f32;
                 let visible = editor.scroll.y..editor.scroll.y + bounds.size.height - line_height;
                 if !visible.contains(&top) {
                     // Leave a third of the viewport above the revealed line for context.
@@ -1455,7 +1561,7 @@ impl Element for EditorElement {
                 }
             }
             if editor.autoscroll {
-                let line = editor.buffer.offset_to_position(editor.cursor()).line;
+                let line = rows.row_of(&editor.buffer, editor.cursor());
                 let top = line_height * line as f32;
                 let bottom = top + line_height;
                 if top < editor.scroll.y {
@@ -1464,7 +1570,7 @@ impl Element for EditorElement {
                     editor.scroll.y = bottom - bounds.size.height;
                 }
             }
-            let line_count = editor.buffer.line_count();
+            let line_count = rows.count(&editor.buffer);
             let max_y = match editor.mode {
                 // A file can scroll until its last line reaches the top.
                 Mode::Code => line_height * (line_count - 1) as f32,
@@ -1478,8 +1584,13 @@ impl Element for EditorElement {
 
         let editor = self.editor.read(cx);
         let buffer = &editor.buffer;
-        let line_count = buffer.line_count();
-        let cursor = buffer.offset_to_position(editor.cursor());
+        // From here on a "line" is a row on screen, which in a file is a line.
+        let line_count = rows.count(buffer);
+        let cursor_row = rows.row_of(buffer, editor.cursor());
+        let cursor = Position {
+            line: cursor_row,
+            column: editor.cursor() - rows.range(buffer, cursor_row).start,
+        };
         let selection = editor.selected_range.clone();
         let focused = editor.focus_handle.is_focused(window);
 
@@ -1488,7 +1599,7 @@ impl Element for EditorElement {
         let last_line = (first_line + visible).min(line_count);
 
         let is_code = editor.mode == Mode::Code;
-        let digits = line_count.to_string().len().max(3);
+        let digits = buffer.line_count().to_string().len().max(3);
         let gutter_width = if is_code {
             cell_width * (digits + 2) as f32
         } else {
@@ -1497,16 +1608,17 @@ impl Element for EditorElement {
         let text_width = bounds.size.width - gutter_width;
 
         // Syntax colours are looked up for the visible bytes only.
-        let visible_start = buffer.line_start(first_line);
-        let tokens = buffer.tokens(visible_start..buffer.line_start(last_line));
+        let visible_start = rows.start(buffer, first_line);
+        let tokens = buffer.tokens(visible_start..rows.start(buffer, last_line));
 
         let mut texts = Vec::with_capacity(last_line - first_line);
         let mut starts = Vec::with_capacity(last_line - first_line);
         let mut lines = Vec::with_capacity(last_line - first_line);
         let mut line_numbers = Vec::with_capacity(last_line - first_line);
         for line in first_line..last_line {
-            let text = buffer.line(line);
-            let start = buffer.line_start(line);
+            let range = rows.range(buffer, line);
+            let text = buffer.slice(range.clone());
+            let start = range.start;
             let mut displayed = display::expand_tabs(&text).into_owned();
             if editor.masked {
                 // One asterisk per byte, so that columns still line up with the text.
@@ -1617,7 +1729,7 @@ impl Element for EditorElement {
                 }
                 let from = x_for(index, range.start.max(start) - start);
                 let mut to = x_for(index, range.end.min(end) - start);
-                if range.end > end {
+                if range.end > end && rows.ends_line(first_line + index) {
                     // The range includes this line's line break.
                     to += cell_width;
                 }
@@ -1640,7 +1752,7 @@ impl Element for EditorElement {
             .flat_map(|highlight| range_quads(&highlight.range, rgba(AI_EDIT)))
             .collect();
         // Search results are sorted, so the visible ones are found by bisection.
-        let visible_end = buffer.line_start(last_line);
+        let visible_end = rows.start(buffer, last_line);
         let first_match = editor
             .search_matches
             .partition_point(|range| range.end < visible_start);
@@ -1701,6 +1813,17 @@ impl Element for EditorElement {
                 rgb(CURRENT_LINE),
             )
         });
+        // A suggestion is drawn dim after the cursor, which is at the end of
+        // its line, so nothing has to make room for it.
+        let ghost = editor
+            .suggestion
+            .as_ref()
+            .filter(|(offset, _)| *offset == editor.cursor())
+            .zip(cursor_x)
+            .map(|((_, text), cursor_x)| {
+                let shaped = shape(text.clone(), &[run(text.len(), rgb(LINE_NUMBER).into())]);
+                (shaped, point(text_origin.x + cursor_x, line_top(cursor.line)))
+            });
         let cursor_quad = cursor_x.filter(|_| focused).map(|cursor_x| {
             fill(
                 Bounds::new(
@@ -1742,6 +1865,7 @@ impl Element for EditorElement {
             .map(|bar| window.insert_hitbox(bar.track, HitboxBehavior::Normal))
             .collect();
 
+        let version = buffer.version();
         self.editor.update(cx, |editor, _| {
             editor.scroll.x = scroll_x;
             editor.widest_line = widest;
@@ -1751,6 +1875,8 @@ impl Element for EditorElement {
         PrepaintState {
             text_origin,
             line_height,
+            rows,
+            version,
             first_line,
             gutter_width,
             lines,
@@ -1761,6 +1887,7 @@ impl Element for EditorElement {
             change_marks,
             highlights,
             selections,
+            ghost,
             cursor: cursor_quad,
             scrollbars,
             scrollbar_hitboxes,
@@ -1828,6 +1955,9 @@ impl Element for EditorElement {
                         .paint(point(text_origin.x, line_top(0)), line_height, window, cx)
                         .ok();
                 }
+                if let Some((ghost, origin)) = prepaint.ghost.take() {
+                    ghost.paint(origin, line_height, window, cx).ok();
+                }
                 if let Some(cursor) = prepaint.cursor.take() {
                     window.paint_quad(cursor);
                 }
@@ -1857,9 +1987,12 @@ impl Element for EditorElement {
         let layout = Layout {
             text_origin,
             line_height,
+            rows: std::mem::take(&mut prepaint.rows),
+            version: prepaint.version,
             first_line,
             lines: std::mem::take(&mut prepaint.lines),
             scrollbars: std::mem::take(&mut prepaint.scrollbars),
+            bounds,
         };
         self.editor.update(cx, |editor, _| {
             editor.layout = Some(layout);
@@ -2006,6 +2139,63 @@ mod tests {
         editor.read_with(&cx, |editor, _| {
             assert!(near(editor.scroll.x, horizontal.max_scroll), "{:?}", editor.scroll);
         });
+    }
+
+    #[gpui::test]
+    fn a_message_box_wraps_long_lines_and_moves_by_rows(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let window = cx.add_window(|window, cx| {
+            let editor = Editor::prompt("Ask…", cx);
+            window.focus(&editor.focus_handle);
+            editor
+        });
+        let editor = window.root(cx).unwrap();
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        // Narrow enough that the text cannot fit in one row.
+        cx.simulate_resize(size(px(260.), px(200.)));
+        let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+        editor.update(&mut cx, |editor, cx| editor.insert(text, cx));
+        cx.run_until_parked();
+
+        let rows = editor.read_with(&cx, |editor, _| {
+            let Rows::Wrapped(rows) = editor.rows().clone() else {
+                panic!("a message box should wrap");
+            };
+            rows
+        });
+        assert!(rows.len() > 1, "{rows:?}");
+        // The rows cover the text without gaps, breaking after blanks.
+        assert_eq!(rows[0].start, 0);
+        assert_eq!(rows.last().unwrap().end, text.len());
+        for pair in rows.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+            assert!(text[..pair[0].end].ends_with(' '));
+        }
+        // Every row was drawn, and none is wider than the box.
+        let drawn = editor.read_with(&cx, |editor, _| {
+            let layout = editor.layout.as_ref().unwrap();
+            assert!(layout.lines.iter().all(|line| line.width <= px(260.)));
+            layout.lines.len()
+        });
+        assert_eq!(drawn, rows.len());
+
+        // Up from the end goes to the row above, not to the start of the text.
+        let last = rows.len() - 1;
+        cx.simulate_keystrokes("up");
+        let cursor = editor.read_with(&cx, |editor, _| editor.cursor());
+        assert!(rows[last - 1].contains(&cursor), "{cursor} not in {:?}", rows[last - 1]);
+        cx.simulate_keystrokes("down");
+        assert_eq!(editor.read_with(&cx, |editor, _| editor.cursor()), text.len());
+
+        // A click lands in the row it was made on.
+        let origin = editor.read_with(&cx, |editor, _| editor.layout.as_ref().unwrap().text_origin);
+        cx.simulate_mouse_down(point(origin.x + px(1.), origin.y + px(30.)), MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(point(origin.x + px(1.), origin.y + px(30.)), MouseButton::Left, gpui::Modifiers::default());
+        assert_eq!(editor.read_with(&cx, |editor, _| editor.cursor()), rows[1].start);
+
+        // A file keeps one row per line, however long the line.
+        let file = cx.update(|_, cx| cx.new(|cx| Editor::new(Buffer::from_text(text), cx)));
+        assert_eq!(file.read_with(&cx, |editor, _| editor.rows().clone()), Rows::Lines);
     }
 
     #[gpui::test]

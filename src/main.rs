@@ -3,6 +3,7 @@
 //! Usage: `geckon [FILE | FOLDER]`.
 
 mod ai;
+mod ai_completion;
 mod ai_panel;
 mod buffer;
 mod command;
@@ -21,11 +22,14 @@ mod project;
 mod search;
 mod search_panel;
 mod session;
+mod settings;
 mod syntax;
 mod tools;
 mod workspace;
 
 use std::path::PathBuf;
+
+use futures::StreamExt;
 
 use gpui::{
     App, Application, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions,
@@ -37,7 +41,16 @@ use workspace::Workspace;
 fn main() {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
 
-    Application::new().run(move |cx: &mut App| {
+    // Files and folders opened from the Finder, or dropped on the Dock icon,
+    // arrive as addresses rather than as arguments, possibly before the
+    // window exists. They wait in a queue for it.
+    let (opened, mut to_open) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    let app = Application::new();
+    app.on_open_urls(move |urls| {
+        opened.unbounded_send(urls).ok();
+    });
+
+    app.run(move |cx: &mut App| {
         editor::bind_keys(cx);
         workspace::bind_keys(cx);
         // The workspace handles Quit first so it can ask about unsaved changes;
@@ -50,9 +63,16 @@ fn main() {
         })
         .detach();
         cx.set_menus(menus());
+        if let Some(file) = settings::default_file() {
+            // A settings file that cannot be read leaves the defaults in force;
+            // opening it from the menu shows what is wrong with it.
+            let (settings, _) = settings::Settings::load(&file);
+            settings.apply(cx);
+            cx.set_global(settings::SettingsFile(file));
+        }
 
         let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
-        cx.open_window(
+        let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -67,6 +87,21 @@ fn main() {
         )
         .expect("failed to open the main window");
         cx.activate(true);
+        cx.spawn(async move |cx| {
+            while let Some(urls) = to_open.next().await {
+                let paths: Vec<PathBuf> = urls.iter().filter_map(|url| lsp::uri_to_path(url)).collect();
+                let shown = window.update(cx, |workspace, window, cx| {
+                    for path in &paths {
+                        workspace.open_from_outside(path, window, cx);
+                    }
+                    cx.activate(true);
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     });
 }
 
@@ -74,7 +109,11 @@ fn menus() -> Vec<Menu> {
     vec![
         Menu {
             name: "geckon".into(),
-            items: vec![MenuItem::action("Quit geckon", workspace::Quit)],
+            items: vec![
+                MenuItem::action("Settings…", workspace::OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action("Quit geckon", workspace::Quit),
+            ],
         },
         Menu {
             name: "File".into(),
@@ -102,6 +141,8 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Select All", editor::SelectAll),
                 MenuItem::separator(),
                 MenuItem::action("Edit with AI…", workspace::InlineEdit),
+                MenuItem::action("Rename Symbol…", workspace::RenameSymbol),
+                MenuItem::action("Format Document", editor::FormatDocument),
                 MenuItem::separator(),
                 MenuItem::action("Toggle Comment", editor::ToggleComment),
                 MenuItem::action("Duplicate Line", editor::DuplicateLine),

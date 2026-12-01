@@ -5,13 +5,37 @@
 //! Dropping the receiver cancels the request.
 
 use std::io::{BufRead, BufReader};
+use std::sync::RwLock;
 use std::thread;
 use std::time::Duration;
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use serde_json::{Value, json};
 
+/// The model used unless the settings name another.
 pub const MODEL: &str = "claude-opus-5-5";
+
+/// The model chosen in the settings, if one was.
+static CHOSEN_MODEL: RwLock<Option<String>> = RwLock::new(None);
+
+/// Makes `model` the one conversations are held with from now on.
+pub fn set_model(model: &str) {
+    if let Ok(mut chosen) = CHOSEN_MODEL.write() {
+        *chosen = Some(model.to_string());
+    }
+}
+
+/// The model conversations are held with.
+pub fn model() -> String {
+    let chosen = CHOSEN_MODEL.read().ok().and_then(|chosen| chosen.clone());
+    chosen.unwrap_or_else(|| MODEL.to_string())
+}
+
+/// Whether a declined request can be re-run on another model by the API.
+/// The Haiku models have no such fallback, and reject the field.
+fn has_fallback(model: &str) -> bool {
+    !model.starts_with("claude-haiku")
+}
 
 const API_VERSION: &str = "2026-10-21";
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -20,6 +44,10 @@ const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 /// Required when authenticating with an OAuth token instead of an API key.
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const MAX_TOKENS: u32 = 64_000;
+/// The small, fast model that suggests how a line goes on.
+const COMPLETION_MODEL: &str = "claude-haiku-5-5";
+/// A suggestion is one line; this is room to spare.
+const COMPLETION_MAX_TOKENS: u32 = 256;
 const MAX_RETRIES: u32 = 2;
 
 /// How the request authenticates. Deliberately not `Debug`: it holds a secret.
@@ -163,15 +191,35 @@ impl Client {
         tools: &[Value],
         messages: &[Value],
     ) -> UnboundedReceiver<StreamEvent> {
-        let (sender, receiver) = unbounded();
         // Tool inputs stream as they are written only against the real API: a
         // proxy behind a custom base URL may reject the field.
         let eager_tool_input = self.base_url == DEFAULT_BASE_URL;
+        self.start(request_body(system, tools, messages, eager_tool_input))
+    }
+
+    /// Asks the small model for a short completion of `prompt`. It answers
+    /// at once, without reasoning first: a suggestion that comes late is of
+    /// no use.
+    pub fn complete(&self, system: &str, prompt: &str) -> UnboundedReceiver<StreamEvent> {
+        self.start(json!({
+            "model": COMPLETION_MODEL,
+            "max_tokens": COMPLETION_MAX_TOKENS,
+            "stream": true,
+            "thinking": {"type": "disabled"},
+            "output_config": {"effort": "low"},
+            "system": system,
+            "messages": [{"role": "user", "content": prompt}],
+        }))
+    }
+
+    /// Sends a request body on a thread of its own and streams the answer.
+    fn start(&self, body: Value) -> UnboundedReceiver<StreamEvent> {
+        let (sender, receiver) = unbounded();
         let request = Request {
             url: format!("{}/v1/messages", self.base_url),
             credentials: self.credentials.clone(),
             retry_delay: self.retry_delay,
-            body: request_body(system, tools, messages, eager_tool_input).to_string(),
+            body: body.to_string(),
         };
         let spawned = thread::Builder::new()
             .name("geckon-ai".into())
@@ -204,19 +252,22 @@ fn request_body(system: &str, tools: &[Value], messages: &[Value], eager_tool_in
             tool
         })
         .collect();
+    let model = model();
     let mut body = json!({
-        "model": MODEL,
+        "model": model,
         "max_tokens": MAX_TOKENS,
         "stream": true,
         "thinking": {"type": "adaptive"},
-        // Set explicitly: this model's default effort is `medium`, unlike its predecessors.
+        // Set explicitly: the default effort differs from model to model.
         "output_config": {"effort": "medium"},
-        "fallbacks": "default",
         // Caches the conversation so far; each turn only pays for what is new.
         "cache_control": {"type": "ephemeral"},
         "system": system,
         "messages": messages,
     });
+    if has_fallback(&model) {
+        body["fallbacks"] = json!("default");
+    }
     // A request that offers no tools leaves the field out altogether.
     if !tools.is_empty() {
         body["tools"] = json!(tools);
@@ -303,14 +354,21 @@ impl Request {
             .post(&self.url)
             .header("content-type", "application/json")
             .header("anthropic-version", API_VERSION);
-        let request = match &self.credentials {
-            Credentials::ApiKey(key) => request
-                .header("x-api-key", key)
-                .header("anthropic-beta", FALLBACK_BETA),
-            Credentials::AuthToken(token) => request
-                .header("authorization", format!("Bearer {token}"))
-                .header("anthropic-beta", format!("{FALLBACK_BETA},{OAUTH_BETA}")),
+        // Each beta feature in use has to be announced.
+        let mut betas = Vec::new();
+        if self.body.contains("\"fallbacks\"") {
+            betas.push(FALLBACK_BETA);
+        }
+        let mut request = match &self.credentials {
+            Credentials::ApiKey(key) => request.header("x-api-key", key),
+            Credentials::AuthToken(token) => {
+                betas.push(OAUTH_BETA);
+                request.header("authorization", format!("Bearer {token}"))
+            }
         };
+        if !betas.is_empty() {
+            request = request.header("anthropic-beta", betas.join(","));
+        }
         request.send(self.body.as_str())
     }
 }

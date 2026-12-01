@@ -39,6 +39,8 @@ struct Server {
     /// How the server counts characters; `None` until it has answered
     /// `initialize`, before which nothing else may be sent.
     encoding: Cell<Option<Encoding>>,
+    /// What the server said it can do.
+    capabilities: RefCell<Value>,
     _process: Option<Process>,
     _reader: Task<()>,
 }
@@ -229,6 +231,9 @@ impl LanguageServers {
             cx.subscribe(editor, |this, editor, event, cx| match event {
                 EditorEvent::CompletionRequested => this.complete(&editor, cx),
                 EditorEvent::DefinitionRequested => this.go_to_definition(&editor, cx),
+                EditorEvent::HoverRequested(offset) => this.hover(&editor, *offset, cx),
+                EditorEvent::CompletionAccepted(item) => this.finish_completion(&editor, item, cx),
+                EditorEvent::FormatRequested => this.format(&editor, cx).detach(),
                 _ => {}
             }),
         ];
@@ -341,6 +346,7 @@ impl LanguageServers {
             next_id: Cell::new(1),
             waiting: RefCell::default(),
             encoding: Cell::new(None),
+            capabilities: RefCell::new(Value::Null),
             _process: process,
             _reader: reader,
         });
@@ -353,6 +359,7 @@ impl LanguageServers {
             this.update(cx, |this, cx| {
                 let capabilities = &answer["result"]["capabilities"];
                 server.encoding.set(Some(Encoding::from_capabilities(capabilities)));
+                *server.capabilities.borrow_mut() = capabilities.clone();
                 server.notify("initialized", json!({}));
                 // Files opened while the server was starting are opened with it now.
                 let waiting: Vec<EntityId> = this
@@ -619,6 +626,165 @@ impl LanguageServers {
         .detach();
     }
 
+    /// Asks the server what it knows about the name at `offset` and shows it.
+    fn hover(&mut self, editor: &Entity<Editor>, offset: usize, cx: &mut Context<Self>) {
+        let id = editor.entity_id();
+        self.flush(id, cx);
+        let Some((server, encoding)) = self.ready_server(id) else {
+            return;
+        };
+        let Some(document) = self.documents.get(&id) else {
+            return;
+        };
+        let position = encoding.position(editor.read(cx).buffer(), offset);
+        let answer = server.request(
+            "textDocument/hover",
+            json!({"textDocument": {"uri": document.uri}, "position": position}),
+        );
+        let editor = editor.downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(answer) = answer.await else {
+                return;
+            };
+            let text = lsp::hover_text(&answer["result"]["contents"]);
+            if !text.is_empty() {
+                editor
+                    .update(cx, |editor, cx| editor.show_hover(offset, &text, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// A completion was accepted: applies the edits that belong with it,
+    /// such as the import of what was completed. Servers usually hold those
+    /// back until the item is "resolved".
+    fn finish_completion(&mut self, editor: &Entity<Editor>, item: &Value, cx: &mut Context<Self>) {
+        let id = editor.entity_id();
+        let Some((server, encoding)) = self.ready_server(id) else {
+            return;
+        };
+        let apply = move |editor: &WeakEntity<Editor>, item: &Value, cx: &mut gpui::AsyncApp| {
+            editor
+                .update(cx, |editor, cx| {
+                    let edits = lsp::text_edits(encoding, editor.buffer(), &item["additionalTextEdits"]);
+                    editor.apply_edits(edits, cx);
+                })
+                .ok();
+        };
+        let editor = editor.downgrade();
+        let resolves = server.capabilities.borrow()["completionProvider"]["resolveProvider"] == true;
+        if !item["additionalTextEdits"].is_null() || !resolves {
+            let item = item.clone();
+            cx.spawn(async move |_, cx| apply(&editor, &item, cx)).detach();
+            return;
+        }
+        let answer = server.request("completionItem/resolve", item.clone());
+        cx.spawn(async move |_, cx| {
+            if let Ok(answer) = answer.await {
+                apply(&editor, &answer["result"], cx);
+            }
+        })
+        .detach();
+    }
+
+    /// Has the server lay the file out. The task ends when the file has been
+    /// changed, or at once if there is no server to ask.
+    pub fn format(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) -> Task<()> {
+        let id = editor.entity_id();
+        self.flush(id, cx);
+        let (Some((server, encoding)), Some(document)) = (self.ready_server(id), self.documents.get(&id)) else {
+            return Task::ready(());
+        };
+        if server.capabilities.borrow()["documentFormattingProvider"].is_null() {
+            return Task::ready(());
+        }
+        let answer = server.request(
+            "textDocument/formatting",
+            json!({
+                "textDocument": {"uri": document.uri},
+                "options": {"tabSize": 4, "insertSpaces": true},
+            }),
+        );
+        let version = editor.read(cx).buffer().version();
+        let editor = editor.downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(answer) = answer.await else {
+                return;
+            };
+            editor
+                .update(cx, |editor, cx| {
+                    // The edits are for the text as it was sent; if the user
+                    // has typed since, they no longer fit.
+                    if editor.buffer().version() == version {
+                        let edits = lsp::text_edits(encoding, editor.buffer(), &answer["result"]);
+                        editor.apply_edits(edits, cx);
+                    }
+                })
+                .ok();
+        })
+    }
+
+    /// Whether a rename can be asked of the server of this file.
+    pub fn can_rename(&self, editor: &Entity<Editor>) -> bool {
+        self.ready_server(editor.entity_id())
+            .is_some_and(|(server, _)| !server.capabilities.borrow()["renameProvider"].is_null())
+    }
+
+    /// Renames what the cursor is on, everywhere it is used. The files it
+    /// touches are opened in tabs with the change in them, unsaved. The task
+    /// reports how many files changed, or what went wrong.
+    pub fn rename(
+        &mut self,
+        editor: &Entity<Editor>,
+        new_name: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<usize, String>> {
+        let id = editor.entity_id();
+        // Unsaved edits in other tabs have to reach the server first.
+        let open: Vec<EntityId> = self.documents.keys().copied().collect();
+        for document in open {
+            self.flush(document, cx);
+        }
+        let (Some((server, encoding)), Some(document)) = (self.ready_server(id), self.documents.get(&id)) else {
+            return Task::ready(Err("No language server is running for this file.".to_string()));
+        };
+        let position = {
+            let editor = editor.read(cx);
+            encoding.position(editor.buffer(), editor.selected_range().end)
+        };
+        let answer = server.request(
+            "textDocument/rename",
+            json!({"textDocument": {"uri": document.uri}, "position": position, "newName": new_name}),
+        );
+        let origin = document.path.clone();
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await.map_err(|_| "The language server stopped.".to_string())?;
+            if let Some(message) = answer["error"]["message"].as_str() {
+                return Err(message.to_string());
+            }
+            let files = lsp::workspace_edits(&answer["result"]);
+            this.update(cx, |this, cx| {
+                let mut changed = 0;
+                for (path, edits) in &files {
+                    let opened = this.project.update(cx, |project, cx| project.open(path, cx));
+                    let Ok(target) = opened else {
+                        continue;
+                    };
+                    target.update(cx, |target, cx| {
+                        let edits = lsp::text_edits(encoding, target.buffer(), edits);
+                        target.apply_edits(edits, cx);
+                    });
+                    changed += 1;
+                }
+                // Back to the file the rename was asked in.
+                this.project.update(cx, |project, cx| project.open(&origin, cx)).ok();
+                changed
+            })
+            .map_err(|_| "The window was closed.".to_string())
+        })
+    }
+
     /// Returns to where "go to definition" was last asked from.
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
         let Some((path, offset)) = self.history.pop() else {
@@ -661,6 +827,7 @@ fn completions(result: &Value) -> Vec<Completion> {
                 insert_text,
                 filter_text: item["filterText"].as_str().unwrap_or(&label).to_lowercase(),
                 sort_text: item["sortText"].as_str().unwrap_or(&label).to_string(),
+                source: item.clone(),
                 label,
             })
         })
@@ -716,7 +883,12 @@ mod tests {
     fn initialize(server: &mut FakeServer) {
         let request = server.expect("initialize");
         assert!(request["params"]["rootUri"].as_str().unwrap().starts_with("file:///"));
-        server.reply(&request, json!({"capabilities": {"positionEncoding": "utf-8"}}));
+        server.reply(&request, json!({"capabilities": {
+            "positionEncoding": "utf-8",
+            "completionProvider": {"resolveProvider": true},
+            "documentFormattingProvider": true,
+            "renameProvider": true,
+        }}));
         server.expect("initialized");
     }
 
@@ -798,6 +970,30 @@ mod tests {
                     {"label": "helper", "insertText": "helper($0)", "insertTextFormat": 2, "sortText": "1"},
                     {"label": "main"},
                 ]}));
+                // Accepting the completion asks what else goes with it.
+                let resolved = server.expect("completionItem/resolve");
+                assert_eq!(resolved["params"]["label"], "helper");
+                server.reply(&resolved, json!({"label": "helper", "additionalTextEdits": [{
+                    "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 0}},
+                    "newText": "import \"fmt\"\n",
+                }]}));
+                let asked = server.expect("textDocument/hover");
+                server.reply(&asked, json!({"contents": {"kind": "markdown", "value": "```go\nfunc helper()\n```"}}));
+                let asked = server.expect("textDocument/formatting");
+                server.reply(&asked, json!([{
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                    "newText": "// formatted\n",
+                }]));
+                let asked = server.expect("textDocument/rename");
+                assert_eq!(asked["params"]["newName"], "assist");
+                let whole_word = |line: u64, from: u64| json!({
+                    "range": {"start": {"line": line, "character": from}, "end": {"line": line, "character": from + 6}},
+                    "newText": "assist",
+                });
+                server.reply(&asked, json!({"changes": {
+                    asked["params"]["textDocument"]["uri"].as_str().unwrap(): [whole_word(5, 1)],
+                    other.as_str(): [whole_word(2, 5)],
+                }}));
                 let asked = server.expect("textDocument/definition");
                 server.reply(&asked, json!([{"uri": other,
                     "range": {"start": {"line": 2, "character": 5}, "end": {"line": 2, "character": 11}}}]));
@@ -820,18 +1016,52 @@ mod tests {
             editor.accept_completion_for_test(cx);
             // The snippet's tab stop is gone from what was inserted.
             assert!(editor.text().contains("\thelper()\n"), "{}", editor.text());
-            editor.go_to(4, 3, cx);
+        });
+        // The import that belongs with the completion follows by itself.
+        wait_until(cx, |cx| editor.read_with(cx, |editor, _| editor.text().contains("import \"fmt\"")));
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.text()),
+            "package a\nimport \"fmt\"\n\nfunc main() {\n\thelper()\n}\n"
+        );
+
+        // Documentation for the name under the cursor.
+        editor.update(cx, |editor, cx| {
+            editor.go_to(5, 3, cx);
+            let cursor = editor.selected_range().end;
+            cx.emit(EditorEvent::HoverRequested(cursor));
+        });
+        wait_until(cx, |cx| editor.read_with(cx, |editor, _| editor.has_hover()));
+
+        // The formatter's edits land in the file.
+        let formatted = servers.update(cx, |servers, cx| servers.format(&editor, cx));
+        wait_until(cx, |cx| editor.read_with(cx, |editor, _| editor.text().starts_with("// formatted\n")));
+        drop(formatted);
+
+        // A rename changes every file that uses the name and leaves them open.
+        editor.update(cx, |editor, cx| editor.go_to(6, 3, cx));
+        assert!(servers.read_with(cx, |servers, _| servers.can_rename(&editor)));
+        let renamed = servers.update(cx, |servers, cx| servers.rename(&editor, "assist", cx));
+        wait_until(cx, |cx| editor.read_with(cx, |editor, _| editor.text().contains("\tassist()")));
+        cx.run_until_parked();
+        assert_eq!(cx.executor().block_test(renamed), Ok(2));
+        let texts: Vec<String> = project.read_with(cx, |project, cx| {
+            project.tabs().iter().map(|tab| tab.read(cx).text()).collect()
+        });
+        assert_eq!(texts[1], "package a\n\nfunc assist() {}\n");
+        assert_eq!(project.read_with(cx, |project, _| project.active_index()), Some(0));
+
+        // Going to the definition shows the other file at the name.
+        editor.update(cx, |editor, cx| {
+            editor.go_to(6, 3, cx);
             cx.emit(EditorEvent::DefinitionRequested);
         });
-
-        // Going to the definition opens the other file at the name.
         wait_until(cx, |cx| project.read_with(cx, |project, _| project.active_index() == Some(1)));
         let target = project.read_with(cx, |project, _| project.active_editor().unwrap().clone());
         assert_eq!(target.read_with(cx, |editor, _| editor.cursor_line_and_column()), (3, 6));
         // And going back returns to where the question was asked.
         servers.update(cx, |servers, cx| servers.go_back(cx));
         assert_eq!(project.read_with(cx, |project, _| project.active_index()), Some(0));
-        assert_eq!(editor.read_with(cx, |editor, _| editor.cursor_line_and_column()), (4, 3));
+        assert_eq!(editor.read_with(cx, |editor, _| editor.cursor_line_and_column()), (6, 3));
     }
 
     #[gpui::test]

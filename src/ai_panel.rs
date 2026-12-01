@@ -29,7 +29,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
-use crate::ai::{Client, MODEL, Response, StreamEvent, ToolCall};
+use crate::ai::{self, Client, Response, StreamEvent, ToolCall};
 use crate::buffer::Buffer;
 use crate::command;
 use crate::editor::{Editor, EditorEvent};
@@ -1397,7 +1397,7 @@ impl Render for AiPanel {
                     .border_color(rgb(BORDER))
                     .text_size(px(12.))
                     .text_color(rgb(DIM))
-                    .child(format!("AI  ·  {MODEL}"))
+                    .child(format!("AI  ·  {}", ai::model()))
                     .child(
                         div()
                             .flex()

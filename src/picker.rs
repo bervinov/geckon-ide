@@ -33,6 +33,8 @@ pub enum PickerEvent {
     OpenFile(PathBuf),
     /// A one-based line and column were entered.
     GoTo { line: usize, column: usize },
+    /// A new name was entered for what the cursor is on.
+    Rename(String),
 }
 
 enum Kind {
@@ -43,6 +45,10 @@ enum Kind {
     },
     Line {
         line_count: usize,
+    },
+    Rename {
+        /// The name as it is now.
+        current: String,
     },
 }
 
@@ -64,6 +70,16 @@ impl Picker {
 
     pub fn line(line_count: usize, cx: &mut Context<Self>) -> Self {
         Self::new(Kind::Line { line_count }, "Line, or line:column", cx)
+    }
+
+    /// A field for the new name of `current`, which starts out in it.
+    pub fn rename(current: &str, cx: &mut Context<Self>) -> Self {
+        let kind = Kind::Rename {
+            current: current.to_string(),
+        };
+        let picker = Self::new(kind, "New name", cx);
+        picker.input.update(cx, |input, cx| input.set_text(current, cx));
+        picker
     }
 
     fn new(kind: Kind, placeholder: &'static str, cx: &mut Context<Self>) -> Self {
@@ -126,6 +142,14 @@ impl Picker {
                 Some((line, column)) => cx.emit(PickerEvent::GoTo { line, column }),
                 None => cx.emit(PickerEvent::Dismissed),
             },
+            Kind::Rename { current } => {
+                let name = self.input.read(cx).text().trim().to_string();
+                if name.is_empty() || name == *current {
+                    cx.emit(PickerEvent::Dismissed);
+                } else {
+                    cx.emit(PickerEvent::Rename(name));
+                }
+            }
         }
     }
 
@@ -300,6 +324,12 @@ impl Render for Picker {
                     .child(hint)
                     .into_any_element()
             }
+            Kind::Rename { current } => div()
+                .px_3()
+                .py_2()
+                .text_color(rgb(DIM))
+                .child(format!("Enter renames {current} everywhere it is used"))
+                .into_any_element(),
         };
         // The backdrop covers the window, so a click anywhere else dismisses.
         div()
@@ -407,6 +437,7 @@ mod tests {
                     PickerEvent::Dismissed => "dismissed".to_string(),
                     PickerEvent::OpenFile(path) => path.display().to_string(),
                     PickerEvent::GoTo { line, column } => format!("{line}:{column}"),
+                    PickerEvent::Rename(name) => format!("rename to {name}"),
                 });
             })
             .detach();

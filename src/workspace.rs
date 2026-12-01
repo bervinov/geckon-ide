@@ -9,6 +9,7 @@ use gpui::{
     PromptLevel, SharedString, Window, actions, div, prelude::*, px, rgb,
 };
 
+use crate::ai_completion::AiCompletions;
 use crate::ai_panel::AiPanel;
 use crate::buffer::Buffer;
 use crate::editor::Editor;
@@ -20,6 +21,7 @@ use crate::picker::{Picker, PickerEvent};
 use crate::project::{Project, ProjectEvent};
 use crate::search_panel::{SearchPanel, SearchPanelEvent};
 use crate::session::Session;
+use crate::settings::{Settings, SettingsFile};
 
 const BACKGROUND: u32 = 0x1e1f22;
 const TAB_BAR: u32 = 0x17181a;
@@ -54,6 +56,8 @@ actions!(
         FindInFiles,
         InlineEdit,
         GoBack,
+        RenameSymbol,
+        OpenSettings,
         Quit,
     ]
 );
@@ -88,6 +92,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-f", FindInFiles, None),
         KeyBinding::new("cmd-k", InlineEdit, None),
         KeyBinding::new("ctrl--", GoBack, None),
+        KeyBinding::new("f2", RenameSymbol, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
 }
@@ -112,6 +118,9 @@ pub struct Workspace {
     find_bar: Entity<FindBar>,
     inline_edit: Entity<inline_edit::InlineEdit>,
     language_servers: Entity<LanguageServers>,
+    /// Held so that it lives as long as the window; it works by watching
+    /// the tabs on its own.
+    _ai_completions: Entity<AiCompletions>,
     /// The pop-up over the window, while one is open.
     picker: Option<Entity<Picker>>,
     /// The last file error, shown in the status bar until the next file command.
@@ -171,6 +180,7 @@ impl Workspace {
         let language_servers = cx.new(|cx| LanguageServers::new(project.clone(), cx));
         // A server coming up, or failing to, shows in the status bar.
         cx.observe(&language_servers, |_, _, cx| cx.notify()).detach();
+        let ai_completions = cx.new(|cx| AiCompletions::new(project.clone(), cx));
         let search_panel = cx.new(|cx| SearchPanel::new(project.clone(), cx));
         cx.subscribe_in(&search_panel, window, |this, _, event, window, cx| match event {
             SearchPanelEvent::Open { path, line, column, len } => {
@@ -212,6 +222,7 @@ impl Workspace {
             find_bar,
             inline_edit,
             language_servers,
+            _ai_completions: ai_completions,
             picker: None,
             error,
             session_file: None,
@@ -306,6 +317,19 @@ impl Workspace {
         self.error = opened.err().map(|cause| open_error(path, &cause));
         self.focus_tab(window, cx);
         cx.notify();
+    }
+
+    /// Opens something the user picked outside the editor, in the Finder for
+    /// instance: a folder becomes the open folder, a file opens in a tab.
+    pub fn open_from_outside(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if path.is_dir() {
+            let path = path.to_path_buf();
+            self.confirm_discard_all(window, cx, move |this, window, cx| {
+                this.set_folder(&path, window, cx);
+            });
+        } else {
+            self.open_path(path, window, cx);
+        }
     }
 
     /// Runs `then` right away if nothing is unsaved; otherwise asks first, and
@@ -436,16 +460,82 @@ impl Workspace {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let Some(path) = editor.read(cx).buffer().path().map(Path::to_path_buf) else {
+        if editor.read(cx).buffer().path().is_none() {
             self.save_tab_as(editor, window, cx, then);
+            return;
+        }
+        if !Settings::get(cx).format_on_save {
+            self.write_tab(editor, window, cx, then);
+            return;
+        }
+        // Format first, then write. A server that is slow or stuck must not
+        // keep the file from being saved.
+        let formatted = self
+            .language_servers
+            .update(cx, |servers, cx| servers.format(&editor, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let patience = cx.background_executor().timer(std::time::Duration::from_secs(2));
+            futures::future::select(Box::pin(formatted), Box::pin(patience)).await;
+            this.update_in(cx, |this, window, cx| this.write_tab(editor, window, cx, then))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Writes a tab that has a name to its file, and runs `then` if that
+    /// worked.
+    fn write_tab(
+        &mut self,
+        editor: Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let Some(path) = editor.read(cx).buffer().path().map(Path::to_path_buf) else {
             return;
         };
         // A file that did not exist before the save is news to the file tree.
         let is_new = !path.exists();
         let result = editor.update(cx, |editor, cx| editor.save(cx));
         if self.after_save(result, is_new, window, cx) {
+            self.settings_saved(&editor, cx);
             then(self, window, cx);
         }
+    }
+
+    /// If the file just saved is the settings file, puts it in force.
+    fn settings_saved(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+        let is_settings = cx.try_global::<SettingsFile>().is_some_and(|file| {
+            editor.read(cx).buffer().path() == file.0.canonicalize().ok().as_deref()
+        });
+        if !is_settings {
+            return;
+        }
+        match Settings::parse(&editor.read(cx).text()) {
+            Ok(settings) => settings.apply(cx),
+            Err(reason) => self.error = Some(format!("The settings were not applied: {reason}").into()),
+        }
+        cx.notify();
+    }
+
+    /// Cmd-Comma: opens the settings file, written out with the settings in
+    /// force if it does not exist yet. Saving it applies it.
+    fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = cx.try_global::<SettingsFile>().map(|file| file.0.clone()) else {
+            return;
+        };
+        if !file.exists() {
+            let written = file
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&file, Settings::get(cx).to_json()));
+            if let Err(cause) = written {
+                self.error = Some(format!("Could not create the settings file: {cause}").into());
+                cx.notify();
+                return;
+            }
+        }
+        self.open_path(&file, window, cx);
     }
 
     fn save_tab_as(
@@ -714,6 +804,7 @@ impl Workspace {
                         editor.update(cx, |editor, cx| editor.go_to(*line, *column, cx));
                     }
                 }
+                PickerEvent::Rename(name) => this.rename_to(name, window, cx),
             }
             this.focus_tab(window, cx);
             cx.notify();
@@ -728,6 +819,55 @@ impl Workspace {
     /// Cmd-K: rewrite the selection by instruction.
     fn edit_inline(&mut self, _: &InlineEdit, window: &mut Window, cx: &mut Context<Self>) {
         self.inline_edit.update(cx, |bar, cx| bar.open(window, cx));
+    }
+
+    /// F2: rename what the cursor is on, everywhere it is used.
+    fn rename_symbol(&mut self, _: &RenameSymbol, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            self.focus_tab(window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(editor) = self.active_editor(cx) else {
+            return;
+        };
+        if !self.language_servers.read(cx).can_rename(&editor) {
+            self.error = Some("Renaming needs a language server, and none is running for this file.".into());
+            cx.notify();
+            return;
+        }
+        let current = {
+            let editor = editor.read(cx);
+            let buffer = editor.buffer();
+            buffer.slice(buffer.word_range(editor.selected_range().end))
+        };
+        if current.trim().is_empty() {
+            return;
+        }
+        self.show_picker(cx.new(|cx| Picker::rename(&current, cx)), window, cx);
+    }
+
+    fn rename_to(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor(cx) else {
+            return;
+        };
+        let renamed = self
+            .language_servers
+            .update(cx, |servers, cx| servers.rename(&editor, name, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = renamed.await;
+            this.update_in(cx, |this, window, cx| {
+                this.error = match outcome {
+                    Ok(0) => Some("The language server found nothing to rename here.".into()),
+                    Ok(_) => None,
+                    Err(reason) => Some(format!("Could not rename: {reason}").into()),
+                };
+                this.focus_tab(window, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Ctrl-Minus: back to where "go to definition" was asked from.
@@ -870,6 +1010,7 @@ impl Render for Workspace {
         let server_status = self.language_servers.read(cx).status(cx);
         let mut problem = None;
         let mut completion = None;
+        let mut hover = None;
         let status = match &editor {
             Some(editor) => {
                 let editor = editor.read(cx);
@@ -888,6 +1029,8 @@ impl Render for Workspace {
                     (message, problem.severity.color())
                 });
                 completion = editor.completion_view();
+                // Documentation gives way to the completion menu.
+                hover = editor.hover_view().filter(|_| completion.is_none());
                 let mut parts = Vec::new();
                 match editor.problem_counts() {
                     (0, 0) => {}
@@ -992,6 +1135,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::find_in_files))
             .on_action(cx.listener(Self::edit_inline))
             .on_action(cx.listener(Self::go_back))
+            .on_action(cx.listener(Self::rename_symbol))
+            .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::quit))
             .child(
                 div()
@@ -1046,6 +1191,24 @@ impl Render for Workspace {
                     .child(div().flex_none().child(status.1)),
             )
             .children(completion)
+            .children(hover.map(|(origin, text)| {
+                div()
+                    .absolute()
+                    .left(origin.x)
+                    .top(origin.y)
+                    .max_w(px(640.))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(0x3a3d44))
+                    .bg(rgb(0x232428))
+                    .shadow_lg()
+                    .font_family("Menlo")
+                    .text_size(px(12.))
+                    .text_color(rgb(ACTIVE_TAB_TEXT))
+                    .child(text)
+            }))
             .children(self.picker.clone())
     }
 }
@@ -1371,6 +1534,7 @@ mod tests {
                 insert_text: label.to_string(),
                 filter_text: label.to_lowercase(),
                 sort_text: label.to_string(),
+                source: serde_json::Value::Null,
             };
             editor.show_completions(16, vec![offer("println!"), offer("print!")], cx);
             editor.set_diagnostics(
@@ -1387,6 +1551,109 @@ mod tests {
         cx.simulate_keystrokes("down tab");
         assert_eq!(file_text(window, &mut cx), "fn main() {\n    println!\n}\n");
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn saving_the_settings_file_applies_it(cx: &mut TestAppContext) {
+        let state = TempProject::new(&[]);
+        let folder = TempProject::new(&[("a.rs", "fn a() {}\n")]);
+        cx.update(|cx| cx.set_global(SettingsFile(state.path("settings.json"))));
+        let window = open(&folder.path("a.rs"), cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        // The file is written out with the defaults the first time it is opened.
+        cx.simulate_keystrokes("cmd-,");
+        assert_eq!(tabs(window, &mut cx), ["a.rs", "[settings.json]"]);
+        assert_eq!(Settings::parse(&state.read("settings.json")), Ok(Settings::default()));
+
+        let edit = |from: &str, to: &str, cx: &mut VisualTestContext| {
+            window
+                .update(cx, |workspace, _, cx| {
+                    workspace.active_editor(cx).unwrap().update(cx, |editor, cx| {
+                        let at = editor.text().find(from).unwrap();
+                        editor.replace(at..at + from.len(), to, cx);
+                    });
+                })
+                .unwrap();
+        };
+        edit("\"font_size\": 13.0", "\"font_size\": 16", &mut cx);
+        edit("\"format_on_save\": false", "\"format_on_save\": true", &mut cx);
+        cx.simulate_keystrokes("cmd-s");
+        cx.run_until_parked();
+        let applied = cx.update(|_, cx| Settings::get(cx));
+        assert_eq!((applied.font_size, applied.format_on_save), (16., true));
+
+        // A mistake leaves the settings as they were and says what is wrong.
+        edit("\"font_size\": 16", "\"font_size\": \"huge\"", &mut cx);
+        cx.simulate_keystrokes("cmd-s");
+        // With format on save a save waits for the formatter, of which there is none.
+        cx.executor().advance_clock(std::time::Duration::from_secs(3));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| Settings::get(cx)).font_size, 16.);
+        let error = window.update(&mut cx, |workspace, _, _| workspace.error.clone()).unwrap();
+        assert!(error.unwrap().contains("\"font_size\" must be a number"));
+        assert_eq!(tabs(window, &mut cx), ["a.rs", "[settings.json]"]);
+    }
+
+    #[gpui::test]
+    fn a_pause_in_typing_brings_a_suggestion_that_tab_takes(cx: &mut TestAppContext) {
+        use crate::ai::testing::{serve, test_client, text_response};
+        let folder = TempProject::new(&[("a.rs", "fn main() {\n    let total = 1;\n    \n}\n")]);
+        let (url, server) = serve(vec![text_response("println!(\"{total}\");"), text_response("NONE")]);
+        let window = open(&folder.path("a.rs"), cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let editor = window
+            .update(&mut cx, |workspace, _, cx| {
+                workspace
+                    ._ai_completions
+                    .update(cx, |completions, _| completions.enable_with(move || Some(test_client(url.clone()))));
+                workspace.active_editor(cx).unwrap()
+            })
+            .unwrap();
+        let suggested = |cx: &mut VisualTestContext| editor.read_with(cx, |editor, _| editor.suggestion_text());
+        let wait_for_suggestion = |cx: &mut VisualTestContext| {
+            for _ in 0..500 {
+                cx.executor().advance_clock(std::time::Duration::from_millis(400));
+                cx.run_until_parked();
+                if suggested(cx).is_some() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("no suggestion came");
+        };
+
+        // Typing at the end of a line, then a pause.
+        editor.update(&mut cx, |editor, cx| editor.go_to(3, 5, cx));
+        cx.simulate_input("pr");
+        assert_eq!(suggested(&mut cx), None);
+        wait_for_suggestion(&mut cx);
+        // The model started the word over; only what is missing is offered.
+        assert_eq!(suggested(&mut cx).as_deref(), Some("intln!(\"{total}\");"));
+        // Typing what is suggested keeps the rest of it on offer.
+        cx.simulate_input("i");
+        assert_eq!(suggested(&mut cx).as_deref(), Some("ntln!(\"{total}\");"));
+        cx.simulate_keystrokes("tab");
+        assert_eq!(
+            file_text(window, &mut cx),
+            "fn main() {\n    let total = 1;\n    println!(\"{total}\");\n}\n"
+        );
+        assert_eq!(suggested(&mut cx), None);
+        // The whole suggestion is one step to undo.
+        cx.simulate_keystrokes("cmd-z");
+        assert!(file_text(window, &mut cx).contains("    pri\n"));
+
+        // The model was shown the text on both sides of the cursor.
+        cx.executor().advance_clock(std::time::Duration::from_millis(400));
+        cx.run_until_parked();
+        let requests = server.join().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["model"], "claude-haiku-5-5");
+        assert_eq!(body["thinking"]["type"], "disabled");
+        let prompt = body["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt.contains("let total = 1;\n    pr</before>"), "{prompt}");
+        assert!(prompt.contains("<after>\n\n}\n"), "{prompt}");
     }
 
     #[gpui::test]
