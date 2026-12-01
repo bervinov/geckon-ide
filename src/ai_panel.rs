@@ -19,8 +19,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use futures::StreamExt;
+use futures::channel::oneshot;
 use gpui::{
     App, ClickEvent, ClipboardItem, Context, Entity, Focusable, HighlightStyle, ScrollHandle,
     SharedString, StyledText, Task, WeakEntity, Window, div, prelude::*, px, rgb, rgba,
@@ -29,10 +31,11 @@ use serde_json::{Value, json};
 
 use crate::ai::{Client, MODEL, Response, StreamEvent, ToolCall};
 use crate::buffer::Buffer;
+use crate::command;
 use crate::editor::{Editor, EditorEvent};
 use crate::edits::{DiffLine, EditRequest, diff_lines, locate};
 use crate::project::Project;
-use crate::search::search_files;
+use crate::search::{Matcher, search_files};
 use crate::syntax::{self, Language, Token};
 use crate::tools;
 
@@ -54,6 +57,10 @@ const MAX_ATTACHED_BYTES: usize = 300_000;
 const MAX_REQUESTS_PER_TURN: usize = 20;
 /// Diff lines shown on one edit card before the rest is summarized.
 const MAX_DIFF_LINES: usize = 80;
+/// A command the model runs is stopped after this long.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+/// Lines of a command's output shown on its card; the model gets all of it.
+const SHOWN_OUTPUT_LINES: usize = 12;
 
 const SYSTEM_PROMPT: &str = "\
 You are the assistant built into geckon, a code editor. The user talks to you in a side panel \
@@ -79,7 +86,13 @@ their editor immediately, in a tab, unsaved, and shows up in this panel as a dif
 Undo buttons. So do not repeat the changed code in your reply: once the edits are made, say in \
 a sentence or two what you changed, in which files, and anything they should check. Nothing is \
 written to disk until the user saves, and you cannot run commands, so say so plainly when \
-something still has to be built, run or tested.
+something still has to be built, run or tested, and you have not done so yourself.
+
+With a folder open you can also run shell commands in it with run_command, to build the project \
+or run its tests. The user has to allow each command and sees it first, so run what the task \
+needs and no more. Commands see the files on disk, not the unsaved edits in the editor: if you \
+have just changed files, ask the user to save them before you run something that depends on \
+the change.
 
 The panel shows plain text and renders only fenced code blocks, so put code in fenced blocks and \
 write everything else as plain prose without Markdown headings, tables or emphasis markers. \
@@ -115,12 +128,34 @@ struct EditCard {
     state: EditState,
 }
 
+enum CommandState {
+    /// Waiting for the user to allow or refuse it; the answer goes down the channel.
+    Asking(Option<oneshot::Sender<bool>>),
+    Running,
+    Finished {
+        /// The last lines of what it printed.
+        output: String,
+        /// How it ended, in words.
+        status: String,
+    },
+    Refused,
+    /// The turn ended before the command did.
+    Abandoned,
+}
+
+/// A shell command the model wants to run.
+struct CommandCard {
+    command: String,
+    state: CommandState,
+}
+
 enum Entry {
     User(String),
     Assistant(String),
     /// A message from the editor itself.
     Notice { text: String, is_error: bool },
     Edit(EditCard),
+    Command(CommandCard),
 }
 
 #[derive(PartialEq)]
@@ -417,7 +452,7 @@ impl AiPanel {
                 };
                 let outcome = match run {
                     ToolRun::Done(outcome) => outcome,
-                    ToolRun::Search(search) => search.await,
+                    ToolRun::Later(outcome) => outcome.await,
                 };
                 let is_error = outcome.is_err();
                 let (Ok(content) | Err(content)) = outcome;
@@ -486,7 +521,14 @@ impl AiPanel {
             tools::READ_FILE => self.read_file(input, cx),
             tools::LIST_FILES => self.list_files(input, cx),
             tools::SEARCH_FILES => match self.search_files(input, cx) {
-                Ok(search) => return ToolRun::Search(search),
+                Ok(search) => return ToolRun::Later(search),
+                Err(refusal) => Err(refusal),
+            },
+            tools::RUN_COMMAND => match self.run_command(input, cx) {
+                Ok(command) => {
+                    cx.notify();
+                    return ToolRun::Later(command);
+                }
                 Err(refusal) => Err(refusal),
             },
             name => Err(format!("There is no tool named {name}.")),
@@ -693,14 +735,112 @@ impl AiPanel {
         // Dropping the task, as stopping the turn does, also ends the search.
         let cancelled = Arc::new(AtomicBool::new(false));
         let guard = CancelOnDrop(cancelled.clone());
+        let matcher = Matcher::new(&query, false)?;
         let search = cx.background_spawn(async move {
             let limit = tools::MAX_SEARCH_MATCHES;
-            search_files(&root, &files, &unsaved, &query, limit, &cancelled)
+            search_files(&root, &files, &unsaved, &matcher, limit, &cancelled)
         });
         Ok(cx.spawn(async move |_, _| {
             let _guard = guard;
             Ok(tools::search_results(&search.await))
         }))
+    }
+
+    /// Shows the command the model wants to run and, once the user allows
+    /// it, runs it off the main thread.
+    fn run_command(
+        &mut self,
+        input: &Value,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<String, String>>, String> {
+        let command = input["command"].as_str().map(str::trim).unwrap_or_default();
+        if command.is_empty() {
+            return Err("run_command needs a string field: command.".into());
+        }
+        let command = command.to_string();
+        let Some(root) = self.project.read(cx).root().map(|root| root.to_path_buf()) else {
+            return Err("No folder is open, so there is nowhere to run commands.".into());
+        };
+        let (allow, allowed) = oneshot::channel();
+        self.entries.push(Entry::Command(CommandCard {
+            command: command.clone(),
+            state: CommandState::Asking(Some(allow)),
+        }));
+        let card = self.entries.len() - 1;
+        self.scroll.scroll_to_bottom();
+
+        Ok(cx.spawn(async move |this, cx| {
+            let gone = || "The panel was closed.".to_string();
+            if !allowed.await.unwrap_or(false) {
+                this.update(cx, |this, cx| this.set_command_state(card, CommandState::Refused, cx))
+                    .map_err(|_| gone())?;
+                return Err("The user did not allow this command. Do not try to get the same \
+                    thing done another way; say what you wanted to run and why, and let them \
+                    decide."
+                    .to_string());
+            }
+            this.update(cx, |this, cx| this.set_command_state(card, CommandState::Running, cx))
+                .map_err(|_| gone())?;
+            // Stopping the turn drops this task, and with it the command.
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let _guard = CancelOnDrop(cancelled.clone());
+            let finished = cx
+                .background_spawn(async move {
+                    command::run(&command, &root, COMMAND_TIMEOUT, &cancelled)
+                })
+                .await;
+            let (status, output) = match finished {
+                Ok(finished) => {
+                    let status = match finished.exit_code {
+                        _ if finished.timed_out => format!(
+                            "The command was stopped: it was still running after {} seconds.",
+                            COMMAND_TIMEOUT.as_secs()
+                        ),
+                        Some(0) => "The command succeeded.".to_string(),
+                        Some(code) => format!("The command failed with exit code {code}."),
+                        None => "The command was killed.".to_string(),
+                    };
+                    (status, finished.output)
+                }
+                Err(cause) => (format!("The command could not be started: {cause}."), String::new()),
+            };
+            let shown = last_lines(&output, SHOWN_OUTPUT_LINES);
+            this.update(cx, |this, cx| {
+                let state = CommandState::Finished {
+                    output: shown,
+                    status: status.clone(),
+                };
+                this.set_command_state(card, state, cx);
+                // The command may have written files the editor has open.
+                this.project
+                    .update(cx, |project, cx| project.files_changed(cx));
+            })
+            .map_err(|_| gone())?;
+            let output = if output.trim().is_empty() { "(It printed nothing.)" } else { &output };
+            // A failing build is an answer, not a broken tool: it goes back as
+            // a normal result.
+            Ok(format!("{status}\n{output}"))
+        }))
+    }
+
+    fn set_command_state(&mut self, card: usize, state: CommandState, cx: &mut Context<Self>) {
+        if let Some(Entry::Command(card)) = self.entries.get_mut(card) {
+            card.state = state;
+        }
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// The user's answer to a command waiting to be allowed.
+    fn answer_command(&mut self, card: usize, allow: bool, cx: &mut Context<Self>) {
+        if let Some(Entry::Command(card)) = self.entries.get_mut(card) {
+            if let CommandState::Asking(answer) = &mut card.state {
+                if let Some(answer) = answer.take() {
+                    answer.send(allow).ok();
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Puts back the text an edit replaced, if the edit is still where it was made.
@@ -752,6 +892,14 @@ impl AiPanel {
     /// attached again with the next message.
     fn fail(&mut self, reason: &str) {
         self.pending = None;
+        // A command that was waiting or running went down with the turn.
+        for entry in &mut self.entries {
+            if let Entry::Command(card) = entry {
+                if matches!(card.state, CommandState::Asking(_) | CommandState::Running) {
+                    card.state = CommandState::Abandoned;
+                }
+            }
+        }
         self.notice(&format!("{reason} {NOT_RECORDED}"), true);
     }
 
@@ -801,15 +949,36 @@ impl AiPanel {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .children(segments(text).into_iter().map(|segment| match segment.fence {
-                        Some(fence) => div()
-                            .p_2()
+                    .children(segments(text).into_iter().enumerate().map(|(block, segment)| {
+                        let Some(fence) = segment.fence else {
+                            return div().child(segment.text);
+                        };
+                        let code = segment.text.clone();
+                        div()
                             .rounded_md()
                             .bg(rgb(CODE_BLOCK))
-                            .font_family("Menlo")
-                            .text_size(px(12.))
-                            .child(self.render_code(&fence, segment.text)),
-                        None => div().child(segment.text),
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .px_2()
+                                    .pt_1()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(DIM))
+                                    .child(fence.clone())
+                                    .child(link(("copy-code", index * 1000 + block), "Copy").on_click(
+                                        cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .p_2()
+                                    .font_family("Menlo")
+                                    .text_size(px(12.))
+                                    .child(self.render_code(&fence, segment.text)),
+                            )
                     }))
                     .child(
                         link(("copy", index), "Copy").on_click(cx.listener(
@@ -820,6 +989,7 @@ impl AiPanel {
                     )
             }
             Entry::Edit(card) => self.render_edit(index, card, cx),
+            Entry::Command(card) => self.render_command(index, card, cx),
         })
     }
 
@@ -838,6 +1008,64 @@ impl AiPanel {
             (range.clone(), style)
         });
         StyledText::new(text).with_highlights(highlights.collect::<Vec<_>>())
+    }
+
+    fn render_command(&self, index: usize, card: &CommandCard, cx: &mut Context<Self>) -> gpui::Div {
+        let (status, output): (SharedString, Option<&str>) = match &card.state {
+            CommandState::Asking(_) => ("Run this command?".into(), None),
+            CommandState::Running => ("Running…".into(), None),
+            CommandState::Finished { output, status } => (status.clone().into(), Some(output)),
+            CommandState::Refused => ("Not allowed".into(), None),
+            CommandState::Abandoned => ("Stopped".into(), None),
+        };
+        let controls = matches!(card.state, CommandState::Asking(_)).then(|| {
+            div()
+                .flex()
+                .gap_3()
+                .child(link(("allow-command", index), "Allow").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| this.answer_command(index, true, cx),
+                )))
+                .child(link(("deny-command", index), "Deny").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| this.answer_command(index, false, cx),
+                )))
+        });
+        div()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(if controls.is_some() { ACCENT } else { BORDER }))
+            .bg(rgb(CODE_BLOCK))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .text_size(px(11.))
+                    .text_color(rgb(DIM))
+                    .child(status)
+                    .children(controls),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .font_family("Menlo")
+                    .text_size(px(12.))
+                    .child(format!("$ {}", card.command)),
+            )
+            .children(output.filter(|output| !output.is_empty()).map(|output| {
+                div()
+                    .px_2()
+                    .pb_1()
+                    .font_family("Menlo")
+                    .text_size(px(11.))
+                    .text_color(rgb(DIM))
+                    .child(output.to_string())
+            }))
     }
 
     fn render_edit(&self, index: usize, card: &EditCard, cx: &mut Context<Self>) -> gpui::Div {
@@ -913,10 +1141,21 @@ impl AiPanel {
     }
 }
 
-/// A tool call that has run, or one that is still running.
+/// A tool call that has run, or one whose result is still to come.
 enum ToolRun {
     Done(Result<String, String>),
-    Search(Task<Result<String, String>>),
+    Later(Task<Result<String, String>>),
+}
+
+/// The end of `text`: its last `count` lines.
+fn last_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let shown = &lines[lines.len().saturating_sub(count)..];
+    let mut result = shown.join("\n");
+    if shown.len() < lines.len() {
+        result.insert_str(0, "…\n");
+    }
+    result
 }
 
 /// Tells a background search to stop when whoever waits for it gives up.
@@ -1488,7 +1727,7 @@ mod tests {
         let requests = bodies(server);
         assert_eq!(requests.len(), 8);
         // With a folder open the model is told about it and gets every tool.
-        assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 6);
         let blocks = requests[0]["messages"][0]["content"].as_array().unwrap();
         assert_eq!(
             blocks[0]["text"],
@@ -1600,6 +1839,91 @@ mod tests {
         panel.read_with(cx, |panel, _| {
             assert!(matches!(panel.entries.last(), Some(Entry::Assistant(text)) if text == "Hello."));
         });
+    }
+
+    #[gpui::test]
+    fn a_command_runs_only_once_the_user_allows_it(cx: &mut TestAppContext) {
+        use crate::project::testing::TempProject;
+        let folder = TempProject::new(&[("a.txt", "old\n")]);
+        let (url, server) = serve(vec![
+            tool_call("t1", tools::RUN_COMMAND, json!({"command": "echo new > a.txt && cat a.txt"})),
+            tool_call("t2", tools::RUN_COMMAND, json!({"command": "rm a.txt"})),
+            answer("Done."),
+        ]);
+        let project = cx.new(|_| Project::new());
+        let editor = project.update(cx, |project, cx| {
+            project.set_root(&folder.root, cx).unwrap();
+            project.open(&folder.path("a.txt"), cx).unwrap()
+        });
+        cx.run_until_parked();
+        let panel = cx.new(|cx| {
+            let mut panel = AiPanel::new(project.clone(), cx);
+            panel.connect = Box::new(move || Some(test_client(url.clone())));
+            panel
+        });
+        panel.update(cx, |panel, cx| {
+            panel.input.update(cx, |input, cx| input.set_text("Update a.txt", cx));
+            panel.submit(cx);
+        });
+        // Lets the turn run until a command is waiting for an answer, or the
+        // turn is over.
+        let wait = |cx: &mut TestAppContext| -> Option<usize> {
+            for _ in 0..1000 {
+                cx.run_until_parked();
+                let waiting = panel.read_with(cx, |panel, _| {
+                    let asking = |entry: &Entry| {
+                        matches!(entry, Entry::Command(card) if matches!(card.state, CommandState::Asking(_)))
+                    };
+                    (panel.entries.iter().position(asking), panel.pending.is_none())
+                });
+                match waiting {
+                    (Some(card), _) => return Some(card),
+                    (None, true) => return None,
+                    (None, false) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            panic!("the turn neither asked nor finished");
+        };
+
+        // Nothing has run while the first command waits.
+        let first = wait(cx).expect("the first command should ask");
+        assert_eq!(folder.read("a.txt"), "old\n");
+        panel.update(cx, |panel, cx| panel.answer_command(first, true, cx));
+        let second = wait(cx).expect("the second command should ask");
+        assert_eq!(folder.read("a.txt"), "new\n");
+        // The open file follows what the command wrote.
+        assert_eq!(file_text(&editor, cx), "new\n");
+        panel.update(cx, |panel, cx| panel.answer_command(second, false, cx));
+        assert_eq!(wait(cx), None);
+        assert!(folder.path("a.txt").exists());
+
+        let requests = bodies(server);
+        let (output, is_error) = tool_result(&requests, 1);
+        assert!(!is_error && output.starts_with("The command succeeded.") && output.contains("new"), "{output}");
+        let (refusal, is_error) = tool_result(&requests, 2);
+        assert!(is_error && refusal.contains("did not allow"), "{refusal}");
+        panel.read_with(cx, |panel, _| {
+            let states: Vec<&str> = panel
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Command(card) => Some(match &card.state {
+                        CommandState::Finished { status, .. } => status.as_str(),
+                        CommandState::Refused => "refused",
+                        _ => "other",
+                    }),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(states, ["The command succeeded.", "refused"]);
+        });
+    }
+
+    #[test]
+    fn a_command_card_shows_the_end_of_the_output() {
+        assert_eq!(last_lines("a\nb\nc\n", 2), "…\nb\nc");
+        assert_eq!(last_lines("a\nb\n", 5), "a\nb");
+        assert_eq!(last_lines("", 5), "");
     }
 
     #[gpui::test]

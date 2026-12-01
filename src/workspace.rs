@@ -14,6 +14,8 @@ use crate::buffer::Buffer;
 use crate::editor::Editor;
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::find_bar::{FindBar, FindBarEvent};
+use crate::inline_edit::{self, InlineEditEvent};
+use crate::language_servers::LanguageServers;
 use crate::picker::{Picker, PickerEvent};
 use crate::project::{Project, ProjectEvent};
 use crate::search_panel::{SearchPanel, SearchPanelEvent};
@@ -50,6 +52,8 @@ actions!(
         FindNext,
         FindPrevious,
         FindInFiles,
+        InlineEdit,
+        GoBack,
         Quit,
     ]
 );
@@ -82,6 +86,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-g", FindNext, None),
         KeyBinding::new("cmd-shift-g", FindPrevious, None),
         KeyBinding::new("cmd-shift-f", FindInFiles, None),
+        KeyBinding::new("cmd-k", InlineEdit, None),
+        KeyBinding::new("ctrl--", GoBack, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
 }
@@ -104,6 +110,8 @@ pub struct Workspace {
     ai_panel: Entity<AiPanel>,
     ai_panel_visible: bool,
     find_bar: Entity<FindBar>,
+    inline_edit: Entity<inline_edit::InlineEdit>,
+    language_servers: Entity<LanguageServers>,
     /// The pop-up over the window, while one is open.
     picker: Option<Entity<Picker>>,
     /// The last file error, shown in the status bar until the next file command.
@@ -141,6 +149,7 @@ impl Workspace {
                 this.save_session(cx);
             }
             ProjectEvent::Escaped => this.find_bar.update(cx, |bar, cx| bar.close(cx)),
+            ProjectEvent::FilesChanged => this.file_tree.update(cx, |tree, cx| tree.refresh(cx)),
         })
         .detach();
         let find_bar = cx.new(|cx| FindBar::new(project.clone(), window, cx));
@@ -154,6 +163,14 @@ impl Workspace {
             FileTreeEvent::Open(path) => this.open_path(path, window, cx),
         })
         .detach();
+        let inline_edit = cx.new(|cx| inline_edit::InlineEdit::new(project.clone(), cx));
+        cx.subscribe_in(&inline_edit, window, |this, _, event, window, cx| match event {
+            InlineEditEvent::Dismissed => this.focus_tab(window, cx),
+        })
+        .detach();
+        let language_servers = cx.new(|cx| LanguageServers::new(project.clone(), cx));
+        // A server coming up, or failing to, shows in the status bar.
+        cx.observe(&language_servers, |_, _, cx| cx.notify()).detach();
         let search_panel = cx.new(|cx| SearchPanel::new(project.clone(), cx));
         cx.subscribe_in(&search_panel, window, |this, _, event, window, cx| match event {
             SearchPanelEvent::Open { path, line, column, len } => {
@@ -193,6 +210,8 @@ impl Workspace {
             ai_panel,
             ai_panel_visible: true,
             find_bar,
+            inline_edit,
+            language_servers,
             picker: None,
             error,
             session_file: None,
@@ -275,10 +294,10 @@ impl Workspace {
         }
     }
 
-    /// Picks up files created, removed or renamed on disk.
+    /// Picks up files created, removed, renamed or rewritten on disk.
     fn refresh_files(&mut self, cx: &mut Context<Self>) {
-        self.file_tree.update(cx, |tree, cx| tree.refresh(cx));
-        self.project.update(cx, |project, cx| project.reindex(cx));
+        self.project
+            .update(cx, |project, cx| project.files_changed(cx));
     }
 
     /// Opens a file in a tab and moves the keyboard there.
@@ -706,6 +725,18 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Cmd-K: rewrite the selection by instruction.
+    fn edit_inline(&mut self, _: &InlineEdit, window: &mut Window, cx: &mut Context<Self>) {
+        self.inline_edit.update(cx, |bar, cx| bar.open(window, cx));
+    }
+
+    /// Ctrl-Minus: back to where "go to definition" was asked from.
+    fn go_back(&mut self, _: &GoBack, window: &mut Window, cx: &mut Context<Self>) {
+        self.language_servers
+            .update(cx, |servers, cx| servers.go_back(cx));
+        self.focus_tab(window, cx);
+    }
+
     fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
         self.open_find_bar(false, window, cx);
     }
@@ -836,6 +867,9 @@ impl Render for Workspace {
         let project = self.project.read(cx);
         let has_folder = project.root().is_some();
         let editor = project.active_editor().cloned();
+        let server_status = self.language_servers.read(cx).status(cx);
+        let mut problem = None;
+        let mut completion = None;
         let status = match &editor {
             Some(editor) => {
                 let editor = editor.read(cx);
@@ -848,15 +882,56 @@ impl Render for Workspace {
                 if buffer.is_dirty() {
                     file.push_str(" ●");
                 }
-                let language = buffer.language_name().unwrap_or("Plain text");
-                let position = format!(
-                    "Ln {line}, Col {column}  ·  {} lines  ·  {language}",
-                    buffer.line_count()
-                );
-                (file, position)
+                // The problem under the cursor, in one line.
+                problem = editor.diagnostic_at_cursor().map(|problem| {
+                    let message = problem.message.lines().next().unwrap_or_default().to_string();
+                    (message, problem.severity.color())
+                });
+                completion = editor.completion_view();
+                let mut parts = Vec::new();
+                match editor.problem_counts() {
+                    (0, 0) => {}
+                    (errors, warnings) => parts.push(format!("✕ {errors}  ⚠ {warnings}")),
+                }
+                parts.extend(server_status);
+                parts.push(format!("Ln {line}, Col {column}"));
+                parts.push(format!("{} lines", buffer.line_count()));
+                parts.push(buffer.language_name().unwrap_or("Plain text").to_string());
+                (file, parts.join("  ·  "))
             }
             None => (project.name().unwrap_or_default(), String::new()),
         };
+        let completion = completion.map(|menu| {
+            let rows = menu.rows.into_iter().enumerate().map(|(row, (label, detail))| {
+                div()
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_2()
+                    .when(row == menu.selected, |this| this.bg(rgb(0x2c313a)))
+                    .child(div().flex_none().child(label))
+                    .child(div().truncate().text_color(rgb(TAB_TEXT)).child(detail))
+            });
+            div()
+                .absolute()
+                .left(menu.origin.x)
+                .top(menu.origin.y)
+                .w(px(420.))
+                .flex()
+                .flex_col()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(0x3a3d44))
+                .bg(rgb(0x232428))
+                .shadow_lg()
+                .overflow_hidden()
+                .font_family("Menlo")
+                .text_size(px(12.))
+                .text_color(rgb(ACTIVE_TAB_TEXT))
+                .children(rows)
+        });
+        let branch = project.branch().map(|branch| format!("⎇ {branch}"));
 
         let center = match editor {
             Some(editor) => div()
@@ -883,6 +958,11 @@ impl Render for Workspace {
             .read(cx)
             .is_open()
             .then(|| self.find_bar.clone());
+        let inline_edit = self
+            .inline_edit
+            .read(cx)
+            .is_open()
+            .then(|| self.inline_edit.clone());
 
         div()
             .key_context("Workspace")
@@ -910,6 +990,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::find_next))
             .on_action(cx.listener(Self::find_previous))
             .on_action(cx.listener(Self::find_in_files))
+            .on_action(cx.listener(Self::edit_inline))
+            .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::quit))
             .child(
                 div()
@@ -930,6 +1012,7 @@ impl Render for Workspace {
                             .flex_col()
                             .child(tabs)
                             .children(find_bar)
+                            .children(inline_edit)
                             .child(center),
                     )
                     .when(self.ai_panel_visible, |this| this.child(self.ai_panel.clone())),
@@ -946,12 +1029,23 @@ impl Render for Workspace {
                     .bg(rgb(STATUS_BAR))
                     .text_size(px(12.))
                     .text_color(rgb(STATUS_TEXT))
-                    .child(match self.error.clone() {
-                        Some(error) => div().text_color(rgb(STATUS_ERROR)).child(error),
-                        None => div().child(status.0),
-                    })
-                    .child(status.1),
+                    .child(
+                        div()
+                            .flex()
+                            .gap_4()
+                            .overflow_hidden()
+                            .children(branch.map(|branch| div().flex_none().child(branch)))
+                            .child(match (self.error.clone(), problem) {
+                                (Some(error), _) => div().text_color(rgb(STATUS_ERROR)).child(error),
+                                (None, Some((message, color))) => {
+                                    div().truncate().text_color(rgb(color)).child(message)
+                                }
+                                (None, None) => div().truncate().child(status.0),
+                            }),
+                    )
+                    .child(div().flex_none().child(status.1)),
             )
+            .children(completion)
             .children(self.picker.clone())
     }
 }
@@ -1188,6 +1282,111 @@ mod tests {
             .update(cx, |workspace, _, cx| workspace.project.read(cx).root().map(Path::to_path_buf))
             .unwrap();
         assert_eq!(root, Some(folder.root.clone()));
+    }
+
+    /// Lets the app run until `done` holds. Requests to the model go through
+    /// a real socket, so the test executor alone cannot wait for them.
+    fn wait_until(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timed out");
+    }
+
+    #[gpui::test]
+    fn the_selection_is_rewritten_in_place_by_instruction(cx: &mut TestAppContext) {
+        use crate::ai::testing::{serve, test_client, text_response};
+        let folder = TempProject::new(&[("a.rs", "fn a() {\n    old();\n}\n")]);
+        let (url, server) = serve(vec![
+            text_response("    first();"),
+            text_response("```rust\n    second();\n```"),
+        ]);
+        let window = open(&folder.path("a.rs"), cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let reviewing = |cx: &mut VisualTestContext| {
+            window
+                .update(cx, |workspace, _, cx| workspace.inline_edit.read(cx).is_reviewing())
+                .unwrap()
+        };
+        window
+            .update(&mut cx, |workspace, _, cx| {
+                workspace
+                    .inline_edit
+                    .update(cx, |bar, _| bar.connect_with(move || Some(test_client(url.clone()))));
+            })
+            .unwrap();
+
+        // With nothing selected the cursor's line is what gets rewritten.
+        cx.simulate_keystrokes("down cmd-k");
+        cx.simulate_input("rename");
+        cx.simulate_keystrokes("enter");
+        wait_until(&mut cx, reviewing);
+        assert_eq!(file_text(window, &mut cx), "fn a() {\n    first();\n}\n");
+        // Escape takes the change back and returns to the file.
+        cx.simulate_keystrokes("escape");
+        assert_eq!(file_text(window, &mut cx), "fn a() {\n    old();\n}\n");
+        cx.simulate_input("x");
+        assert!(file_text(window, &mut cx).contains("x"));
+        cx.simulate_keystrokes("backspace");
+
+        cx.simulate_keystrokes("cmd-k");
+        cx.simulate_input("again");
+        cx.simulate_keystrokes("enter");
+        wait_until(&mut cx, reviewing);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(file_text(window, &mut cx), "fn a() {\n    second();\n}\n");
+        assert!(!window.update(&mut cx, |workspace, _, cx| workspace.inline_edit.read(cx).is_open()).unwrap());
+
+        // The model was shown the file, the passage and the instruction.
+        let requests = server.join().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        // No folder is open here, so the file goes by its full path.
+        let file = blocks[0]["text"].as_str().unwrap();
+        assert!(file.starts_with("<file path=\"/") && file.contains("a.rs\">\nfn a() {"), "{file}");
+        assert_eq!(blocks[1]["text"], "<passage lines=\"2-2\">\n    old();\n</passage>");
+        assert_eq!(blocks[2]["text"], "rename");
+        assert!(body.get("tools").is_none());
+    }
+
+    #[gpui::test]
+    fn the_completion_menu_is_drawn_over_the_file_and_tab_accepts(cx: &mut TestAppContext) {
+        use crate::editor::{Completion, Diagnostic, Severity};
+        let folder = TempProject::new(&[("a.rs", "fn main() {\n    pri\n}\n")]);
+        let window = open(&folder.path("a.rs"), cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let editor = window
+            .update(&mut cx, |workspace, _, cx| workspace.active_editor(cx).unwrap())
+            .unwrap();
+        editor.update(&mut cx, |editor, cx| {
+            editor.go_to(2, 8, cx);
+            let offer = |label: &str| Completion {
+                label: label.to_string(),
+                detail: "macro".to_string(),
+                insert_text: label.to_string(),
+                filter_text: label.to_lowercase(),
+                sort_text: label.to_string(),
+            };
+            editor.show_completions(16, vec![offer("println!"), offer("print!")], cx);
+            editor.set_diagnostics(
+                vec![Diagnostic {
+                    range: 16..19,
+                    severity: Severity::Error,
+                    message: "cannot find value `pri`".to_string(),
+                }],
+                cx,
+            );
+        });
+        // A frame with the menu and the underline in it.
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down tab");
+        assert_eq!(file_text(window, &mut cx), "fn main() {\n    println!\n}\n");
+        cx.run_until_parked();
     }
 
     #[gpui::test]

@@ -1,0 +1,1002 @@
+//! Language servers for the open files: one per language, started when a
+//! file of that language is first opened.
+//!
+//! Each open file is kept in step with its server, which reports problems
+//! back and answers where a name is defined and how a word could end.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use futures::StreamExt;
+use futures::channel::oneshot;
+use gpui::{App, Context, Entity, EntityId, Subscription, Task, WeakEntity, prelude::*};
+use serde_json::{Value, json};
+
+use crate::editor::{Completion, Diagnostic, Editor, EditorEvent, Severity};
+use crate::lsp::{self, Connection, Encoding, Process, ServerKind};
+use crate::project::{Project, ProjectEvent};
+
+/// Edits are sent to the server once typing has paused this long, so that a
+/// burst of keystrokes costs one message.
+const SYNC_DELAY: Duration = Duration::from_millis(200);
+/// More completions than this are not taken from one answer.
+const MAX_COMPLETIONS: usize = 1000;
+
+/// Starts a server of a kind in a folder. The real one launches a process;
+/// tests hand out a connection to a fake.
+type Start =
+    dyn Fn(&'static ServerKind, &Path) -> Result<(Option<Process>, Connection), String> + Send + Sync;
+
+struct Server {
+    outgoing: mpsc::Sender<Value>,
+    next_id: Cell<i64>,
+    /// Requests the server has not answered yet.
+    waiting: RefCell<HashMap<i64, oneshot::Sender<Value>>>,
+    /// How the server counts characters; `None` until it has answered
+    /// `initialize`, before which nothing else may be sent.
+    encoding: Cell<Option<Encoding>>,
+    _process: Option<Process>,
+    _reader: Task<()>,
+}
+
+impl Server {
+    fn notify(&self, method: &str, params: Value) {
+        let message = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        self.outgoing.send(message).ok();
+    }
+
+    /// Sends a request. The answer is the whole response message, with
+    /// either a `result` or an `error` in it.
+    fn request(&self, method: &str, params: Value) -> oneshot::Receiver<Value> {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        let (answer, answered) = oneshot::channel();
+        self.waiting.borrow_mut().insert(id, answer);
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.outgoing.send(message).ok();
+        answered
+    }
+}
+
+/// An open file as its server knows it.
+struct Document {
+    editor: WeakEntity<Editor>,
+    kind: &'static ServerKind,
+    language_id: &'static str,
+    path: PathBuf,
+    uri: String,
+    /// The version of the buffer the server has; `None` until the file has
+    /// been opened with it.
+    synced: Option<u64>,
+    /// Counts the texts sent for this file, as the protocol asks.
+    version: i64,
+    was_dirty: bool,
+    /// The pending send of edits made since `synced`.
+    flush: Option<Task<()>>,
+    /// The completion request in flight; a newer one replaces it.
+    completion: Option<Task<()>>,
+    _subscriptions: [Subscription; 2],
+}
+
+pub struct LanguageServers {
+    project: Entity<Project>,
+    /// The folder the servers were started for.
+    root: Option<PathBuf>,
+    servers: HashMap<&'static str, Rc<Server>>,
+    starting: HashSet<&'static str>,
+    /// Servers that could not be started, or stopped, and why.
+    failed: HashMap<&'static str, String>,
+    documents: HashMap<EntityId, Document>,
+    start: Arc<Start>,
+    /// Where "go to definition" was asked from, most recent last.
+    history: Vec<(PathBuf, usize)>,
+}
+
+impl LanguageServers {
+    pub fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
+        let start = |kind: &'static ServerKind, folder: &Path| {
+            // Tests of the rest of the app must not launch real servers.
+            if cfg!(test) {
+                return Err(format!("{} is not started in tests", kind.name));
+            }
+            lsp::start(kind, folder).map(|(process, connection)| (Some(process), connection))
+        };
+        Self::with_start(project, Arc::new(start), cx)
+    }
+
+    fn with_start(project: Entity<Project>, start: Arc<Start>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&project, |this, _, cx| this.sync_tabs(cx)).detach();
+        // Coming back to the window is a good moment to try again a server
+        // that was missing: the user may just have installed it.
+        cx.subscribe(&project, |this, _, event, cx| {
+            if matches!(event, ProjectEvent::FilesChanged) {
+                this.retry_failed(cx);
+            }
+        })
+        .detach();
+        let mut servers = Self {
+            project,
+            root: None,
+            servers: HashMap::new(),
+            starting: HashSet::new(),
+            failed: HashMap::new(),
+            documents: HashMap::new(),
+            start,
+            history: Vec::new(),
+        };
+        servers.sync_tabs(cx);
+        servers
+    }
+
+    /// What the user should know about the server of the file on screen:
+    /// that it is still starting, or why it is not there.
+    pub fn status(&self, cx: &App) -> Option<String> {
+        let editor = self.project.read(cx).active_editor()?;
+        let document = self.documents.get(&editor.entity_id())?;
+        let name = document.kind.name;
+        if let Some(reason) = self.failed.get(name) {
+            return Some(reason.clone());
+        }
+        let ready = self
+            .servers
+            .get(name)
+            .is_some_and(|server| server.encoding.get().is_some());
+        (!ready).then(|| format!("{name} is starting…"))
+    }
+
+    /// Gives the servers that could not be started, or that stopped, another
+    /// chance.
+    fn retry_failed(&mut self, cx: &mut Context<Self>) {
+        if self.failed.is_empty() {
+            return;
+        }
+        self.failed.clear();
+        let wanted: Vec<(&'static ServerKind, PathBuf)> = self
+            .documents
+            .values()
+            .map(|document| (document.kind, document.path.clone()))
+            .collect();
+        for (kind, path) in wanted {
+            self.ensure_server(kind, &path, cx);
+        }
+        cx.notify();
+    }
+
+    /// Brings the set of files the servers know in line with the open tabs.
+    fn sync_tabs(&mut self, cx: &mut Context<Self>) {
+        let project = self.project.read(cx);
+        let root = project.root().map(Path::to_path_buf);
+        let tabs = project.tabs().to_vec();
+        if root != self.root {
+            // Another folder: the servers were started for the old one.
+            self.root = root;
+            self.documents.clear();
+            self.servers.clear();
+            self.starting.clear();
+            self.failed.clear();
+            self.history.clear();
+        }
+
+        let open: HashSet<EntityId> = tabs.iter().map(|tab| tab.entity_id()).collect();
+        let closed: Vec<EntityId> = self
+            .documents
+            .keys()
+            .filter(|id| !open.contains(id))
+            .copied()
+            .collect();
+        for id in closed {
+            self.close_document(id);
+        }
+        for editor in tabs {
+            let id = editor.entity_id();
+            let target = {
+                let buffer = editor.read(cx).buffer();
+                let server = buffer.language_name().and_then(lsp::server_for);
+                buffer.path().map(Path::to_path_buf).zip(server)
+            };
+            // A file saved under another name is another file to the server.
+            let unchanged = match (self.documents.get(&id), &target) {
+                (Some(document), Some((path, (kind, _)))) => {
+                    document.path == *path && std::ptr::eq(document.kind, *kind)
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if unchanged {
+                continue;
+            }
+            self.close_document(id);
+            if let Some((path, (kind, language_id))) = target {
+                self.open_document(&editor, path, kind, language_id, cx);
+            }
+        }
+    }
+
+    fn open_document(
+        &mut self,
+        editor: &Entity<Editor>,
+        path: PathBuf,
+        kind: &'static ServerKind,
+        language_id: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let subscriptions = [
+            cx.observe(editor, |this, editor, cx| this.buffer_changed(&editor, cx)),
+            cx.subscribe(editor, |this, editor, event, cx| match event {
+                EditorEvent::CompletionRequested => this.complete(&editor, cx),
+                EditorEvent::DefinitionRequested => this.go_to_definition(&editor, cx),
+                _ => {}
+            }),
+        ];
+        let id = editor.entity_id();
+        self.documents.insert(
+            id,
+            Document {
+                editor: editor.downgrade(),
+                kind,
+                language_id,
+                uri: lsp::path_to_uri(&path),
+                path: path.clone(),
+                synced: None,
+                version: 0,
+                was_dirty: false,
+                flush: None,
+                completion: None,
+                _subscriptions: subscriptions,
+            },
+        );
+        self.ensure_server(kind, &path, cx);
+        self.did_open(id, cx);
+    }
+
+    fn close_document(&mut self, id: EntityId) {
+        let Some(document) = self.documents.remove(&id) else {
+            return;
+        };
+        if let (Some(_), Some(server)) = (document.synced, self.servers.get(document.kind.name)) {
+            server.notify("textDocument/didClose", json!({"textDocument": {"uri": document.uri}}));
+        }
+    }
+
+    /// Starts the server of a kind unless it is running, starting, or has
+    /// already failed.
+    fn ensure_server(&mut self, kind: &'static ServerKind, file: &Path, cx: &mut Context<Self>) {
+        let name = kind.name;
+        if self.servers.contains_key(name) || self.starting.contains(name) || self.failed.contains_key(name) {
+            return;
+        }
+        // Without an open folder the file's own folder is the workspace.
+        let Some(folder) = self.root.clone().or_else(|| file.parent().map(Path::to_path_buf)) else {
+            return;
+        };
+        self.starting.insert(name);
+        let start = self.start.clone();
+        let started = cx.background_spawn({
+            let folder = folder.clone();
+            async move { start(kind, &folder) }
+        });
+        cx.spawn(async move |this, cx| {
+            let started = started.await;
+            this.update(cx, |this, cx| {
+                // The folder may have changed while the server was starting.
+                if !this.starting.remove(name) || this.root.as_ref().is_some_and(|root| *root != folder) {
+                    return;
+                }
+                match started {
+                    Ok((process, connection)) => this.attach(kind, process, connection, &folder, cx),
+                    Err(reason) => {
+                        this.failed.insert(name, reason);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Takes up the conversation with a server that has just started.
+    fn attach(
+        &mut self,
+        kind: &'static ServerKind,
+        process: Option<Process>,
+        connection: Connection,
+        folder: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let name = kind.name;
+        let outgoing = connection.sender();
+        let mut incoming = connection.incoming;
+        let reader = cx.spawn(async move |this, cx| {
+            while let Some(message) = incoming.next().await {
+                if this.update(cx, |this, cx| this.on_message(name, message, cx)).is_err() {
+                    return;
+                }
+            }
+            // The server closed its side: it has exited or crashed.
+            this.update(cx, |this, cx| {
+                let reason = this
+                    .servers
+                    .remove(name)
+                    .and_then(|server| server._process.as_ref()?.last_words())
+                    .map_or(format!("{name} has stopped"), |words| {
+                        if words.starts_with(name) { words } else { format!("{name} has stopped: {words}") }
+                    });
+                this.failed.insert(name, reason);
+                for document in this.documents.values_mut() {
+                    if document.kind.name == name {
+                        document.synced = None;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        let server = Rc::new(Server {
+            outgoing,
+            next_id: Cell::new(1),
+            waiting: RefCell::default(),
+            encoding: Cell::new(None),
+            _process: process,
+            _reader: reader,
+        });
+        let initialized = server.request("initialize", lsp::initialize_params(folder));
+        self.servers.insert(name, server.clone());
+        cx.spawn(async move |this, cx| {
+            let Ok(answer) = initialized.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let capabilities = &answer["result"]["capabilities"];
+                server.encoding.set(Some(Encoding::from_capabilities(capabilities)));
+                server.notify("initialized", json!({}));
+                // Files opened while the server was starting are opened with it now.
+                let waiting: Vec<EntityId> = this
+                    .documents
+                    .iter()
+                    .filter(|(_, document)| document.kind.name == name)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in waiting {
+                    this.did_open(id, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The server of a document and how it counts, once it is ready.
+    fn ready_server(&self, id: EntityId) -> Option<(Rc<Server>, Encoding)> {
+        let document = self.documents.get(&id)?;
+        let server = self.servers.get(document.kind.name)?;
+        Some((server.clone(), server.encoding.get()?))
+    }
+
+    fn did_open(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        let Some((server, _)) = self.ready_server(id) else {
+            return;
+        };
+        let Some(document) = self.documents.get_mut(&id) else {
+            return;
+        };
+        let Some(editor) = document.editor.upgrade() else {
+            return;
+        };
+        if document.synced.is_some() {
+            return;
+        }
+        let buffer = editor.read(cx).buffer();
+        document.version += 1;
+        document.synced = Some(buffer.version());
+        document.was_dirty = buffer.is_dirty();
+        server.notify(
+            "textDocument/didOpen",
+            json!({"textDocument": {
+                "uri": document.uri,
+                "languageId": document.language_id,
+                "version": document.version,
+                "text": buffer.text(),
+            }}),
+        );
+    }
+
+    /// An editor changed: its text, or just its cursor.
+    fn buffer_changed(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+        let id = editor.entity_id();
+        let Some(document) = self.documents.get_mut(&id) else {
+            return;
+        };
+        let Some(synced) = document.synced else {
+            return;
+        };
+        let buffer = editor.read(cx).buffer();
+        let (version, dirty) = (buffer.version(), buffer.is_dirty());
+        let saved = document.was_dirty && !dirty;
+        document.was_dirty = dirty;
+        if version != synced && document.flush.is_none() {
+            document.flush = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SYNC_DELAY).await;
+                this.update(cx, |this, cx| this.flush(id, cx)).ok();
+            }));
+        }
+        if saved {
+            // A save is when servers run their slower checks, such as a build.
+            self.flush(id, cx);
+            if let (Some((server, _)), Some(document)) = (self.ready_server(id), self.documents.get(&id)) {
+                server.notify("textDocument/didSave", json!({"textDocument": {"uri": document.uri}}));
+            }
+        }
+    }
+
+    /// Sends the file's current text if the server has an older one.
+    fn flush(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        let Some((server, _)) = self.ready_server(id) else {
+            return;
+        };
+        let Some(document) = self.documents.get_mut(&id) else {
+            return;
+        };
+        document.flush = None;
+        let Some(editor) = document.editor.upgrade() else {
+            return;
+        };
+        let buffer = editor.read(cx).buffer();
+        if document.synced.is_none() || document.synced == Some(buffer.version()) {
+            return;
+        }
+        document.version += 1;
+        document.synced = Some(buffer.version());
+        server.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": {"uri": document.uri, "version": document.version},
+                // A change without a range replaces the whole text.
+                "contentChanges": [{"text": buffer.text()}],
+            }),
+        );
+    }
+
+    fn on_message(&mut self, name: &'static str, message: Value, cx: &mut Context<Self>) {
+        let Some(server) = self.servers.get(name).cloned() else {
+            return;
+        };
+        let id = message.get("id").filter(|id| !id.is_null());
+        match (id, message["method"].as_str()) {
+            // The server asks something of the editor. It has to get an
+            // answer, or it may wait for one for ever.
+            (Some(id), Some(method)) => {
+                let result = match method {
+                    // No settings to give: one "nothing" per item asked about.
+                    "workspace/configuration" => {
+                        let items = message["params"]["items"].as_array().map_or(0, Vec::len);
+                        Value::Array(vec![Value::Null; items])
+                    }
+                    _ => Value::Null,
+                };
+                let answer = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                server.outgoing.send(answer).ok();
+            }
+            (Some(id), None) => {
+                let waiter = id.as_i64().and_then(|id| server.waiting.borrow_mut().remove(&id));
+                if let Some(waiter) = waiter {
+                    waiter.send(message).ok();
+                }
+            }
+            (None, Some("textDocument/publishDiagnostics")) => {
+                self.on_diagnostics(name, &message["params"], cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_diagnostics(&mut self, name: &'static str, params: &Value, cx: &mut Context<Self>) {
+        let Some(encoding) = self.servers.get(name).and_then(|server| server.encoding.get()) else {
+            return;
+        };
+        let Some(path) = params["uri"].as_str().and_then(lsp::uri_to_path) else {
+            return;
+        };
+        let Some(document) = self
+            .documents
+            .values()
+            .find(|document| document.kind.name == name && document.path == path)
+        else {
+            return;
+        };
+        let Some(editor) = document.editor.upgrade() else {
+            return;
+        };
+        editor.update(cx, |editor, cx| {
+            let buffer = editor.buffer();
+            let diagnostics = params["diagnostics"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|diagnostic| Diagnostic {
+                    range: encoding.offset(buffer, &diagnostic["range"]["start"])
+                        ..encoding.offset(buffer, &diagnostic["range"]["end"]),
+                    severity: match diagnostic["severity"].as_u64() {
+                        Some(1) | None => Severity::Error,
+                        Some(2) => Severity::Warning,
+                        Some(_) => Severity::Info,
+                    },
+                    message: diagnostic["message"].as_str().unwrap_or_default().to_string(),
+                })
+                .collect();
+            editor.set_diagnostics(diagnostics, cx);
+        });
+    }
+
+    /// Asks the server how the word at the cursor could end.
+    fn complete(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+        let id = editor.entity_id();
+        // The server has to know the letter that was just typed.
+        self.flush(id, cx);
+        let Some((server, encoding)) = self.ready_server(id) else {
+            return;
+        };
+        let Some(document) = self.documents.get_mut(&id) else {
+            return;
+        };
+        let (anchor, position) = {
+            let editor = editor.read(cx);
+            let cursor = editor.selected_range().end;
+            (editor.completion_anchor(), encoding.position(editor.buffer(), cursor))
+        };
+        let answer = server.request(
+            "textDocument/completion",
+            json!({"textDocument": {"uri": document.uri}, "position": position}),
+        );
+        let editor = editor.downgrade();
+        document.completion = Some(cx.spawn(async move |_, cx| {
+            let Ok(answer) = answer.await else {
+                return;
+            };
+            let items = completions(&answer["result"]);
+            if !items.is_empty() {
+                editor
+                    .update(cx, |editor, cx| editor.show_completions(anchor, items, cx))
+                    .ok();
+            }
+        }));
+    }
+
+    /// Asks the server where the name at the cursor is defined and goes there.
+    fn go_to_definition(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+        let id = editor.entity_id();
+        self.flush(id, cx);
+        let Some((server, encoding)) = self.ready_server(id) else {
+            return;
+        };
+        let Some(document) = self.documents.get(&id) else {
+            return;
+        };
+        let (cursor, position) = {
+            let editor = editor.read(cx);
+            let cursor = editor.selected_range().end;
+            (cursor, encoding.position(editor.buffer(), cursor))
+        };
+        let answer = server.request(
+            "textDocument/definition",
+            json!({"textDocument": {"uri": document.uri}, "position": position}),
+        );
+        let from = (document.path.clone(), cursor);
+        cx.spawn(async move |this, cx| {
+            let Ok(answer) = answer.await else {
+                return;
+            };
+            // One location, a list of them, or a list of links to them.
+            let result = &answer["result"];
+            let location = result.as_array().map_or(result, |list| list.first().unwrap_or(&Value::Null));
+            let uri = location["uri"].as_str().or(location["targetUri"].as_str());
+            let range = if location["range"].is_null() {
+                &location["targetSelectionRange"]
+            } else {
+                &location["range"]
+            };
+            let Some(path) = uri.and_then(lsp::uri_to_path) else {
+                return;
+            };
+            let start = range["start"].clone();
+            this.update(cx, |this, cx| {
+                let opened = this.project.update(cx, |project, cx| project.open(&path, cx));
+                if let Ok(target) = opened {
+                    this.history.push(from);
+                    target.update(cx, |target, cx| {
+                        let offset = encoding.offset(target.buffer(), &start);
+                        target.select_range(offset..offset, cx);
+                    });
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Returns to where "go to definition" was last asked from.
+    pub fn go_back(&mut self, cx: &mut Context<Self>) {
+        let Some((path, offset)) = self.history.pop() else {
+            return;
+        };
+        let opened = self.project.update(cx, |project, cx| project.open(&path, cx));
+        if let Ok(editor) = opened {
+            editor.update(cx, |editor, cx| editor.select_range(offset..offset, cx));
+        }
+    }
+}
+
+/// The completions in a server's answer, which is a list of items or an
+/// object holding one.
+fn completions(result: &Value) -> Vec<Completion> {
+    let items = result.as_array().or(result["items"].as_array());
+    items
+        .into_iter()
+        .flatten()
+        .take(MAX_COMPLETIONS)
+        .filter_map(|item| {
+            // Some servers pad the label with a space where an icon would go.
+            let label = item["label"].as_str()?.trim().to_string();
+            let text = item["textEdit"]["newText"]
+                .as_str()
+                .or(item["insertText"].as_str())
+                .unwrap_or(&label);
+            // Format 2 is a snippet with tab stops, which geckon does not have.
+            let insert_text = match item["insertTextFormat"].as_u64() {
+                Some(2) => lsp::snippet_text(text),
+                _ => text.to_string(),
+            };
+            let detail = item["detail"]
+                .as_str()
+                .or(item["labelDetails"]["detail"].as_str())
+                .unwrap_or_default();
+            Some(Completion {
+                // Details can run to several lines; the menu has room for one.
+                detail: detail.lines().next().unwrap_or_default().to_string(),
+                insert_text,
+                filter_text: item["filterText"].as_str().unwrap_or(&label).to_lowercase(),
+                sort_text: item["sortText"].as_str().unwrap_or(&label).to_string(),
+                label,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::lsp::testing::{FakeServer, connect};
+    use crate::project::testing::TempProject;
+
+    /// Lets the app run until `done` holds. The fake server is on a thread
+    /// of its own, which the test executor does not wait for.
+    fn wait_until(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            cx.executor().advance_clock(SYNC_DELAY);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out");
+    }
+
+    /// A project on `folder` with language servers that are fakes played by
+    /// `script`, one run of it per server started.
+    fn servers_with(
+        folder: &TempProject,
+        script: impl Fn(FakeServer) + Send + Sync + 'static,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Project>, Entity<LanguageServers>) {
+        let project = cx.new(|_| Project::new());
+        project.update(cx, |project, cx| project.set_root(&folder.root, cx).unwrap());
+        let script = Arc::new(script);
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let start = move |kind: &'static ServerKind, _: &Path| {
+            started.lock().unwrap().push(kind.name);
+            let (connection, server) = connect();
+            let script = script.clone();
+            std::thread::spawn(move || script(server));
+            Ok((None, connection))
+        };
+        let servers = cx.new(|cx| LanguageServers::with_start(project.clone(), Arc::new(start), cx));
+        (project, servers)
+    }
+
+    fn initialize(server: &mut FakeServer) {
+        let request = server.expect("initialize");
+        assert!(request["params"]["rootUri"].as_str().unwrap().starts_with("file:///"));
+        server.reply(&request, json!({"capabilities": {"positionEncoding": "utf-8"}}));
+        server.expect("initialized");
+    }
+
+    #[gpui::test]
+    fn a_file_is_kept_in_step_with_its_server_and_shows_its_problems(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("src/main.rs", "fn main() {\n    wrong();\n}\n"), ("notes.txt", "hi")]);
+        let (project, servers) = servers_with(
+            &folder,
+            |mut server| {
+                initialize(&mut server);
+                let opened = server.expect("textDocument/didOpen");
+                let document = &opened["params"]["textDocument"];
+                assert_eq!(document["languageId"], "rust");
+                assert_eq!(document["text"], "fn main() {\n    wrong();\n}\n");
+                let uri = document["uri"].clone();
+                // The server asks for settings before it reports anything.
+                server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "workspace/configuration",
+                    "params": {"items": [{}, {}]}}));
+                let settings = server.receive();
+                assert_eq!(settings, json!({"jsonrpc": "2.0", "id": 7, "result": [null, null]}));
+                server.send(json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
+                    "uri": uri,
+                    "diagnostics": [{
+                        "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 9}},
+                        "severity": 1,
+                        "message": "cannot find function `wrong`",
+                    }],
+                }}));
+                // An edit arrives as the whole new text, and a save is announced.
+                let changed = server.expect("textDocument/didChange");
+                assert_eq!(changed["params"]["contentChanges"][0]["text"], "fn main() {\n    right();\n}\n");
+                assert_eq!(changed["params"]["textDocument"]["version"], 2);
+                server.send(json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+                    "params": {"uri": uri, "diagnostics": []}}));
+                server.expect("textDocument/didSave");
+                server.expect("textDocument/didClose");
+                // Kept open until the client hangs up.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.receive()));
+            },
+            cx,
+        );
+        let editor = project.update(cx, |project, cx| {
+            // A file in a language without a server starts nothing.
+            project.open(&folder.path("notes.txt"), cx).unwrap();
+            project.open(&folder.path("src/main.rs"), cx).unwrap()
+        });
+        cx.run_until_parked();
+        assert_eq!(servers.read_with(cx, |servers, cx| servers.status(cx)).as_deref(), Some("rust-analyzer is starting…"));
+
+        wait_until(cx, |cx| editor.read_with(cx, |editor, _| editor.problem_counts() == (1, 0)));
+        assert_eq!(servers.read_with(cx, |servers, cx| servers.status(cx)), None);
+        editor.update(cx, |editor, cx| {
+            editor.go_to(2, 6, cx);
+            assert_eq!(editor.diagnostic_at_cursor().unwrap().message, "cannot find function `wrong`");
+            editor.replace(16..21, "right", cx);
+        });
+        wait_until(cx, |cx| editor.read_with(cx, |editor, _| editor.problem_counts() == (0, 0)));
+        editor.update(cx, |editor, cx| editor.save(cx).unwrap());
+        cx.run_until_parked();
+        project.update(cx, |project, cx| project.close(1, cx));
+        cx.run_until_parked();
+        servers.read_with(cx, |servers, _| assert_eq!(servers.documents.len(), 0));
+    }
+
+    #[gpui::test]
+    fn the_server_completes_words_and_finds_definitions(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.go", "package a\n\nfunc main() {\n\thelper()\n}\n"), ("b.go", "package a\n\nfunc helper() {}\n")]);
+        let other = lsp::path_to_uri(&folder.path("b.go"));
+        let (project, servers) = servers_with(
+            &folder,
+            move |mut server| {
+                initialize(&mut server);
+                server.expect("textDocument/didOpen");
+                let asked = server.expect("textDocument/completion");
+                // The letter just typed has reached the server before the question.
+                assert_eq!(asked["params"]["position"], json!({"line": 3, "character": 3}));
+                server.reply(&asked, json!({"isIncomplete": false, "items": [
+                    {"label": "hello", "detail": "func()", "sortText": "2"},
+                    {"label": "helper", "insertText": "helper($0)", "insertTextFormat": 2, "sortText": "1"},
+                    {"label": "main"},
+                ]}));
+                let asked = server.expect("textDocument/definition");
+                server.reply(&asked, json!([{"uri": other,
+                    "range": {"start": {"line": 2, "character": 5}, "end": {"line": 2, "character": 11}}}]));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.receive()));
+            },
+            cx,
+        );
+        let editor = project.update(cx, |project, cx| project.open(&folder.path("a.go"), cx).unwrap());
+        wait_until(cx, |cx| servers.read_with(cx, |servers, cx| servers.status(cx).is_none()));
+
+        // Typing a word asks for completions, and they come ranked.
+        editor.update(cx, |editor, cx| {
+            let start = "package a\n\nfunc main() {\n\t".len();
+            editor.replace(start..start + "helper()".len(), "he", cx);
+            cx.emit(EditorEvent::CompletionRequested);
+        });
+        wait_until(cx, |cx| editor.read_with(cx, |editor, _| editor.completion_view().is_some() || editor.has_completion_menu()));
+        editor.update(cx, |editor, cx| {
+            assert_eq!(editor.completion_labels(), ["helper", "hello"]);
+            editor.accept_completion_for_test(cx);
+            // The snippet's tab stop is gone from what was inserted.
+            assert!(editor.text().contains("\thelper()\n"), "{}", editor.text());
+            editor.go_to(4, 3, cx);
+            cx.emit(EditorEvent::DefinitionRequested);
+        });
+
+        // Going to the definition opens the other file at the name.
+        wait_until(cx, |cx| project.read_with(cx, |project, _| project.active_index() == Some(1)));
+        let target = project.read_with(cx, |project, _| project.active_editor().unwrap().clone());
+        assert_eq!(target.read_with(cx, |editor, _| editor.cursor_line_and_column()), (3, 6));
+        // And going back returns to where the question was asked.
+        servers.update(cx, |servers, cx| servers.go_back(cx));
+        assert_eq!(project.read_with(cx, |project, _| project.active_index()), Some(0));
+        assert_eq!(editor.read_with(cx, |editor, _| editor.cursor_line_and_column()), (4, 3));
+    }
+
+    #[gpui::test]
+    fn a_missing_server_is_tried_again_when_the_window_comes_back(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let folder = TempProject::new(&[("main.rs", "fn main() {}\n")]);
+        let project = cx.new(|_| Project::new());
+        project.update(cx, |project, cx| project.set_root(&folder.root, cx).unwrap());
+        let installed = Arc::new(AtomicBool::new(false));
+        let start = {
+            let installed = installed.clone();
+            move |kind: &'static ServerKind, _: &Path| {
+                if !installed.load(Ordering::Relaxed) {
+                    return Err(format!("{} is not installed", kind.name));
+                }
+                let (connection, mut server) = connect();
+                std::thread::spawn(move || {
+                    initialize(&mut server);
+                    server.expect("textDocument/didOpen");
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.receive()));
+                });
+                Ok((None, connection))
+            }
+        };
+        let servers = cx.new(|cx| LanguageServers::with_start(project.clone(), Arc::new(start), cx));
+        project.update(cx, |project, cx| project.open(&folder.path("main.rs"), cx).unwrap());
+        cx.run_until_parked();
+        let status = |cx: &mut TestAppContext| servers.read_with(cx, |servers, cx| servers.status(cx));
+        assert_eq!(status(cx).as_deref(), Some("rust-analyzer is not installed"));
+
+        // Nothing changes by itself; once the server is there, the next
+        // return to the window finds it and opens the file with it.
+        installed.store(true, Ordering::Relaxed);
+        project.update(cx, |project, cx| project.files_changed(cx));
+        wait_until(cx, |cx| status(cx).is_none());
+        servers.read_with(cx, |servers, _| {
+            assert!(servers.documents.values().all(|document| document.synced.is_some()));
+        });
+    }
+
+    fn real_servers(folder: &TempProject, cx: &mut TestAppContext) -> (Entity<Project>, Entity<LanguageServers>) {
+        cx.executor().allow_parking();
+        let project = cx.new(|_| Project::new());
+        project.update(cx, |project, cx| project.set_root(&folder.root, cx).unwrap());
+        let start = |kind: &'static ServerKind, folder: &Path| {
+            lsp::start(kind, folder).map(|(process, connection)| (Some(process), connection))
+        };
+        let servers = cx.new(|cx| LanguageServers::with_start(project.clone(), Arc::new(start), cx));
+        (project, servers)
+    }
+
+    /// Lets the app run for up to two minutes until `done` holds.
+    fn wait_long(
+        what: &str,
+        servers: &Entity<LanguageServers>,
+        cx: &mut TestAppContext,
+        mut done: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
+        for _ in 0..1200 {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            cx.executor().advance_clock(SYNC_DELAY);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let status = servers.read_with(cx, |servers, cx| servers.status(cx));
+        panic!("timed out waiting for {what}; server status: {status:?}");
+    }
+
+    /// Talks to the real clangd, which macOS ships with its developer
+    /// tools. It launches a process, so it runs only when asked for by name:
+    /// `cargo test real_clangd -- --ignored`.
+    #[gpui::test]
+    #[ignore]
+    fn real_clangd_reports_completes_and_finds(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[(
+            "main.c",
+            "int helper_function(void) { return 1; }\n\nint main(void) {\n    helper_function();\n    int broken = ;\n    return 0;\n}\n",
+        )]);
+        let (project, servers) = real_servers(&folder, cx);
+        let editor = project.update(cx, |project, cx| project.open(&folder.path("main.c"), cx).unwrap());
+
+        wait_long("a diagnostic", &servers, cx, |cx| editor.read_with(cx, |editor, _| editor.problem_counts().0 > 0));
+        let (line, message) = editor.update(cx, |editor, cx| {
+            editor.go_to_problem(true, cx);
+            (editor.cursor_line_and_column().0, editor.diagnostic_at_cursor().unwrap().message.clone())
+        });
+        println!("diagnostic on line {line}: {message}");
+        assert_eq!(line, 5);
+
+        // Completing "helper_f" offers the function.
+        editor.update(cx, |editor, cx| {
+            let start = editor.text().find("    helper_function();").unwrap() + 4;
+            editor.replace(start..start + "helper_function".len(), "helper_f", cx);
+            cx.emit(EditorEvent::CompletionRequested);
+        });
+        wait_long("completions", &servers, cx, |cx| editor.read_with(cx, |editor, _| editor.has_completion_menu()));
+        let labels = editor.read_with(cx, |editor, _| editor.completion_labels());
+        println!("completions: {labels:?}");
+        assert!(labels.iter().any(|label| label.contains("helper_function")), "{labels:?}");
+        editor.update(cx, |editor, cx| {
+            editor.accept_completion_for_test(cx);
+            println!("after accepting: {:?}", editor.text().lines().nth(3));
+            // Then to its definition, on the first line.
+            editor.go_to(4, 8, cx);
+            cx.emit(EditorEvent::DefinitionRequested);
+        });
+        wait_long("the definition", &servers, cx, |cx| editor.read_with(cx, |editor, _| editor.cursor_line_and_column().0 == 1));
+        assert_eq!(editor.read_with(cx, |editor, _| editor.cursor_line_and_column()), (1, 5));
+    }
+
+    /// Talks to the real rust-analyzer. It launches a process and needs the
+    /// Rust toolchain, so it runs only when asked for by name:
+    /// `cargo test real_rust_analyzer -- --ignored`.
+    #[gpui::test]
+    #[ignore]
+    fn real_rust_analyzer_reports_completes_and_finds(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[
+            ("Cargo.toml", "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            (
+                "src/main.rs",
+                "fn helper_function() {}\n\nfn main() {\n    helper_function();\n    let broken = ;\n}\n",
+            ),
+        ]);
+        let (project, servers) = real_servers(&folder, cx);
+        let editor = project.update(cx, |project, cx| project.open(&folder.path("src/main.rs"), cx).unwrap());
+
+        // The syntax error is reported without a build.
+        wait_long("a diagnostic", &servers, cx, |cx| editor.read_with(cx, |editor, _| editor.problem_counts().0 > 0));
+        let (line, message) = editor.update(cx, |editor, cx| {
+            editor.go_to_problem(true, cx);
+            (editor.cursor_line_and_column().0, editor.diagnostic_at_cursor().unwrap().message.clone())
+        });
+        println!("diagnostic on line {line}: {message}");
+        assert_eq!(line, 5);
+
+        editor.update(cx, |editor, cx| {
+            let start = editor.text().find("    helper_function();").unwrap() + 4;
+            editor.replace(start..start + "helper_function".len(), "helper_f", cx);
+            cx.emit(EditorEvent::CompletionRequested);
+        });
+        wait_long("completions", &servers, cx, |cx| editor.read_with(cx, |editor, _| editor.has_completion_menu()));
+        let labels = editor.read_with(cx, |editor, _| editor.completion_labels());
+        println!("completions: {labels:?}");
+        assert!(labels.iter().any(|label| label.contains("helper_function")), "{labels:?}");
+        editor.update(cx, |editor, cx| {
+            editor.accept_completion_for_test(cx);
+            println!("after accepting: {:?}", editor.text().lines().nth(3));
+            editor.go_to(4, 8, cx);
+            cx.emit(EditorEvent::DefinitionRequested);
+        });
+        wait_long("the definition", &servers, cx, |cx| editor.read_with(cx, |editor, _| editor.cursor_line_and_column().0 == 1));
+        assert_eq!(editor.read_with(cx, |editor, _| editor.cursor_line_and_column()), (1, 4));
+    }
+
+    #[test]
+    fn completions_are_read_from_either_shape_of_answer() {
+        let list = json!([{"label": "alpha", "detail": "fn()\nmore"}, {"label": "Beta", "filterText": "beta_filter",
+            "textEdit": {"newText": "beta()"}}, {"detail": "no label"}]);
+        let read = completions(&list);
+        assert_eq!(read.len(), 2);
+        assert_eq!((read[0].label.as_str(), read[0].detail.as_str(), read[0].insert_text.as_str()), ("alpha", "fn()", "alpha"));
+        assert_eq!((read[1].insert_text.as_str(), read[1].filter_text.as_str()), ("beta()", "beta_filter"));
+        assert_eq!(completions(&json!({"items": [{"label": "x"}]})).len(), 1);
+        assert_eq!(completions(&Value::Null), []);
+    }
+}

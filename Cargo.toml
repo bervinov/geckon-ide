@@ -11,6 +11,7 @@ futures = "0.3"
 # only the Xcode Command Line Tools, not a full Xcode install.
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 ignore = "0.4"
+regex = "1"
 # Without the default `unicode_lines`, only LF ends a line. That is how
 # tree-sitter counts rows, so the editor and the parser agree on positions.
 ropey = { version = "1.6", default-features = false, features = ["simd"] }

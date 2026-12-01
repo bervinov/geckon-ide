@@ -204,7 +204,7 @@ fn request_body(system: &str, tools: &[Value], messages: &[Value], eager_tool_in
             tool
         })
         .collect();
-    json!({
+    let mut body = json!({
         "model": MODEL,
         "max_tokens": MAX_TOKENS,
         "stream": true,
@@ -215,9 +215,13 @@ fn request_body(system: &str, tools: &[Value], messages: &[Value], eager_tool_in
         // Caches the conversation so far; each turn only pays for what is new.
         "cache_control": {"type": "ephemeral"},
         "system": system,
-        "tools": tools,
         "messages": messages,
-    })
+    });
+    // A request that offers no tools leaves the field out altogether.
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+    }
+    body
 }
 
 struct Request {
@@ -528,6 +532,21 @@ pub mod testing {
             "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    /// A streamed response in which the model says `text` and ends its turn.
+    pub fn text_response(text: &str) -> String {
+        let events = [
+            serde_json::json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "text", "text": ""}}),
+            serde_json::json!({"type": "content_block_delta", "index": 0, "delta":
+                {"type": "text_delta", "text": text}}),
+            serde_json::json!({"type": "content_block_stop", "index": 0}),
+            serde_json::json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+            serde_json::json!({"type": "message_stop"}),
+        ];
+        let body: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+        http_response("200 OK", "text/event-stream", &body)
     }
 
     pub fn test_client(base_url: String) -> Client {

@@ -2,6 +2,7 @@
 //!
 //! Matching is "smart case": a query written all in lowercase finds any
 //! capitalization, and one with a capital letter in it is taken literally.
+//! A query can also be a regular expression.
 
 use std::collections::HashMap;
 use std::fs;
@@ -15,8 +16,60 @@ const MAX_SEARCHED_BYTES: u64 = 2 * 1024 * 1024;
 /// The longest piece of a line shown for a match.
 const MAX_SHOWN_LINE: usize = 240;
 
-/// Where `query` occurs in `text`, in order and without overlaps. Stops
-/// after `limit` matches.
+/// What to look for: plain text, or a regular expression.
+pub struct Matcher {
+    query: String,
+    /// Set when the query is to be read as a regular expression.
+    pattern: Option<regex::Regex>,
+}
+
+impl Matcher {
+    /// A matcher for `query`. As a regular expression it may fail to parse;
+    /// the error says where, in the user's own terms.
+    pub fn new(query: &str, is_regex: bool) -> Result<Self, String> {
+        let pattern = if is_regex && !query.is_empty() {
+            let pattern = regex::RegexBuilder::new(query)
+                .case_insensitive(!query.chars().any(char::is_uppercase))
+                // `^` and `$` are about lines, as they are in an editor.
+                .multi_line(true)
+                .build()
+                .map_err(|cause| match cause {
+                    regex::Error::Syntax(message) => {
+                        // The last line of the message is the one that names the fault.
+                        let fault = message.lines().last().unwrap_or("it is not valid");
+                        format!("Bad pattern: {}", fault.trim_start_matches("error: "))
+                    }
+                    other => format!("Bad pattern: {other}"),
+                })?;
+            Some(pattern)
+        } else {
+            None
+        };
+        Ok(Self {
+            query: query.to_string(),
+            pattern,
+        })
+    }
+
+    /// Where the query occurs in `text`, in order and without overlaps.
+    /// Stops after `limit` matches.
+    pub fn find_all(&self, text: &str, limit: usize) -> Vec<Range<usize>> {
+        match &self.pattern {
+            None => find_all(text, &self.query, limit),
+            // A pattern such as `x*` matches nothing at every position;
+            // those matches are of no use to anyone.
+            Some(pattern) => pattern
+                .find_iter(text)
+                .map(|found| found.range())
+                .filter(|range| !range.is_empty())
+                .take(limit)
+                .collect(),
+        }
+    }
+}
+
+/// Where the plain text `query` occurs in `text`, in order and without
+/// overlaps. Stops after `limit` matches.
 pub fn find_all(text: &str, query: &str, limit: usize) -> Vec<Range<usize>> {
     let mut matches = Vec::new();
     if query.is_empty() {
@@ -108,7 +161,7 @@ pub fn search_files(
     root: &Path,
     files: &[PathBuf],
     unsaved: &HashMap<PathBuf, String>,
-    query: &str,
+    query: &Matcher,
     limit: usize,
     cancelled: &AtomicBool,
 ) -> FileMatches {
@@ -129,7 +182,7 @@ pub fn search_files(
             },
         };
         let room = limit - found.matches.len();
-        let ranges = find_all(text, query, room + 1);
+        let ranges = query.find_all(text, room + 1);
         if ranges.len() > room {
             found.truncated = true;
         }
@@ -237,6 +290,28 @@ mod tests {
     }
 
     #[test]
+    fn a_query_can_be_a_regular_expression() {
+        let text = "fn alpha() {}\nfn Beta() {}\nlet fn_count = 2;\n";
+        let find = |pattern: &str| -> Vec<&str> {
+            let matcher = Matcher::new(pattern, true).unwrap();
+            matcher.find_all(text, 99).into_iter().map(|range| &text[range]).collect()
+        };
+        assert_eq!(find(r"^fn \w+"), ["fn alpha", "fn Beta"]);
+        // Smart case applies to patterns too.
+        assert_eq!(find("beta"), ["Beta"]);
+        assert_eq!(find("Alpha"), Vec::<&str>::new());
+        assert_eq!(find(r"\d+;$"), ["2;"]);
+        // Matches of nothing are left out, however many there are.
+        assert_eq!(find("z*"), Vec::<&str>::new());
+
+        let error = Matcher::new("fn (", true).err().unwrap();
+        assert!(error.starts_with("Bad pattern: "), "{error}");
+        // The same text is fine when it is not a pattern.
+        let literal = Matcher::new("fn (", false).unwrap();
+        assert_eq!(literal.find_all("call fn (x)", 9), [5..9]);
+    }
+
+    #[test]
     fn a_folder_is_searched_file_by_file() {
         let folder = TempProject::new(&[
             ("src/a.rs", "fn alpha() {}\n    let needle = 1;\n"),
@@ -248,7 +323,8 @@ mod tests {
             .map(PathBuf::from)
             .collect();
         let cancelled = AtomicBool::new(false);
-        let found = search_files(&folder.root, &files, &HashMap::new(), "needle", 99, &cancelled);
+        let needle = Matcher::new("needle", false).unwrap();
+        let found = search_files(&folder.root, &files, &HashMap::new(), &needle, 99, &cancelled);
         assert!(!found.truncated);
         let shown: Vec<String> = found
             .matches
@@ -260,16 +336,23 @@ mod tests {
         assert_eq!(found.matches[0].text, "let needle = 1;");
 
         // The limit cuts the list short and says so.
-        let found = search_files(&folder.root, &files, &HashMap::new(), "needle", 2, &cancelled);
+        let found = search_files(&folder.root, &files, &HashMap::new(), &needle, 2, &cancelled);
         assert_eq!((found.matches.len(), found.truncated), (2, true));
+
+        // A pattern is matched line by line across the same files.
+        let pattern = Matcher::new(r"^\s+let \w+", true).unwrap();
+        let found = search_files(&folder.root, &files, &HashMap::new(), &pattern, 99, &cancelled);
+        assert_eq!(found.matches.len(), 1);
+        // The match takes in the indentation, so the line is shown with it.
+        assert_eq!(&found.matches[0].text[found.matches[0].range.clone()], "    let needle");
 
         // Unsaved text is searched in place of the file on disk.
         let unsaved = HashMap::from([(PathBuf::from("src/a.rs"), "nothing".to_string())]);
-        let found = search_files(&folder.root, &files, &unsaved, "needle", 99, &cancelled);
+        let found = search_files(&folder.root, &files, &unsaved, &needle, 99, &cancelled);
         assert_eq!(found.matches.len(), 2);
 
         cancelled.store(true, Ordering::Relaxed);
-        let found = search_files(&folder.root, &files, &HashMap::new(), "needle", 99, &cancelled);
+        let found = search_files(&folder.root, &files, &HashMap::new(), &needle, 99, &cancelled);
         assert_eq!(found, FileMatches::default());
     }
 

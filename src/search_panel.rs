@@ -15,7 +15,7 @@ use gpui::{
 
 use crate::editor::{Editor, EditorEvent};
 use crate::project::Project;
-use crate::search::{FileMatch, FileMatches, search_files};
+use crate::search::{FileMatch, FileMatches, Matcher, search_files};
 
 const BACKGROUND: u32 = 0x1a1b1e;
 const BORDER: u32 = 0x2c2e33;
@@ -26,6 +26,8 @@ const DIM: u32 = 0x7f848e;
 const HOVER: u32 = 0x26282d;
 const SELECTED: u32 = 0x2c313a;
 const MATCH: u32 = 0xe5c07b;
+const ACCENT: u32 = 0x61afef;
+const ERROR: u32 = 0xe06c75;
 
 const WIDTH: f32 = 320.;
 const ROW_HEIGHT: f32 = 22.;
@@ -72,6 +74,11 @@ pub struct SearchPanel {
     input: Entity<Editor>,
     /// The query the results on screen, or on their way, are for.
     query: String,
+    /// Read the query as a regular expression.
+    is_regex: bool,
+    /// Why the query cannot be searched for, if it is a pattern that does
+    /// not parse.
+    error: Option<SharedString>,
     results: FileMatches,
     rows: Vec<Row>,
     /// Index into `rows` of the chosen match.
@@ -102,6 +109,8 @@ impl SearchPanel {
             project,
             input,
             query: String::new(),
+            is_regex: false,
+            error: None,
             results: FileMatches::default(),
             rows: Vec::new(),
             selected: None,
@@ -122,6 +131,7 @@ impl SearchPanel {
     fn search(&mut self, query: String, cx: &mut Context<Self>) {
         self.query = query.clone();
         self.running = None;
+        self.error = None;
         self.set_results(FileMatches::default());
         cx.notify();
         let project = self.project.read(cx);
@@ -131,6 +141,13 @@ impl SearchPanel {
         if query.chars().count() < MIN_QUERY_CHARS {
             return;
         }
+        let matcher = match Matcher::new(&query, self.is_regex) {
+            Ok(matcher) => matcher,
+            Err(error) => {
+                self.error = Some(error.into());
+                return;
+            }
+        };
         let files = project.files();
         // Open files are searched as they are in the editor, saved or not.
         let unsaved = project.unsaved_texts(cx);
@@ -138,7 +155,7 @@ impl SearchPanel {
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker = cx.background_spawn({
             let cancelled = cancelled.clone();
-            async move { search_files(&root, &files, &unsaved, &query, MAX_MATCHES, &cancelled) }
+            async move { search_files(&root, &files, &unsaved, &matcher, MAX_MATCHES, &cancelled) }
         });
         let task = cx.spawn(async move |this, cx| {
             let results = worker.await;
@@ -212,7 +229,9 @@ impl SearchPanel {
             .iter()
             .filter(|row| matches!(row, Row::File(..)))
             .count();
-        if self.running.is_some() {
+        if let Some(error) = &self.error {
+            error.clone()
+        } else if self.running.is_some() {
             "Searching…".into()
         } else if self.query.chars().count() < MIN_QUERY_CHARS {
             "Type at least two characters".into()
@@ -297,17 +316,48 @@ impl Render for SearchPanel {
                     .border_color(rgb(BORDER))
                     .child(
                         div()
-                            .h(px(26.))
-                            .px_2()
-                            .py(px(2.))
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(INPUT))
-                            .text_color(rgb(BRIGHT))
-                            .child(self.input.clone()),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(26.))
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .bg(rgb(INPUT))
+                                    .text_color(rgb(BRIGHT))
+                                    .child(self.input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("search-regex")
+                                    .flex_none()
+                                    .h(px(24.))
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .font_family("Menlo")
+                                    .text_color(rgb(if self.is_regex { ACCENT } else { DIM }))
+                                    .when(self.is_regex, |this| this.bg(rgb(SELECTED)))
+                                    .hover(|style| style.bg(rgb(HOVER)))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.is_regex = !this.is_regex;
+                                        this.search(this.query.clone(), cx);
+                                    }))
+                                    .child(".*"),
+                            ),
                     )
-                    .child(div().text_color(rgb(DIM)).child(self.summary())),
+                    .child(
+                        div()
+                            .text_color(rgb(if self.error.is_some() { ERROR } else { DIM }))
+                            .child(self.summary()),
+                    ),
             )
             .child(
                 uniform_list(
@@ -390,6 +440,19 @@ mod tests {
         input.update(cx, |input, cx| input.set_text("needle //", cx));
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| assert_eq!(panel.rows[0], Row::File("src/c.rs".into(), 1)));
+
+        // As a pattern the query is matched as one, and a broken pattern says so.
+        panel.update(cx, |panel, cx| {
+            panel.is_regex = true;
+            panel.search(r"let \w+ = \d".into(), cx);
+        });
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| {
+            assert_eq!(panel.summary(), "1 match in 1 file");
+            panel.search("let (".into(), cx);
+            assert!(panel.summary().starts_with("Bad pattern"), "{}", panel.summary());
+            panel.is_regex = false;
+        });
 
         input.update(cx, |input, cx| input.set_text("n", cx));
         cx.run_until_parked();

@@ -4,6 +4,7 @@
 //! the file tree, the pickers and the AI panel all go through it to open and
 //! find files, so there is one answer to "which files are open".
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use gpui::{App, Context, Entity, EventEmitter, Task, prelude::*};
 
 use crate::buffer::Buffer;
 use crate::editor::{Editor, EditorEvent};
+use crate::git::{self, FileStatus};
 
 /// Indexing stops here; a folder with more files is almost certainly not
 /// source code, and listing it all would only slow the pickers down.
@@ -22,6 +24,8 @@ pub enum ProjectEvent {
     ActiveChanged,
     /// Escape was pressed in a tab.
     Escaped,
+    /// Files of the folder may have been created, removed or rewritten.
+    FilesChanged,
 }
 
 pub struct Project {
@@ -34,6 +38,10 @@ pub struct Project {
     /// `.gitignore` excludes. Empty until the first indexing run ends.
     files: Arc<Vec<PathBuf>>,
     indexing: Option<Task<()>>,
+    /// What git says about the folder, as of the last indexing run.
+    git: git::Snapshot,
+    /// The folders that have changed files somewhere inside them.
+    changed_folders: HashSet<PathBuf>,
 }
 
 impl Project {
@@ -44,7 +52,21 @@ impl Project {
             active: 0,
             files: Arc::default(),
             indexing: None,
+            git: git::Snapshot::default(),
+            changed_folders: HashSet::new(),
         }
+    }
+
+    /// The git branch the folder is on, if it is a repository.
+    pub fn branch(&self) -> Option<&str> {
+        self.git.branch.as_deref()
+    }
+
+    /// How a file or folder differs from the last commit. A folder counts as
+    /// modified if anything inside it has changed.
+    pub fn git_status(&self, path: &Path) -> Option<FileStatus> {
+        let folder = || self.changed_folders.contains(path).then_some(FileStatus::Modified);
+        self.git.files.get(path).copied().or_else(folder)
     }
 
     pub fn root(&self) -> Option<&Path> {
@@ -81,10 +103,43 @@ impl Project {
         self.tabs.clear();
         self.active = 0;
         self.files = Arc::default();
+        self.git = git::Snapshot::default();
+        self.changed_folders.clear();
         self.reindex(cx);
         cx.emit(ProjectEvent::ActiveChanged);
         cx.notify();
         Ok(())
+    }
+
+    /// Catches up with the disk after something outside the editor may have
+    /// changed files: open files without unsaved changes are read again, and
+    /// the folder is listed again.
+    pub fn files_changed(&mut self, cx: &mut Context<Self>) {
+        for editor in &self.tabs {
+            let buffer = editor.read(cx).buffer();
+            let Some(path) = buffer.path().map(Path::to_path_buf) else {
+                continue;
+            };
+            // Unsaved work is never overwritten by what is on disk.
+            if buffer.is_dirty() {
+                continue;
+            }
+            let Ok(on_disk) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if on_disk != buffer.text() {
+                if let Ok(fresh) = Buffer::open(&path) {
+                    editor.update(cx, |editor, cx| editor.reload(fresh, cx));
+                }
+            }
+        }
+        // A commit or a checkout moves what the files are compared against.
+        for editor in &self.tabs {
+            self.load_git_base(editor, cx);
+        }
+        self.reindex(cx);
+        cx.emit(ProjectEvent::FilesChanged);
+        cx.notify();
     }
 
     /// Lists the folder's files again, off the main thread.
@@ -92,16 +147,39 @@ impl Project {
         let Some(root) = self.root.clone() else {
             return;
         };
-        let walk = cx.background_spawn(async move { walk(&root) });
+        let read = cx.background_spawn(async move { (walk(&root), git::snapshot(&root)) });
         self.indexing = Some(cx.spawn(async move |this, cx| {
-            let files = walk.await;
+            let (files, git) = read.await;
             this.update(cx, |this, cx| {
                 this.files = Arc::new(files);
+                this.changed_folders = git
+                    .files
+                    .keys()
+                    .flat_map(|path| path.ancestors().skip(1))
+                    .map(Path::to_path_buf)
+                    .collect();
+                this.git = git;
                 this.indexing = None;
                 cx.notify();
             })
             .ok();
         }));
+    }
+
+    /// Looks up what a tab's file was at the last commit, for its change marks.
+    fn load_git_base(&self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+        let Some(path) = editor.read(cx).buffer().path().map(Path::to_path_buf) else {
+            return;
+        };
+        let base = cx.background_spawn(async move { git::head_text(&path) });
+        let editor = editor.downgrade();
+        cx.spawn(async move |_, cx| {
+            let base = base.await;
+            editor
+                .update(cx, |editor, cx| editor.set_git_base(base, cx))
+                .ok();
+        })
+        .detach();
     }
 
     /// Shows a file in a tab, opening it if it is not open yet.
@@ -149,6 +227,7 @@ impl Project {
             }
         })
         .detach();
+        self.load_git_base(&editor, cx);
         let is_blank = |editor: &Entity<Editor>| {
             let buffer = editor.read(cx).buffer();
             buffer.path().is_none() && buffer.len() == 0 && !buffer.is_dirty()
@@ -394,6 +473,63 @@ mod tests {
             project.open_or_create(&folder.path("new.rs"), cx).unwrap();
             assert_eq!(project.tabs().len(), 3);
             assert_eq!(project.active_index(), Some(2));
+        });
+    }
+
+    #[gpui::test]
+    fn files_rewritten_on_disk_are_read_again_unless_changed_here(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.rs", "one\ntwo\n"), ("b.rs", "b")]);
+        let project = cx.new(|_| Project::new());
+        let (a, b) = project.update(cx, |project, cx| {
+            let a = project.open(&folder.path("a.rs"), cx).unwrap();
+            let b = project.open(&folder.path("b.rs"), cx).unwrap();
+            (a, b)
+        });
+        a.update(cx, |editor, cx| editor.go_to(2, 2, cx));
+        b.update(cx, |editor, cx| editor.replace(0..0, "mine ", cx));
+        folder.write("a.rs", "zero\none\ntwo\n");
+        folder.write("b.rs", "theirs");
+
+        project.update(cx, |project, cx| project.files_changed(cx));
+        a.read_with(cx, |editor, _| {
+            assert_eq!(editor.text(), "zero\none\ntwo\n");
+            // The cursor keeps its line and column.
+            assert_eq!(editor.cursor_line_and_column(), (2, 2));
+            assert!(!editor.buffer().is_dirty());
+        });
+        b.read_with(cx, |editor, _| assert_eq!(editor.text(), "mine b"));
+    }
+
+    #[gpui::test]
+    fn a_repository_shows_its_branch_and_what_has_changed(cx: &mut TestAppContext) {
+        use crate::git::LineChange;
+        let folder = TempProject::new(&[("src/a.rs", "one\ntwo\n"), ("src/b.rs", "b\n")]);
+        crate::git::testing::commit_all(&folder);
+        folder.write("src/b.rs", "changed\n");
+        let project = cx.new(|_| Project::new());
+        let editor = project.update(cx, |project, cx| {
+            project.set_root(&folder.root, cx).unwrap();
+            project.open(&folder.path("src/a.rs"), cx).unwrap()
+        });
+        cx.run_until_parked();
+        project.read_with(cx, |project, _| {
+            assert_eq!(project.branch(), Some("trunk"));
+            assert_eq!(project.git_status(&folder.path("src/a.rs")), None);
+            assert_eq!(project.git_status(&folder.path("src/b.rs")), Some(FileStatus::Modified));
+            // A folder is marked when something inside it has changed.
+            assert_eq!(project.git_status(&folder.path("src")), Some(FileStatus::Modified));
+        });
+
+        // The file is compared with its committed text as it is edited.
+        editor.update(cx, |editor, cx| {
+            assert_eq!(editor.line_changes(), []);
+            editor.replace(0..3, "ONE", cx);
+            let end = editor.buffer().len();
+            editor.replace(end..end, "three\n", cx);
+            assert_eq!(
+                editor.line_changes(),
+                [(0, LineChange::Modified), (2, LineChange::Added)]
+            );
         });
     }
 

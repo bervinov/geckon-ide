@@ -15,6 +15,7 @@ pub const CREATE_FILE: &str = "create_file";
 pub const READ_FILE: &str = "read_file";
 pub const LIST_FILES: &str = "list_files";
 pub const SEARCH_FILES: &str = "search_files";
+pub const RUN_COMMAND: &str = "run_command";
 
 /// The largest file handed to the model whole. Beyond this one read would
 /// cost tens of thousands of tokens.
@@ -139,6 +140,31 @@ pub fn definitions(has_folder: bool) -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": RUN_COMMAND,
+            "description": "Run a shell command in the project folder and get what it \
+                prints and its exit code. Call this to build the project, run its tests, \
+                or look at it with tools such as git. The user is asked to allow every \
+                command before it runs, so choose one command that does the job rather \
+                than many small ones, and do not run anything that deletes files, changes \
+                things outside the project or reaches the network unless the user asked \
+                for exactly that. The command gets no input and is stopped after two \
+                minutes, so it must not wait for a prompt or keep running like a server. \
+                It sees the files as they are on disk: changes the user has not saved \
+                are not there yet.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The command line, as it would be typed in a shell \
+                            in the project root."
+                    }
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -254,7 +280,10 @@ mod tests {
             tools.iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect()
         };
         assert_eq!(names(false), [EDIT_FILE]);
-        assert_eq!(names(true), [EDIT_FILE, CREATE_FILE, READ_FILE, LIST_FILES, SEARCH_FILES]);
+        assert_eq!(
+            names(true),
+            [EDIT_FILE, CREATE_FILE, READ_FILE, LIST_FILES, SEARCH_FILES, RUN_COMMAND]
+        );
     }
 
     #[test]

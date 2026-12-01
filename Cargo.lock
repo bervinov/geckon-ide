@@ -1963,6 +1963,7 @@ dependencies = [
  "futures",
  "gpui",
  "ignore",
+ "regex",
  "ropey",
  "security-framework",
  "serde_json",

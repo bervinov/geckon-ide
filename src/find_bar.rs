@@ -12,7 +12,7 @@ use gpui::{
 
 use crate::editor::{Editor, EditorEvent};
 use crate::project::Project;
-use crate::search::find_all;
+use crate::search::Matcher;
 
 const BACKGROUND: u32 = 0x1a1b1e;
 const BORDER: u32 = 0x2c2e33;
@@ -20,6 +20,8 @@ const INPUT: u32 = 0x26282d;
 const TEXT: u32 = 0xd7dae0;
 const DIM: u32 = 0x7f848e;
 const HOVER: u32 = 0x2c313a;
+const ACCENT: u32 = 0x61afef;
+const ERROR: u32 = 0xe06c75;
 
 /// Matches beyond this many are not tinted or counted one by one.
 const MAX_MATCHES: usize = 10_000;
@@ -35,9 +37,14 @@ pub struct FindBar {
     replacement: Entity<Editor>,
     is_open: bool,
     with_replace: bool,
+    /// Read the query as a regular expression.
+    is_regex: bool,
+    /// Why the query cannot be searched for, if it is a pattern that does
+    /// not parse.
+    error: Option<SharedString>,
     /// What `matches` were found for: a tab, the version of its text, and
-    /// the query.
-    searched: Option<(WeakEntity<Editor>, u64, String)>,
+    /// the query with how it is read.
+    searched: Option<(WeakEntity<Editor>, u64, String, bool)>,
     matches: Vec<Range<usize>>,
     active: Option<usize>,
     /// Where a new query starts looking: the cursor as it was when the bar
@@ -58,6 +65,7 @@ impl FindBar {
                     window.focus(&this.replacement.focus_handle(cx));
                 }
             }
+            _ => {}
         })
         .detach();
         cx.subscribe_in(&replacement, window, |this, _, event, window, cx| match event {
@@ -77,6 +85,8 @@ impl FindBar {
             replacement,
             is_open: false,
             with_replace: false,
+            is_regex: false,
+            error: None,
             searched: None,
             matches: Vec::new(),
             active: None,
@@ -122,6 +132,7 @@ impl FindBar {
     }
 
     fn clear_tints(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
         if let Some((editor, ..)) = self.searched.take() {
             if let Some(editor) = editor.upgrade() {
                 editor.update(cx, |editor, cx| editor.set_search_matches(Vec::new(), None, cx));
@@ -139,7 +150,7 @@ impl FindBar {
         let query = self.query.read(cx).text();
         let key = editor.as_ref().map(|editor| {
             let version = editor.read(cx).buffer().version();
-            (editor.downgrade(), version, query.clone())
+            (editor.downgrade(), version, query.clone(), self.is_regex)
         });
         if key == self.searched {
             return;
@@ -147,8 +158,8 @@ impl FindBar {
         // The same query over text that has changed keeps its place; a new
         // query, or another tab, starts looking from the anchor.
         let same_search = match (&key, &self.searched) {
-            (Some((tab, _, query)), Some((old_tab, _, old_query))) => {
-                tab == old_tab && query == old_query
+            (Some((tab, _, query, regex)), Some((old_tab, _, old_query, old_regex))) => {
+                tab == old_tab && query == old_query && regex == old_regex
             }
             _ => false,
         };
@@ -164,7 +175,16 @@ impl FindBar {
         };
 
         let text = editor.read(cx).buffer().text();
-        self.matches = find_all(&text, &query, MAX_MATCHES);
+        self.matches = match Matcher::new(&query, self.is_regex) {
+            Ok(matcher) => {
+                self.error = None;
+                matcher.find_all(&text, MAX_MATCHES)
+            }
+            Err(error) => {
+                self.error = Some(error.into());
+                Vec::new()
+            }
+        };
         if same_search {
             let selection = editor.read(cx).selected_range();
             self.active = self.matches.iter().position(|range| *range == selection);
@@ -243,7 +263,10 @@ impl FindBar {
         let query = self.query.read(cx).text();
         let replacement = self.replacement.read(cx).text();
         let text = editor.read(cx).buffer().text();
-        let matches = find_all(&text, &query, usize::MAX);
+        let Ok(matcher) = Matcher::new(&query, self.is_regex) else {
+            return;
+        };
+        let matches = matcher.find_all(&text, usize::MAX);
         let (Some(first), Some(last)) = (matches.first(), matches.last()) else {
             return;
         };
@@ -262,6 +285,9 @@ impl FindBar {
     }
 
     pub fn count_label(&self) -> SharedString {
+        if let Some(error) = &self.error {
+            return error.clone();
+        }
         let count = match self.matches.len() {
             MAX_MATCHES => format!("{MAX_MATCHES}+"),
             count => count.to_string(),
@@ -322,7 +348,26 @@ impl Render for FindBar {
             .child(
                 row()
                     .child(field(&self.query))
-                    .child(div().flex_none().w(px(96.)).px_2().child(self.count_label()))
+                    .child(
+                        button("find-regex", ".*")
+                            .font_family("Menlo")
+                            .when(self.is_regex, |this| this.bg(rgb(HOVER)).text_color(rgb(ACCENT)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.is_regex = !this.is_regex;
+                                this.refresh(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w(px(96.))
+                            .max_w(px(280.))
+                            .px_2()
+                            .truncate()
+                            .when(self.error.is_some(), |this| this.text_color(rgb(ERROR)))
+                            .child(self.count_label()),
+                    )
                     .child(button("find-previous", "↑").on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.step(false, cx)),
                     ))

@@ -1,0 +1,577 @@
+//! The language server protocol, as far as geckon speaks it: the framing of
+//! messages, a connection that reads and writes them on its own threads, and
+//! the conversions between the protocol's terms and the editor's.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+
+use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use serde_json::{Value, json};
+
+use crate::buffer::Buffer;
+
+/// A language server geckon knows how to start.
+#[derive(Debug, PartialEq)]
+pub struct ServerKind {
+    /// The name shown to the user.
+    pub name: &'static str,
+    /// Programs to try, in order, each with its arguments.
+    pub commands: &'static [&'static [&'static str]],
+}
+
+const RUST_ANALYZER: ServerKind = ServerKind {
+    name: "rust-analyzer",
+    commands: &[&["rust-analyzer"]],
+};
+const GOPLS: ServerKind = ServerKind {
+    name: "gopls",
+    commands: &[&["gopls"]],
+};
+const CLANGD: ServerKind = ServerKind {
+    name: "clangd",
+    commands: &[&["clangd"]],
+};
+const PYTHON: ServerKind = ServerKind {
+    name: "pyright",
+    commands: &[&["pyright-langserver", "--stdio"], &["basedpyright-langserver", "--stdio"], &["pylsp"]],
+};
+const TYPESCRIPT: ServerKind = ServerKind {
+    name: "typescript-language-server",
+    commands: &[&["typescript-language-server", "--stdio"]],
+};
+
+/// The server for a language, by the name geckon highlights it under, and
+/// the identifier the protocol knows the language by.
+pub fn server_for(language: &str) -> Option<(&'static ServerKind, &'static str)> {
+    Some(match language {
+        "Rust" => (&RUST_ANALYZER, "rust"),
+        "Go" => (&GOPLS, "go"),
+        "C" => (&CLANGD, "c"),
+        "C++" => (&CLANGD, "cpp"),
+        "Python" => (&PYTHON, "python"),
+        "JavaScript" => (&TYPESCRIPT, "javascript"),
+        "TypeScript" => (&TYPESCRIPT, "typescript"),
+        "TSX" => (&TYPESCRIPT, "typescriptreact"),
+        _ => return None,
+    })
+}
+
+/// The `PATH` of the user's login shell. geckon started from the Dock has
+/// only the system's bare one, in which neither the servers nor the
+/// compilers they call are found.
+fn login_path() -> &'static str {
+    static PATH: OnceLock<String> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let inherited = std::env::var("PATH").unwrap_or_default();
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+        let from_shell = Command::new(shell)
+            .args(["-l", "-c", "printf %s \"$PATH\""])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .filter(|path| !path.is_empty());
+        from_shell.unwrap_or(inherited)
+    })
+}
+
+/// The full path of a program, searched for in the login shell's `PATH`.
+fn find_program(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(login_path())
+        .map(|folder| folder.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// How much of what a server writes to its error output is kept.
+const KEPT_ERROR_BYTES: usize = 2000;
+
+/// A started server process. It is killed when this is dropped.
+pub struct Process {
+    child: Child,
+    /// The start of what the server wrote to its error output.
+    errors: Arc<Mutex<String>>,
+}
+
+impl Process {
+    /// Why the server gave up, in its own words, for a server that exited:
+    /// the first line it wrote to its error output, with advice where geckon
+    /// knows the cure.
+    pub fn last_words(&self) -> Option<String> {
+        let errors = self.errors.lock().ok()?;
+        let line = errors.lines().find(|line| !line.trim().is_empty())?.trim();
+        // The `rust-analyzer` that rustup puts on the PATH is only a stand-in
+        // until the real one is installed for the toolchain.
+        if line.contains("Unknown binary 'rust-analyzer'") {
+            return Some("rust-analyzer is not installed: run `rustup component add rust-analyzer`".into());
+        }
+        Some(line.to_string())
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
+}
+
+/// Starts the first of the server's programs that is installed, in `folder`.
+/// Blocks while it looks for the program, so call it off the main thread.
+pub fn start(kind: &ServerKind, folder: &Path) -> Result<(Process, Connection), String> {
+    let (program, args) = kind
+        .commands
+        .iter()
+        .find_map(|command| Some((find_program(command[0])?, &command[1..])))
+        .ok_or_else(|| format!("{} is not installed", kind.name))?;
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(folder)
+        .env("PATH", login_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|cause| format!("{} could not be started: {cause}", kind.name))?;
+    let (input, output) = (child.stdin.take(), child.stdout.take());
+    let connection = Connection::new(output.expect("piped"), input.expect("piped"));
+    // Servers log to their error output. It is read to the end so that they
+    // never block on a full pipe; only its start is kept.
+    let errors = Arc::new(Mutex::new(String::new()));
+    if let Some(mut stderr) = child.stderr.take() {
+        let errors = errors.clone();
+        thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            while let Ok(read @ 1..) = stderr.read(&mut chunk) {
+                if let Ok(mut errors) = errors.lock() {
+                    let room = KEPT_ERROR_BYTES.saturating_sub(errors.len());
+                    let text = String::from_utf8_lossy(&chunk[..read.min(room)]);
+                    errors.push_str(&text);
+                }
+            }
+        });
+    }
+    Ok((Process { child, errors }, connection))
+}
+
+/// Reads one message: headers, a blank line, then a JSON body of the
+/// announced length. `None` at the end of the stream.
+fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
+    let mut length = None;
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header)? == 0 {
+            return Ok(None);
+        }
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    let length = length.ok_or_else(|| io::Error::other("a message came without its length"))?;
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    serde_json::from_slice(&body).map(Some).map_err(io::Error::other)
+}
+
+fn write_message(writer: &mut impl Write, message: &Value) -> io::Result<()> {
+    let body = message.to_string();
+    write!(writer, "Content-Length: {}\r\n\r\n{body}", body.len())?;
+    writer.flush()
+}
+
+/// Both directions of the conversation with a server. Reading and writing
+/// happen on threads of their own, so neither a slow server nor a large
+/// document holds up the editor.
+pub struct Connection {
+    outgoing: mpsc::Sender<Value>,
+    /// What the server sends; ends when the server closes its side.
+    pub incoming: UnboundedReceiver<Value>,
+}
+
+impl Connection {
+    pub fn new(from_server: impl Read + Send + 'static, to_server: impl Write + Send + 'static) -> Self {
+        let (outgoing, to_write) = mpsc::channel::<Value>();
+        let (received, incoming) = unbounded();
+        thread::spawn(move || {
+            let mut writer = to_server;
+            for message in to_write {
+                if write_message(&mut writer, &message).is_err() {
+                    break;
+                }
+            }
+        });
+        thread::spawn(move || {
+            let mut reader = BufReader::new(from_server);
+            while let Ok(Some(message)) = read_message(&mut reader) {
+                if received.unbounded_send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { outgoing, incoming }
+    }
+
+    /// Queues a message for the server. Messages to a server that has gone
+    /// are dropped.
+    pub fn sender(&self) -> mpsc::Sender<Value> {
+        self.outgoing.clone()
+    }
+}
+
+/// The `file://` address of a path.
+pub fn path_to_uri(path: &Path) -> String {
+    let mut uri = String::from("file://");
+    for byte in path.to_string_lossy().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                uri.push(byte as char);
+            }
+            other => uri.push_str(&format!("%{other:02X}")),
+        }
+    }
+    uri
+}
+
+/// The path a `file://` address stands for.
+pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let encoded = uri.strip_prefix("file://")?;
+    let mut bytes = Vec::with_capacity(encoded.len());
+    let mut rest = encoded.as_bytes();
+    while let [first, tail @ ..] = rest {
+        if *first == b'%' && tail.len() >= 2 {
+            let hex = std::str::from_utf8(&tail[..2]).ok()?;
+            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+            rest = &tail[2..];
+        } else {
+            bytes.push(*first);
+            rest = tail;
+        }
+    }
+    String::from_utf8(bytes).ok().map(PathBuf::from)
+}
+
+/// How a server counts the characters of a line. Servers that can count in
+/// bytes are asked to, which is what the editor does; the rest count in
+/// UTF-16 units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Encoding {
+    Utf8,
+    Utf16,
+}
+
+impl Encoding {
+    /// Reads the encoding the server chose from its answer to `initialize`.
+    pub fn from_capabilities(capabilities: &Value) -> Self {
+        match capabilities["positionEncoding"].as_str() {
+            Some("utf-8") => Encoding::Utf8,
+            _ => Encoding::Utf16,
+        }
+    }
+
+    /// A buffer offset as the protocol's `{line, character}`.
+    pub fn position(self, buffer: &Buffer, offset: usize) -> Value {
+        let position = buffer.offset_to_position(offset);
+        let character = match self {
+            Encoding::Utf8 => position.column,
+            Encoding::Utf16 => {
+                let line = buffer.line(position.line);
+                line[..position.column].encode_utf16().count()
+            }
+        };
+        json!({"line": position.line, "character": character})
+    }
+
+    /// The buffer offset of a `{line, character}`, clamped to the text.
+    pub fn offset(self, buffer: &Buffer, position: &Value) -> usize {
+        let line = position["line"].as_u64().unwrap_or(0) as usize;
+        let character = position["character"].as_u64().unwrap_or(0) as usize;
+        if line >= buffer.line_count() {
+            return buffer.len();
+        }
+        let text = buffer.line(line);
+        let column = match self {
+            Encoding::Utf8 => {
+                let mut column = character.min(text.len());
+                while !text.is_char_boundary(column) {
+                    column -= 1;
+                }
+                column
+            }
+            Encoding::Utf16 => {
+                let mut units = 0;
+                let mut column = text.len();
+                for (index, ch) in text.char_indices() {
+                    if units >= character {
+                        column = index;
+                        break;
+                    }
+                    units += ch.len_utf16();
+                }
+                column
+            }
+        };
+        buffer.line_start(line) + column
+    }
+}
+
+/// What geckon asks of a server when the conversation starts.
+pub fn initialize_params(folder: &Path) -> Value {
+    let name = folder
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    json!({
+        "processId": std::process::id(),
+        "clientInfo": {"name": "geckon"},
+        "rootUri": path_to_uri(folder),
+        "workspaceFolders": [{"uri": path_to_uri(folder), "name": name}],
+        "capabilities": {
+            "general": {"positionEncodings": ["utf-8", "utf-16"]},
+            "textDocument": {
+                "synchronization": {"didSave": true},
+                "publishDiagnostics": {},
+                "definition": {},
+                "completion": {
+                    "completionItem": {
+                        "snippetSupport": false,
+                        "insertReplaceSupport": false
+                    }
+                }
+            },
+            "workspace": {"workspaceFolders": true, "configuration": true}
+        }
+    })
+}
+
+/// The plain text of a completion that was written as a snippet: tab stops
+/// such as `$1` go, and placeholders such as `${1:name}` leave their text.
+pub fn snippet_text(snippet: &str) -> String {
+    let mut text = String::with_capacity(snippet.len());
+    let mut chars = snippet.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => text.extend(chars.next()),
+            '$' if chars.peek().is_some_and(char::is_ascii_digit) => {
+                while chars.peek().is_some_and(char::is_ascii_digit) {
+                    chars.next();
+                }
+            }
+            '$' if chars.peek() == Some(&'{') => {
+                chars.next();
+                // The body up to the matching brace, which may nest.
+                let mut body = String::new();
+                let mut depth = 1;
+                for inner in chars.by_ref() {
+                    match inner {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    body.push(inner);
+                }
+                // "1:default" keeps its default; "1" and "1|a,b|" keep nothing.
+                if let Some((_, default)) = body.split_once(':') {
+                    text.push_str(&snippet_text(default));
+                }
+            }
+            other => text.push(other),
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+pub mod testing {
+    use std::io::{BufReader, PipeReader, PipeWriter};
+
+    use serde_json::Value;
+
+    use super::{Connection, read_message, write_message};
+
+    /// The server's end of a connection made of two pipes, for a test to
+    /// play the server on.
+    pub struct FakeServer {
+        from_client: BufReader<PipeReader>,
+        to_client: PipeWriter,
+    }
+
+    /// A connection for the client and the fake server at its other end.
+    pub fn connect() -> (Connection, FakeServer) {
+        let (from_client, to_server) = std::io::pipe().unwrap();
+        let (from_server, to_client) = std::io::pipe().unwrap();
+        let server = FakeServer {
+            from_client: BufReader::new(from_client),
+            to_client,
+        };
+        (Connection::new(from_server, to_server), server)
+    }
+
+    impl FakeServer {
+        /// The next message from the client. Panics if the client hung up.
+        pub fn receive(&mut self) -> Value {
+            read_message(&mut self.from_client)
+                .unwrap()
+                .expect("the client closed the connection")
+        }
+
+        /// Waits for the next message with this method, skipping others.
+        pub fn expect(&mut self, method: &str) -> Value {
+            loop {
+                let message = self.receive();
+                if message["method"] == method {
+                    return message;
+                }
+            }
+        }
+
+        pub fn send(&mut self, message: Value) {
+            write_message(&mut self.to_client, &message).unwrap();
+        }
+
+        /// Answers the request `request` with `result`.
+        pub fn reply(&mut self, request: &Value, result: Value) {
+            self.send(serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result}));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_are_framed_by_their_length() {
+        let mut wire = Vec::new();
+        write_message(&mut wire, &json!({"id": 1, "text": "привет"})).unwrap();
+        write_message(&mut wire, &json!({"id": 2})).unwrap();
+        let text = String::from_utf8(wire.clone()).unwrap();
+        // The length counts bytes, not characters.
+        assert!(text.starts_with("Content-Length: 30\r\n\r\n{"), "{text}");
+
+        let mut reader = BufReader::new(&wire[..]);
+        assert_eq!(read_message(&mut reader).unwrap(), Some(json!({"id": 1, "text": "привет"})));
+        assert_eq!(read_message(&mut reader).unwrap(), Some(json!({"id": 2})));
+        assert_eq!(read_message(&mut reader).unwrap(), None);
+
+        // Other headers and any capitalization are accepted.
+        let other = b"Content-Type: application/vscode-jsonrpc\r\ncontent-length: 2\r\n\r\n{}";
+        assert_eq!(read_message(&mut BufReader::new(&other[..])).unwrap(), Some(json!({})));
+        assert!(read_message(&mut BufReader::new(&b"X: 1\r\n\r\n{}"[..])).is_err());
+    }
+
+    #[test]
+    fn paths_and_addresses_convert_both_ways() {
+        let path = Path::new("/Users/me/my project/файл.rs");
+        let uri = path_to_uri(path);
+        assert_eq!(uri, "file:///Users/me/my%20project/%D1%84%D0%B0%D0%B9%D0%BB.rs");
+        assert_eq!(uri_to_path(&uri).as_deref(), Some(path));
+        assert_eq!(uri_to_path("https://example.com/a.rs"), None);
+        // Lowercase escapes, as some servers write them, are read too.
+        assert_eq!(uri_to_path("file:///a%2fb").as_deref(), Some(Path::new("/a/b")));
+    }
+
+    #[test]
+    fn positions_follow_the_servers_way_of_counting() {
+        // "é" is two bytes and one UTF-16 unit; "😀" is four bytes and two units.
+        let buffer = Buffer::from_text("let é = \"😀\";\nnext");
+        let after_emoji = "let é = \"😀".len();
+        assert_eq!(Encoding::Utf8.position(&buffer, after_emoji), json!({"line": 0, "character": 14}));
+        assert_eq!(Encoding::Utf16.position(&buffer, after_emoji), json!({"line": 0, "character": 11}));
+        for encoding in [Encoding::Utf8, Encoding::Utf16] {
+            for offset in [0, 4, 6, after_emoji, buffer.len()] {
+                let position = encoding.position(&buffer, offset);
+                assert_eq!(encoding.offset(&buffer, &position), offset, "{encoding:?} {position}");
+            }
+        }
+        // Positions past the text are pulled back into it.
+        assert_eq!(Encoding::Utf16.offset(&buffer, &json!({"line": 0, "character": 999})), 16);
+        assert_eq!(Encoding::Utf8.offset(&buffer, &json!({"line": 9, "character": 0})), buffer.len());
+        // A position inside a character lands at its start.
+        assert_eq!(Encoding::Utf8.offset(&buffer, &json!({"line": 0, "character": 5})), 4);
+
+        assert_eq!(Encoding::from_capabilities(&json!({"positionEncoding": "utf-8"})), Encoding::Utf8);
+        assert_eq!(Encoding::from_capabilities(&json!({})), Encoding::Utf16);
+    }
+
+    #[test]
+    fn snippets_are_reduced_to_their_text() {
+        assert_eq!(snippet_text("println!($0)"), "println!()");
+        assert_eq!(snippet_text("for ${1:item} in ${2:items} {\n\t$0\n}"), "for item in items {\n\t\n}");
+        assert_eq!(snippet_text("${1:fn ${2:name}()}"), "fn name()");
+        assert_eq!(snippet_text("cost: \\$5"), "cost: $5");
+        assert_eq!(snippet_text("${1|one,two|}"), "");
+        assert_eq!(snippet_text("plain"), "plain");
+    }
+
+    #[test]
+    fn every_code_language_with_a_server_names_it() {
+        assert_eq!(server_for("Rust").map(|(kind, id)| (kind.name, id)), Some(("rust-analyzer", "rust")));
+        assert_eq!(server_for("TSX").map(|(kind, id)| (kind.name, id)), Some(("typescript-language-server", "typescriptreact")));
+        assert_eq!(server_for("C++").map(|(_, id)| id), Some("cpp"));
+        assert_eq!(server_for("Markdown"), None);
+    }
+
+    #[test]
+    fn a_server_that_cannot_run_says_why() {
+        // What rustup's stand-in prints when the real server is not installed.
+        static STAND_IN: ServerKind = ServerKind {
+            name: "rust-analyzer",
+            commands: &[
+                &["geckon-no-such-program"],
+                &["sh", "-c", "echo \"error: Unknown binary 'rust-analyzer' in official toolchain\" >&2; exit 1"],
+            ],
+        };
+        let (process, mut connection) = start(&STAND_IN, &std::env::temp_dir()).unwrap();
+        // It exits without a word on the protocol's channel.
+        let end = futures::executor::block_on(futures::StreamExt::next(&mut connection.incoming));
+        assert_eq!(end, None);
+        // Its error output is read on another thread, which may be a moment behind.
+        let mut words = None;
+        for _ in 0..200 {
+            words = process.last_words();
+            if words.is_some() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            words.as_deref(),
+            Some("rust-analyzer is not installed: run `rustup component add rust-analyzer`")
+        );
+
+        static MISSING: ServerKind = ServerKind {
+            name: "gopls",
+            commands: &[&["geckon-no-such-program"]],
+        };
+        let refusal = start(&MISSING, &std::env::temp_dir()).err();
+        assert_eq!(refusal.as_deref(), Some("gopls is not installed"));
+    }
+
+    #[test]
+    fn a_connection_carries_messages_both_ways() {
+        let (mut connection, mut server) = testing::connect();
+        connection.sender().send(json!({"method": "hello"})).unwrap();
+        assert_eq!(server.receive(), json!({"method": "hello"}));
+        server.send(json!({"method": "world"}));
+        let received = futures::executor::block_on(futures::StreamExt::next(&mut connection.incoming));
+        assert_eq!(received, Some(json!({"method": "world"})));
+        // When the server goes away the stream of messages ends.
+        drop(server);
+        let end = futures::executor::block_on(futures::StreamExt::next(&mut connection.incoming));
+        assert_eq!(end, None);
+    }
+}

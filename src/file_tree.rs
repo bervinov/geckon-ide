@@ -13,6 +13,7 @@ use gpui::{
     uniform_list,
 };
 
+use crate::git::FileStatus;
 use crate::project::Project;
 
 const BACKGROUND: u32 = 0x1a1b1e;
@@ -21,6 +22,8 @@ const TEXT: u32 = 0xabb2bf;
 const DIM: u32 = 0x7f848e;
 const HOVER: u32 = 0x26282d;
 const ACTIVE: u32 = 0x2c313a;
+const MODIFIED: u32 = 0xe5c07b;
+const ADDED: u32 = 0x98c379;
 
 const WIDTH: f32 = 240.;
 const ROW_HEIGHT: f32 = 22.;
@@ -187,6 +190,11 @@ impl Render for FileTree {
                                 (false, _) => "",
                             };
                             let is_active = active.as_deref() == Some(row.path.as_path());
+                            let color = match this.project.read(cx).git_status(&row.path) {
+                                Some(FileStatus::Modified) => MODIFIED,
+                                Some(FileStatus::Added) => ADDED,
+                                None => TEXT,
+                            };
                             items.push(
                                 div()
                                     .id(index)
@@ -202,7 +210,7 @@ impl Render for FileTree {
                                         this.click(index, cx)
                                     }))
                                     .child(div().w(px(14.)).flex_none().text_color(rgb(DIM)).child(marker))
-                                    .child(div().truncate().child(row.name.clone())),
+                                    .child(div().truncate().text_color(rgb(color)).child(row.name.clone())),
                             );
                         }
                         items

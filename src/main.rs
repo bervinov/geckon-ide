@@ -5,12 +5,17 @@
 mod ai;
 mod ai_panel;
 mod buffer;
+mod command;
 mod display;
 mod editor;
 mod edits;
 mod file_tree;
 mod find_bar;
+mod git;
+mod inline_edit;
 mod keychain;
+mod language_servers;
+mod lsp;
 mod picker;
 mod project;
 mod search;
@@ -96,6 +101,8 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Paste", editor::Paste),
                 MenuItem::action("Select All", editor::SelectAll),
                 MenuItem::separator(),
+                MenuItem::action("Edit with AI…", workspace::InlineEdit),
+                MenuItem::separator(),
                 MenuItem::action("Toggle Comment", editor::ToggleComment),
                 MenuItem::action("Duplicate Line", editor::DuplicateLine),
                 MenuItem::action("Delete Line", editor::DeleteLine),
@@ -117,6 +124,10 @@ fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Go to File…", workspace::QuickOpen),
                 MenuItem::action("Go to Line…", workspace::GoToLine),
+                MenuItem::action("Go to Definition", editor::GoToDefinition),
+                MenuItem::action("Go Back", workspace::GoBack),
+                MenuItem::action("Next Problem", editor::NextProblem),
+                MenuItem::action("Previous Problem", editor::PreviousProblem),
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", workspace::NextTab),
                 MenuItem::action("Previous Tab", workspace::PreviousTab),

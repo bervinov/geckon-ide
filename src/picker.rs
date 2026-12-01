@@ -73,7 +73,7 @@ impl Picker {
             EditorEvent::Escaped => cx.emit(PickerEvent::Dismissed),
             EditorEvent::Previous => this.select(-1, cx),
             EditorEvent::Next => this.select(1, cx),
-            EditorEvent::Tab => {}
+            _ => {}
         })
         .detach();
         cx.observe(&input, |this, input, cx| {

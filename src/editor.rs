@@ -20,10 +20,14 @@ use gpui::{
 };
 
 mod commands;
+mod intel;
+
+pub use intel::{Completion, Diagnostic, Severity};
 
 use crate::buffer::Buffer;
 use crate::display;
 use crate::edits::rebase;
+use crate::git::{self, LineChange};
 use crate::syntax::Token;
 
 const BACKGROUND: u32 = 0x1e1f22;
@@ -35,6 +39,9 @@ const SELECTION: u32 = 0x3d6fb480;
 const CURSOR: u32 = 0x61afef;
 const PROMPT_BACKGROUND: u32 = 0x26282d;
 const AI_EDIT: u32 = 0x3fb95030;
+const LINE_ADDED: u32 = 0x3fb950;
+const LINE_MODIFIED: u32 = 0x61afef;
+const LINE_REMOVED: u32 = 0xe06c75;
 const SEARCH_MATCH: u32 = 0xe5c07b38;
 const ACTIVE_SEARCH_MATCH: u32 = 0xe5c07b90;
 const PLACEHOLDER: u32 = 0x5c6370;
@@ -108,6 +115,10 @@ actions!(
         SelectPageDown,
         DeleteToLineStart,
         DeleteWordRight,
+        GoToDefinition,
+        NextProblem,
+        PreviousProblem,
+        ShowCompletions,
     ]
 );
 
@@ -165,6 +176,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-pagedown", SelectPageDown, context),
         KeyBinding::new("cmd-backspace", DeleteToLineStart, context),
         KeyBinding::new("alt-delete", DeleteWordRight, context),
+        KeyBinding::new("f12", GoToDefinition, context),
+        KeyBinding::new("f8", NextProblem, context),
+        KeyBinding::new("shift-f8", PreviousProblem, context),
+        KeyBinding::new("ctrl-space", ShowCompletions, context),
     ]);
 }
 
@@ -194,6 +209,10 @@ pub enum EditorEvent {
     Next,
     /// Tab was pressed in a one-line field.
     Tab,
+    /// The word at the cursor could use completions from a language server.
+    CompletionRequested,
+    /// The user wants to see where the name at the cursor is defined.
+    DefinitionRequested,
 }
 
 enum Motion {
@@ -379,6 +398,15 @@ pub struct Editor {
     /// Closing brackets and quotes the editor added itself and the user has
     /// not moved away from. Typing one of them steps over it.
     auto_closers: Vec<Range<usize>>,
+    /// Problems a language server found, in text order.
+    diagnostics: Vec<Diagnostic>,
+    completions: Option<intel::CompletionMenu>,
+    /// The file as of the last commit, if it is in a git repository.
+    git_base: Option<String>,
+    /// The lines that differ from `git_base`, in order, and the version of
+    /// the text they were worked out for.
+    line_changes: Vec<(usize, LineChange)>,
+    line_changes_version: Option<u64>,
     /// Search results to tint, in text order, and which of them is current.
     search_matches: Vec<Range<usize>>,
     active_search_match: Option<usize>,
@@ -407,6 +435,11 @@ impl Editor {
             highlights: Vec::new(),
             next_highlight_id: 0,
             auto_closers: Vec::new(),
+            diagnostics: Vec::new(),
+            completions: None,
+            git_base: None,
+            line_changes: Vec::new(),
+            line_changes_version: None,
             search_matches: Vec::new(),
             active_search_match: None,
             is_selecting: false,
@@ -525,9 +558,61 @@ impl Editor {
         self.reveal = None;
         self.highlights.clear();
         self.auto_closers.clear();
+        self.diagnostics.clear();
+        self.completions = None;
+        self.git_base = None;
+        self.line_changes.clear();
+        self.line_changes_version = None;
         self.search_matches.clear();
         self.active_search_match = None;
         self.layout = None;
+        cx.notify();
+    }
+
+    /// Sets what the file is compared against for the change marks in the
+    /// gutter: its text as of the last commit, or `None` for no marks.
+    pub fn set_git_base(&mut self, base: Option<String>, cx: &mut Context<Self>) {
+        self.git_base = base;
+        self.line_changes_version = None;
+        cx.notify();
+    }
+
+    /// The lines that differ from the last commit, as of the current text.
+    pub(crate) fn line_changes(&mut self) -> &[(usize, LineChange)] {
+        let version = self.buffer.version();
+        if self.line_changes_version != Some(version) {
+            self.line_changes = match &self.git_base {
+                Some(base) => git::changed_lines(base, &self.buffer.text()),
+                None => Vec::new(),
+            };
+            self.line_changes_version = Some(version);
+        }
+        &self.line_changes
+    }
+
+    /// Takes in the file as it is on disk now, after something else changed
+    /// it. The view and the cursor stay where they were, as far as the new
+    /// text allows; the undo history belongs to the old text and is dropped.
+    pub fn reload(&mut self, buffer: Buffer, cx: &mut Context<Self>) {
+        let position = self.buffer.offset_to_position(self.cursor());
+        self.buffer = buffer;
+        let line = position.line.min(self.buffer.line_count() - 1);
+        let text = self.buffer.line(line);
+        let mut column = position.column.min(text.len());
+        while !text.is_char_boundary(column) {
+            column -= 1;
+        }
+        let cursor = self.buffer.line_start(line) + column;
+        self.selected_range = cursor..cursor;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.goal_column = None;
+        self.highlights.clear();
+        self.auto_closers.clear();
+        self.diagnostics.clear();
+        self.completions = None;
+        self.search_matches.clear();
+        self.active_search_match = None;
         cx.notify();
     }
 
@@ -551,6 +636,16 @@ impl Editor {
             range: range.start..range.start + text.len(),
         });
         self.reveal = Some(range.start);
+        cx.notify();
+        id
+    }
+
+    /// Tints `range` without changing it, and returns an id that keeps
+    /// answering where that text has moved to as the file is edited.
+    pub fn mark(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> u64 {
+        let id = self.next_highlight_id;
+        self.next_highlight_id += 1;
+        self.highlights.push(Highlight { id, range });
         cx.notify();
         id
     }
@@ -584,6 +679,11 @@ impl Editor {
             *closer = rebase(closer, edited, new_len);
         }
         self.auto_closers.retain(|closer| !closer.is_empty());
+        // Problems stay with their code until the server reports afresh.
+        for diagnostic in &mut self.diagnostics {
+            diagnostic.range = rebase(&diagnostic.range, edited, new_len);
+        }
+        self.diagnostics.retain(|diagnostic| !diagnostic.range.is_empty());
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) -> io::Result<()> {
@@ -633,6 +733,7 @@ impl Editor {
 
     fn after_cursor_move(&mut self, cx: &mut Context<Self>) {
         self.auto_closers.clear();
+        self.completions = None;
         self.goal_column = None;
         self.autoscroll = true;
         self.buffer.break_undo_group();
@@ -705,6 +806,8 @@ impl Editor {
         } else {
             text
         };
+        // Whoever wants the completion menu to outlive an edit puts it back.
+        self.completions = None;
         self.buffer.replace(range.clone(), text);
         self.rebase_highlights(&range, text.len());
         let cursor = range.start + text.len();
@@ -729,7 +832,11 @@ impl Editor {
         } else {
             self.selected_range.clone()
         };
+        // Deleting a letter of the word being completed widens the menu again.
+        let menu = self.completions.take();
         self.edit(range, "", cx);
+        self.completions = menu;
+        self.refit_completions();
     }
 
     fn delete(&mut self, cx: &mut Context<Self>) {
@@ -751,6 +858,9 @@ impl Editor {
     }
 
     fn enter(&mut self, cx: &mut Context<Self>) {
+        if self.has_completions() {
+            return self.accept_completion(cx);
+        }
         match self.mode {
             Mode::Code => self.newline_in_code(cx),
             Mode::Prompt | Mode::Line => cx.emit(EditorEvent::Submitted),
@@ -765,6 +875,9 @@ impl Editor {
     }
 
     fn escape(&mut self, cx: &mut Context<Self>) {
+        if self.has_completions() {
+            return self.close_completions(cx);
+        }
         match self.mode {
             // Escape in a file is for whoever shows it, e.g. to close a search bar.
             Mode::Code => {
@@ -777,6 +890,9 @@ impl Editor {
 
     /// Up and down: between lines, or in a one-line field a request to its owner.
     fn vertical(&mut self, down: bool, select: bool, cx: &mut Context<Self>) {
+        if self.has_completions() && !select {
+            return self.select_completion(down, cx);
+        }
         match (&self.mode, down) {
             (Mode::Line, false) => cx.emit(EditorEvent::Previous),
             (Mode::Line, true) => cx.emit(EditorEvent::Next),
@@ -798,6 +914,9 @@ impl Editor {
 
     /// Inserts spaces up to the next tab stop.
     fn indent(&mut self, cx: &mut Context<Self>) {
+        if self.has_completions() {
+            return self.accept_completion(cx);
+        }
         if self.mode == Mode::Line {
             cx.emit(EditorEvent::Tab);
             return;
@@ -889,6 +1008,12 @@ impl Editor {
             return;
         }
         let offset = self.offset_for_point(event.position);
+        // Cmd-click goes to where the name under the pointer is defined.
+        if event.modifiers.platform && self.mode == Mode::Code {
+            self.move_to(offset, cx);
+            cx.emit(EditorEvent::DefinitionRequested);
+            return;
+        }
         if event.click_count >= 2 {
             self.select_by_click(offset, event.click_count, cx);
             return;
@@ -1069,7 +1194,12 @@ impl EntityInputHandler for Editor {
                 return;
             }
         }
+        let typing = range_utf16.is_none() && self.marked_range.is_none();
+        let menu = self.completions.take();
         self.edit(range, new_text, cx);
+        if typing {
+            self.completions_after_typing(new_text, menu, cx);
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -1196,6 +1326,14 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &SelectPageDown, _, cx| this.page(true, true, cx)))
             .on_action(cx.listener(|this, _: &DeleteToLineStart, _, cx| this.delete_to_line_start(cx)))
             .on_action(cx.listener(|this, _: &DeleteWordRight, _, cx| this.delete_word_right(cx)))
+            .on_action(cx.listener(|_, _: &GoToDefinition, _, cx| {
+                cx.emit(EditorEvent::DefinitionRequested)
+            }))
+            .on_action(cx.listener(|this, _: &NextProblem, _, cx| this.go_to_problem(true, cx)))
+            .on_action(cx.listener(|this, _: &PreviousProblem, _, cx| this.go_to_problem(false, cx)))
+            .on_action(cx.listener(|_, _: &ShowCompletions, _, cx| {
+                cx.emit(EditorEvent::CompletionRequested)
+            }))
             .on_action(cx.listener(|_, _: &ShowCharacterPalette, window, _| {
                 window.show_character_palette()
             }))
@@ -1223,6 +1361,8 @@ struct PrepaintState {
     placeholder: Option<ShapedLine>,
     background: u32,
     current_line: Option<PaintQuad>,
+    /// Marks in the gutter on lines changed since the last commit.
+    change_marks: Vec<PaintQuad>,
     highlights: Vec<PaintQuad>,
     selections: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
@@ -1304,6 +1444,8 @@ impl Element for EditorElement {
 
         // Vertical scroll: follow the cursor if asked, then clamp to the text.
         let (scroll_y, max_y) = self.editor.update(cx, |editor, _| {
+            // Brought up to date here, where the editor can be changed.
+            editor.line_changes();
             if let Some(offset) = editor.reveal.take() {
                 let top = line_height * editor.buffer.offset_to_position(offset).line as f32;
                 let visible = editor.scroll.y..editor.scroll.y + bounds.size.height - line_height;
@@ -1378,14 +1520,36 @@ impl Element for EditorElement {
                 .as_ref()
                 .map(|tokens| &tokens[start - visible_start..][..text.len()]);
             let marked = editor.marked_range.as_ref();
+            // The problems on this line; where several overlap, the most
+            // serious one gives the underline its colour.
+            let line_end = start + text.len();
+            let problems: Vec<&Diagnostic> = editor
+                .diagnostics
+                .iter()
+                .filter(|problem| problem.range.start < line_end && problem.range.end > start)
+                .collect();
             let runs: Vec<TextRun> = display::runs(&text, |column| {
+                let offset = start + column;
                 let token = line_tokens.map_or(Token::Plain, |tokens| tokens[column]);
-                let is_marked = marked.is_some_and(|marked| marked.contains(&(start + column)));
-                (token, is_marked)
+                let is_marked = marked.is_some_and(|marked| marked.contains(&offset));
+                let problem = problems
+                    .iter()
+                    .filter(|problem| problem.range.contains(&offset))
+                    .map(|problem| problem.severity)
+                    .min();
+                (token, is_marked, problem)
             })
             .into_iter()
-            .map(|(len, (token, is_marked))| TextRun {
-                underline: is_marked.then(|| composing.clone()),
+            .map(|(len, (token, is_marked, problem))| TextRun {
+                underline: match problem {
+                    _ if is_marked => Some(composing.clone()),
+                    Some(severity) => Some(UnderlineStyle {
+                        color: Some(rgb(severity.color()).into()),
+                        thickness: px(1.),
+                        wavy: true,
+                    }),
+                    None => None,
+                },
                 ..run(len, token.color().map_or(style.color, |color| rgb(color).into()))
             })
             .collect();
@@ -1508,6 +1672,26 @@ impl Element for EditorElement {
             PROMPT_BACKGROUND
         };
 
+        // A coloured strip at the left edge for each changed line on screen.
+        let first_change = editor
+            .line_changes
+            .partition_point(|(line, _)| *line < first_line);
+        let change_marks: Vec<PaintQuad> = editor.line_changes[first_change..]
+            .iter()
+            .take_while(|(line, _)| *line < last_line)
+            .map(|(line, change)| {
+                let top = line_top(*line);
+                let (color, height, width) = match change {
+                    LineChange::Added => (LINE_ADDED, line_height, px(3.)),
+                    LineChange::Modified => (LINE_MODIFIED, line_height, px(3.)),
+                    // Nothing of the removed lines is left to mark, so the
+                    // mark sits on the seam where they were.
+                    LineChange::RemovedAbove => (LINE_REMOVED, px(3.), px(8.)),
+                };
+                fill(Bounds::new(point(bounds.left(), top), size(width, height)), rgb(color))
+            })
+            .collect();
+
         let current_line = (is_code && selection.is_empty() && cursor_index.is_some()).then(|| {
             fill(
                 Bounds::new(
@@ -1574,6 +1758,7 @@ impl Element for EditorElement {
             placeholder,
             background,
             current_line,
+            change_marks,
             highlights,
             selections,
             cursor: cursor_quad,
@@ -1613,6 +1798,9 @@ impl Element for EditorElement {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if let Some(current_line) = prepaint.current_line.take() {
                 window.paint_quad(current_line);
+            }
+            for mark in prepaint.change_marks.drain(..) {
+                window.paint_quad(mark);
             }
             // Painting a shaped line fails only if a glyph cannot be rasterized;
             // the rest of the frame is still worth drawing.
