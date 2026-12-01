@@ -1,0 +1,1802 @@
+//! The AI side panel: a chat with Claude that sees the file being edited and
+//! can change it.
+//!
+//! The conversation sent to the API is append-only: the file is attached to
+//! the user's message whenever it changed since the model last saw it, and
+//! nothing already sent is rewritten. That keeps the prompt cache valid and
+//! lets the model's earlier reasoning be replayed with each request.
+//!
+//! One user message can take several requests: when the model calls a tool,
+//! to read or search the project or to change a file, the tool runs, its
+//! result is sent back, and the model carries on until it has nothing more
+//! to do.
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use futures::StreamExt;
+use gpui::{
+    App, ClickEvent, ClipboardItem, Context, Entity, Focusable, HighlightStyle, ScrollHandle,
+    SharedString, StyledText, Task, WeakEntity, Window, div, prelude::*, px, rgb, rgba,
+};
+use serde_json::{Value, json};
+
+use crate::ai::{Client, MODEL, Response, StreamEvent, ToolCall};
+use crate::buffer::Buffer;
+use crate::editor::{Editor, EditorEvent};
+use crate::edits::{DiffLine, EditRequest, diff_lines, locate};
+use crate::project::Project;
+use crate::search::search_files;
+use crate::syntax::{self, Language, Token};
+use crate::tools;
+
+const PANEL: u32 = 0x1a1b1e;
+const BORDER: u32 = 0x2c2e33;
+const TEXT: u32 = 0xd7dae0;
+const DIM: u32 = 0x7f848e;
+const USER_BUBBLE: u32 = 0x2c313a;
+const CODE_BLOCK: u32 = 0x131416;
+const ERROR: u32 = 0xe06c75;
+const ACCENT: u32 = 0x61afef;
+const REMOVED_LINE: u32 = 0xe06c7526;
+const ADDED_LINE: u32 = 0x3fb95026;
+
+/// Files larger than this are not attached: one question would cost tens of
+/// thousands of tokens, and the user should decide that, not the editor.
+const MAX_ATTACHED_BYTES: usize = 300_000;
+/// A turn that still wants tools after this many requests is stopped.
+const MAX_REQUESTS_PER_TURN: usize = 20;
+/// Diff lines shown on one edit card before the rest is summarized.
+const MAX_DIFF_LINES: usize = 80;
+
+const SYSTEM_PROMPT: &str = "\
+You are the assistant built into geckon, a code editor. The user talks to you in a side panel \
+next to their code.
+
+Their messages can start with context the editor attaches automatically. A <workspace> block \
+names the open folder and the files open in tabs. A <file> block holds the full current text of \
+the file on their screen; it is attached again only when that file has changed in a way you have \
+not seen, so the most recent <file> block for a path plus your own edits since then is its \
+current version, and earlier blocks are history. A <selection> block holds the text the user \
+has selected, which is usually what a short question like \"explain this\" or \"fix this\" \
+refers to.
+
+When a folder is open you can look beyond the file on screen: list_files shows what is in the \
+project, search_files finds text across it, and read_file returns a file's current text. When \
+the answer depends on code you have not seen, look at it instead of guessing; do not read files \
+the question does not need.
+
+You change code with edit_file and add files with create_file. Use them when the user asks you \
+to change, fix, refactor, add or write something; when they ask a question, answer it without \
+editing. Read a file before you edit it, unless it is the one attached. Each change lands in \
+their editor immediately, in a tab, unsaved, and shows up in this panel as a diff with Keep and \
+Undo buttons. So do not repeat the changed code in your reply: once the edits are made, say in \
+a sentence or two what you changed, in which files, and anything they should check. Nothing is \
+written to disk until the user saves, and you cannot run commands, so say so plainly when \
+something still has to be built, run or tested.
+
+The panel shows plain text and renders only fenced code blocks, so put code in fenced blocks and \
+write everything else as plain prose without Markdown headings, tables or emphasis markers. \
+Reply in the language the user writes in.";
+
+const NO_CREDENTIALS: &str = "There is no API key yet. Paste your Anthropic API key into the \
+field below and press Enter; it is kept in the macOS Keychain. The ANTHROPIC_API_KEY \
+environment variable works too, if geckon is started from a shell that has it.";
+
+/// Appended to every notice about a turn that failed.
+const NOT_RECORDED: &str = "This exchange is not part of the conversation.";
+
+#[derive(PartialEq)]
+enum EditState {
+    /// Applied and still highlighted in the editor.
+    Applied,
+    Kept,
+    Undone,
+}
+
+/// An edit the model made, shown as a diff.
+struct EditCard {
+    /// The tab the edit was made in. The card outlives the tab, not the other
+    /// way round.
+    editor: WeakEntity<Editor>,
+    /// The file, and where in it the edit was made.
+    title: String,
+    old_text: String,
+    new_text: String,
+    diff: Vec<DiffLine>,
+    /// The editor's highlight that tracks where `new_text` is now.
+    highlight: u64,
+    state: EditState,
+}
+
+enum Entry {
+    User(String),
+    Assistant(String),
+    /// A message from the editor itself.
+    Notice { text: String, is_error: bool },
+    Edit(EditCard),
+}
+
+#[derive(PartialEq)]
+enum Progress {
+    Waiting,
+    Thinking,
+    Answering,
+    /// The model is writing a tool call, or one is running.
+    Working,
+}
+
+/// The turn in flight, added to the conversation only if it succeeds.
+struct Pending {
+    /// This turn's messages so far: the user's, then assistant and tool-result pairs.
+    messages: Vec<Value>,
+    /// The files the model has seen, as they will be known once this turn is
+    /// recorded.
+    known: HashMap<String, u64>,
+    /// The files this turn has changed.
+    edited: BTreeSet<String>,
+    progress: Progress,
+    requests: usize,
+    /// Dropping the task cancels the request.
+    _request: Task<()>,
+}
+
+pub struct AiPanel {
+    /// The open folder and tabs; the model reads and edits the tab on screen.
+    project: Entity<Project>,
+    input: Entity<Editor>,
+    /// Messages of the finished turns, as the API takes them.
+    history: Vec<Value>,
+    entries: Vec<Entry>,
+    pending: Option<Pending>,
+    /// The files the model has seen as of the last finished turn: for each,
+    /// by the name it was sent under, the fingerprint of the text it knows.
+    known: HashMap<String, u64>,
+    /// Makes the API client for each request; tests point it at a local server.
+    connect: Box<dyn Fn() -> Option<Client>>,
+    /// The field the API key is typed into, and whether it is on screen.
+    key_input: Entity<Editor>,
+    asking_for_key: bool,
+    /// Move the keyboard to the key field, or back to the prompt, on the next frame.
+    focus_request: Option<Entity<Editor>>,
+    /// Where the API key goes; tests keep it out of the real Keychain.
+    store_key: Box<dyn Fn(&str) -> Result<(), String>>,
+    remove_key: Box<dyn Fn() -> Result<(), String>>,
+    scroll: ScrollHandle,
+    code_colors: RefCell<CodeColors>,
+}
+
+impl AiPanel {
+    pub fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| Editor::prompt("Ask about this file, or ask for a change…", cx));
+        cx.subscribe(&input, |this, _, event, cx| match event {
+            EditorEvent::Submitted => this.submit(cx),
+            EditorEvent::Escaped => this.stop(cx),
+            _ => {}
+        })
+        .detach();
+        let key_input = cx.new(|cx| Editor::secret("sk-ant-…", cx));
+        cx.subscribe(&key_input, |this, _, event, cx| match event {
+            EditorEvent::Submitted => this.save_key(cx),
+            EditorEvent::Escaped => this.show_key_field(false, cx),
+            _ => {}
+        })
+        .detach();
+        Self {
+            project,
+            input,
+            history: Vec::new(),
+            entries: Vec::new(),
+            pending: None,
+            known: HashMap::new(),
+            connect: Box::new(Client::connect),
+            key_input,
+            asking_for_key: false,
+            focus_request: None,
+            store_key: Box::new(crate::keychain::store_api_key),
+            remove_key: Box::new(crate::keychain::remove_api_key),
+            scroll: ScrollHandle::new(),
+            code_colors: RefCell::default(),
+        }
+    }
+
+    pub fn focus_input(&self, window: &mut Window, cx: &App) {
+        window.focus(&self.input.focus_handle(cx));
+    }
+
+    pub fn is_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.input.focus_handle(cx).is_focused(window)
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            return;
+        }
+        let question = self.input.read(cx).buffer().text().trim().to_string();
+        if question.is_empty() {
+            return;
+        }
+        // The question stays in the prompt, to be sent once there is a key.
+        let Some(client) = (self.connect)() else {
+            self.notice(NO_CREDENTIALS, true);
+            self.show_key_field(true, cx);
+            return;
+        };
+
+        let project = self.project.read(cx);
+        let mut known = self.known.clone();
+        let mut content = match project.active_editor() {
+            Some(editor) => {
+                let editor = editor.read(cx);
+                let buffer = editor.buffer();
+                let name = file_name(project, buffer);
+                let file_text = (buffer.len() <= MAX_ATTACHED_BYTES).then(|| buffer.text());
+                let content = user_content(
+                    &question,
+                    &name,
+                    buffer.len(),
+                    file_text.as_deref(),
+                    editor.selected_text().as_deref(),
+                    known.get(&name).copied(),
+                );
+                if let Some(version) = content.attached {
+                    known.insert(name, version);
+                }
+                content
+            }
+            // With no tab open there is only the question to send.
+            None => UserContent {
+                blocks: vec![json!({"type": "text", "text": question})],
+                attached: None,
+                notes: Vec::new(),
+            },
+        };
+        if let Some(workspace) = workspace_note(project, cx) {
+            content
+                .blocks
+                .insert(0, json!({"type": "text", "text": workspace}));
+        }
+
+        self.entries.push(Entry::User(question));
+        for note in content.notes {
+            self.notice(&note, false);
+        }
+        self.entries.push(Entry::Assistant(String::new()));
+        self.input
+            .update(cx, |input, cx| input.set_buffer(Buffer::new(), cx));
+
+        let messages = vec![json!({"role": "user", "content": content.blocks})];
+        self.pending = Some(Pending {
+            _request: self.request(&client, &messages, cx),
+            messages,
+            known,
+            edited: BTreeSet::new(),
+            progress: Progress::Waiting,
+            requests: 1,
+        });
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// Shows or hides the field for the API key, and moves the keyboard with it.
+    fn show_key_field(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.asking_for_key = show;
+        self.key_input
+            .update(cx, |input, cx| input.set_buffer(Buffer::new(), cx));
+        let target = if show { &self.key_input } else { &self.input };
+        self.focus_request = Some(target.clone());
+        cx.notify();
+    }
+
+    /// Stores the key that was typed, then sends the question that was waiting for it.
+    fn save_key(&mut self, cx: &mut Context<Self>) {
+        let key = self.key_input.read(cx).text().trim().to_string();
+        if key.is_empty() {
+            return;
+        }
+        match (self.store_key)(&key) {
+            Ok(()) => {
+                self.notice("The API key is saved in the Keychain.", false);
+                self.show_key_field(false, cx);
+                self.submit(cx);
+            }
+            Err(cause) => {
+                self.notice(&format!("The API key could not be saved: {cause}"), true);
+                cx.notify();
+            }
+        }
+    }
+
+    fn remove_key(&mut self, cx: &mut Context<Self>) {
+        match (self.remove_key)() {
+            Ok(()) => self.notice("The API key was removed from the Keychain.", false),
+            Err(cause) => self.notice(&format!("The API key could not be removed: {cause}"), true),
+        }
+        self.show_key_field(false, cx);
+    }
+
+    /// Sends the finished turns plus `turn`, the messages of the one in flight.
+    fn request(&self, client: &Client, turn: &[Value], cx: &mut Context<Self>) -> Task<()> {
+        let messages: Vec<Value> = self.history.iter().chain(turn).cloned().collect();
+        let tools = tools::definitions(self.project.read(cx).root().is_some());
+        let mut events = client.stream(SYSTEM_PROMPT, &tools, &messages);
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = events.next().await {
+                if this.update(cx, |this, cx| this.on_event(event, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn on_event(&mut self, event: StreamEvent, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending.as_mut() else {
+            return;
+        };
+        match event {
+            StreamEvent::Thinking => pending.progress = Progress::Thinking,
+            StreamEvent::CallingTool => pending.progress = Progress::Working,
+            StreamEvent::Text(text) => {
+                pending.progress = Progress::Answering;
+                // Not always the last entry: a notice can land below it mid-answer.
+                let answer = self.entries.iter_mut().rev().find_map(|entry| match entry {
+                    Entry::Assistant(answer) => Some(answer),
+                    _ => None,
+                });
+                if let Some(answer) = answer {
+                    answer.push_str(&text);
+                }
+            }
+            StreamEvent::Done(response) => self.finish(response, cx),
+            StreamEvent::Failed(message) => self.fail(&message),
+        }
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// Handles a complete response: ends the turn, or runs the model's tool
+    /// calls and asks it to continue.
+    fn finish(&mut self, response: Response, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending.as_mut() else {
+            return;
+        };
+        let content = response.replay_content();
+        let calls = response.tool_calls();
+
+        if response.is_complete() && !content.is_empty() {
+            let mut pending = self.pending.take().expect("checked above");
+            pending
+                .messages
+                .push(json!({"role": "assistant", "content": content}));
+            self.history.append(&mut pending.messages);
+            self.known = pending.known;
+            if !pending.edited.is_empty() {
+                let files: Vec<&str> = pending.edited.iter().map(String::as_str).collect();
+                self.notice(
+                    &format!(
+                        "Changed {}. Nothing is saved yet: Cmd-S saves the file on screen, \
+                         Cmd-Alt-S saves them all.",
+                        files.join(", ")
+                    ),
+                    false,
+                );
+            }
+            return;
+        }
+        // Tools run only on a response that stopped in order to call them: one cut
+        // off by the length limit or a refusal can carry a half-written call.
+        if !response.wants_tools() || calls.is_empty() {
+            let reason = match response.stop_reason.as_str() {
+                "refusal" => "The model declined to answer this request.".to_string(),
+                "max_tokens" => "The answer was cut off at the length limit.".to_string(),
+                other => format!("The answer ended early ({other})."),
+            };
+            self.fail(&reason);
+            return;
+        }
+        if pending.requests == MAX_REQUESTS_PER_TURN {
+            self.fail("The model kept working for too many steps, so it was stopped.");
+            return;
+        }
+
+        // Every call gets a result, in one message, even the ones that failed.
+        // A search runs off the main thread, so the calls are worked through in
+        // a task; stopping the turn drops it.
+        pending.progress = Progress::Working;
+        pending._request = cx.spawn(async move |this, cx| {
+            let mut results = Vec::with_capacity(calls.len());
+            for call in &calls {
+                let Ok(run) = this.update(cx, |this, cx| this.start_tool(call, cx)) else {
+                    return;
+                };
+                let outcome = match run {
+                    ToolRun::Done(outcome) => outcome,
+                    ToolRun::Search(search) => search.await,
+                };
+                let is_error = outcome.is_err();
+                let (Ok(content) | Err(content)) = outcome;
+                if is_error {
+                    let note = format!("{} did not work: {content}", call.name);
+                    if this.update(cx, |this, cx| {
+                        this.notice(&note, false);
+                        cx.notify();
+                    })
+                    .is_err()
+                    {
+                        return;
+                    }
+                }
+                results.push(json!({
+                    "type": "tool_result",
+                    "tool_use_id": call.id,
+                    "content": content,
+                    "is_error": is_error,
+                }));
+            }
+            this.update(cx, |this, cx| this.continue_turn(content, results, cx))
+                .ok();
+        });
+    }
+
+    /// Sends the tool results back to the model for the next step of the turn.
+    fn continue_turn(&mut self, content: Vec<Value>, results: Vec<Value>, cx: &mut Context<Self>) {
+        if self.pending.is_none() {
+            return;
+        }
+        let Some(client) = (self.connect)() else {
+            self.fail(NO_CREDENTIALS);
+            cx.notify();
+            return;
+        };
+        let Some(mut pending) = self.pending.take() else {
+            return;
+        };
+        pending
+            .messages
+            .push(json!({"role": "assistant", "content": content}));
+        pending
+            .messages
+            .push(json!({"role": "user", "content": results}));
+        pending.requests += 1;
+        pending.progress = Progress::Waiting;
+        pending._request = self.request(&client, &pending.messages, cx);
+        self.pending = Some(pending);
+        // The next response streams into a fresh entry below what the tools left.
+        self.entries.push(Entry::Assistant(String::new()));
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// Runs one tool call, or starts it if it takes a while.
+    fn start_tool(&mut self, call: &ToolCall, cx: &mut Context<Self>) -> ToolRun {
+        let input = match &call.input {
+            Ok(input) => input,
+            // Hand unparseable input back as it arrived so the model can see what it wrote.
+            Err(raw) => return ToolRun::Done(Err(json!({"INVALID_JSON": raw}).to_string())),
+        };
+        let outcome = match call.name.as_str() {
+            tools::EDIT_FILE => self.edit_file(input, cx),
+            tools::CREATE_FILE => self.create_file(input, cx),
+            tools::READ_FILE => self.read_file(input, cx),
+            tools::LIST_FILES => self.list_files(input, cx),
+            tools::SEARCH_FILES => match self.search_files(input, cx) {
+                Ok(search) => return ToolRun::Search(search),
+                Err(refusal) => Err(refusal),
+            },
+            name => Err(format!("There is no tool named {name}.")),
+        };
+        cx.notify();
+        ToolRun::Done(outcome)
+    }
+
+    /// The absolute path for a path the model gave, if the assistant may
+    /// touch that file: it has to be inside the open folder, and not
+    /// something `.gitignore` excludes unless the user has it open.
+    fn allowed_path(&self, path: &str, cx: &App) -> Result<PathBuf, String> {
+        let project = self.project.read(cx);
+        let mut absolute = project.resolve(path)?;
+        let root = project.root().expect("resolve succeeded, so a folder is open");
+        // A link inside the folder can still lead out of it.
+        if let Ok(real) = absolute.canonicalize() {
+            if !real.starts_with(root) {
+                return Err(format!("{path} leads outside the project."));
+            }
+            absolute = real;
+        }
+        if project.tab_for_path(&absolute, cx).is_none() && tools::is_ignored(root, &absolute) {
+            return Err(format!(
+                "{path} is excluded by .gitignore, so the assistant leaves it alone. If the \
+                 user wants it read or changed, they can open it in the editor first."
+            ));
+        }
+        Ok(absolute)
+    }
+
+    /// Records that the model now knows `name` with this text.
+    fn remember(&mut self, name: &str, text: &str) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending
+                .known
+                .insert(name.to_string(), fingerprint(name, text));
+        }
+    }
+
+    /// The tab an edit goes to: the one on screen, or the file at `path`,
+    /// which is opened if need be.
+    fn editor_to_edit(
+        &mut self,
+        path: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<Editor>, String> {
+        let project = self.project.read(cx);
+        let on_screen = project.active_editor().cloned();
+        let Some(path) = path.map(str::trim).filter(|path| !path.is_empty()) else {
+            return on_screen.ok_or_else(|| {
+                "No file is open in the editor. Give the path of the file to edit.".to_string()
+            });
+        };
+        // The file on screen may be named as it was attached, even if it is
+        // untitled or lies outside the folder.
+        if let Some(editor) = on_screen {
+            if file_name(project, editor.read(cx).buffer()) == path {
+                return Ok(editor);
+            }
+        }
+        let absolute = self.allowed_path(path, cx)?;
+        self.project
+            .update(cx, |project, cx| project.open(&absolute, cx))
+            .map_err(|cause| {
+                format!(
+                    "Could not open {path}: {cause}. Use create_file for a file that does \
+                     not exist yet."
+                )
+            })
+    }
+
+    /// Applies one edit to a tab and adds its diff card. Both the success and
+    /// the error text go back to the model.
+    fn edit_file(&mut self, input: &Value, cx: &mut Context<Self>) -> Result<String, String> {
+        let request = EditRequest::parse(input)?;
+        let editor = self.editor_to_edit(input["path"].as_str(), cx)?;
+        let buffer = editor.read(cx).buffer();
+        let name = file_name(self.project.read(cx), buffer);
+        let before = buffer.text();
+        let range = locate(&before, &request.old_text)?;
+
+        let highlight = editor.update(cx, |editor, cx| {
+            editor.apply_edit(range.clone(), &request.new_text, cx)
+        });
+        // If the model knew the file as it was, it now knows it as it is, and the
+        // next message need not attach it again.
+        if let Some(pending) = self.pending.as_mut() {
+            if pending.known.get(&name) == Some(&fingerprint(&name, &before)) {
+                let after = editor.read(cx).buffer().text();
+                pending.known.insert(name.clone(), fingerprint(&name, &after));
+            }
+            pending.edited.insert(name.clone());
+        }
+        let line = before[..range.start].matches('\n').count() + 1;
+        self.entries.push(Entry::Edit(EditCard {
+            editor: editor.downgrade(),
+            title: format!("{name}  ·  line {line}"),
+            diff: diff_lines(&request.old_text, &request.new_text),
+            old_text: request.old_text,
+            new_text: request.new_text,
+            highlight,
+            state: EditState::Applied,
+        }));
+        Ok("Applied.".to_string())
+    }
+
+    /// Opens a tab for a file that does not exist yet and fills it in.
+    fn create_file(&mut self, input: &Value, cx: &mut Context<Self>) -> Result<String, String> {
+        let (Some(path), Some(content)) = (input["path"].as_str(), input["content"].as_str())
+        else {
+            return Err("create_file needs two string fields: path and content.".into());
+        };
+        let absolute = self.allowed_path(path, cx)?;
+        if absolute.exists() || self.project.read(cx).tab_for_path(&absolute, cx).is_some() {
+            return Err(format!(
+                "{path} already exists. Read it with read_file and change it with edit_file."
+            ));
+        }
+        let editor = self
+            .project
+            .update(cx, |project, cx| project.open_or_create(&absolute, cx))
+            .map_err(|cause| format!("Could not create {path}: {cause}."))?;
+        let highlight = editor.update(cx, |editor, cx| editor.apply_edit(0..0, content, cx));
+        let name = file_name(self.project.read(cx), editor.read(cx).buffer());
+        self.remember(&name, content);
+        if let Some(pending) = self.pending.as_mut() {
+            pending.edited.insert(name.clone());
+        }
+        self.entries.push(Entry::Edit(EditCard {
+            editor: editor.downgrade(),
+            title: format!("{name}  ·  new file"),
+            diff: diff_lines("", content),
+            old_text: String::new(),
+            new_text: content.to_string(),
+            highlight,
+            state: EditState::Applied,
+        }));
+        Ok("Created. The file is open in a tab and is not on disk until the user saves it.".into())
+    }
+
+    fn read_file(&mut self, input: &Value, cx: &mut Context<Self>) -> Result<String, String> {
+        let Some(path) = input["path"].as_str() else {
+            return Err("read_file needs a string field: path.".into());
+        };
+        let absolute = self.allowed_path(path, cx)?;
+        let project = self.project.read(cx);
+        let name = project.display_path(&absolute);
+        // An open file is read as it is in the editor, saved or not.
+        let text = match project.tab_for_path(&absolute, cx) {
+            Some(tab) => {
+                let buffer = project.tabs()[tab].read(cx).buffer();
+                tools::check_size(buffer.len(), &name)?;
+                buffer.text()
+            }
+            None => tools::read_from_disk(&absolute, &name)?,
+        };
+        self.remember(&name, &text);
+        self.notice(&format!("Read {name}"), false);
+        Ok(if text.is_empty() {
+            "The file is empty.".to_string()
+        } else {
+            text
+        })
+    }
+
+    fn list_files(&mut self, input: &Value, cx: &mut Context<Self>) -> Result<String, String> {
+        let project = self.project.read(cx);
+        if project.root().is_none() {
+            return Err("No folder is open, so there are no project files.".into());
+        }
+        let folder = input["folder"].as_str().filter(|folder| !folder.trim().is_empty());
+        let listing = tools::list_files(&project.files(), folder);
+        self.notice(
+            &match folder {
+                Some(folder) => format!("Listed the files in {folder}"),
+                None => "Listed the project's files".to_string(),
+            },
+            false,
+        );
+        Ok(listing)
+    }
+
+    /// Starts a search of the project off the main thread.
+    fn search_files(
+        &mut self,
+        input: &Value,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<String, String>>, String> {
+        let Some(query) = input["query"].as_str().map(str::to_string) else {
+            return Err("search_files needs a string field: query.".into());
+        };
+        if query.chars().count() < 2 {
+            return Err("The query is too short. Search for at least two characters.".into());
+        }
+        let project = self.project.read(cx);
+        let Some(root) = project.root().map(|root| root.to_path_buf()) else {
+            return Err("No folder is open, so there are no project files.".into());
+        };
+        let files = project.files();
+        let unsaved = project.unsaved_texts(cx);
+        self.notice(&format!("Searched the project for “{query}”"), false);
+
+        // Dropping the task, as stopping the turn does, also ends the search.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let guard = CancelOnDrop(cancelled.clone());
+        let search = cx.background_spawn(async move {
+            let limit = tools::MAX_SEARCH_MATCHES;
+            search_files(&root, &files, &unsaved, &query, limit, &cancelled)
+        });
+        Ok(cx.spawn(async move |_, _| {
+            let _guard = guard;
+            Ok(tools::search_results(&search.await))
+        }))
+    }
+
+    /// Puts back the text an edit replaced, if the edit is still where it was made.
+    fn undo_edit(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(Entry::Edit(card)) = self.entries.get_mut(index) else {
+            return;
+        };
+        if card.state == EditState::Undone {
+            return;
+        }
+        let Some(editor) = card.editor.upgrade() else {
+            self.notice("That edit was in a tab that has been closed since.", true);
+            cx.notify();
+            return;
+        };
+        let undone = editor.update(cx, |editor, cx| {
+            let range = editor.highlight_range(card.highlight)?;
+            if editor.buffer().slice(range.clone()) != card.new_text {
+                return None;
+            }
+            editor.remove_highlight(card.highlight, cx);
+            let restored = editor.apply_edit(range, &card.old_text, cx);
+            editor.remove_highlight(restored, cx);
+            Some(())
+        });
+        match undone {
+            Some(()) => card.state = EditState::Undone,
+            None => self.notice(
+                "That edit can no longer be undone from here: the text has changed since. \
+                 Use Cmd-Z in the editor.",
+                true,
+            ),
+        }
+        cx.notify();
+    }
+
+    fn keep_edit(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(Entry::Edit(card)) = self.entries.get_mut(index) {
+            card.state = EditState::Kept;
+            if let Some(editor) = card.editor.upgrade() {
+                editor.update(cx, |editor, cx| editor.remove_highlight(card.highlight, cx));
+            }
+            cx.notify();
+        }
+    }
+
+    /// Ends the turn in flight without recording it. Edits it already made stay
+    /// in the editor; what the model saw in it is forgotten, so files are
+    /// attached again with the next message.
+    fn fail(&mut self, reason: &str) {
+        self.pending = None;
+        self.notice(&format!("{reason} {NOT_RECORDED}"), true);
+    }
+
+    /// Cancels the request in flight, keeping whatever already arrived on screen.
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            self.fail("Stopped.");
+            cx.notify();
+        }
+    }
+
+    fn new_chat(&mut self, cx: &mut Context<Self>) {
+        self.pending = None;
+        self.history.clear();
+        self.entries.clear();
+        self.known.clear();
+        for editor in self.project.read(cx).tabs().to_vec() {
+            editor.update(cx, |editor, cx| editor.clear_highlights(cx));
+        }
+        cx.notify();
+    }
+
+    fn notice(&mut self, text: &str, is_error: bool) {
+        self.entries.push(Entry::Notice {
+            text: text.to_string(),
+            is_error,
+        });
+        self.scroll.scroll_to_bottom();
+    }
+
+    fn render_entry(&self, index: usize, entry: &Entry, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        Some(match entry {
+            Entry::User(text) => div()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(USER_BUBBLE))
+                .child(text.clone()),
+            Entry::Notice { text, is_error } => div()
+                .text_size(px(12.))
+                .text_color(rgb(if *is_error { ERROR } else { DIM }))
+                .child(text.clone()),
+            // An answer that was only tool calls has no text to show.
+            Entry::Assistant(text) if text.is_empty() => return None,
+            Entry::Assistant(text) => {
+                let copied = text.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(segments(text).into_iter().map(|segment| match segment.fence {
+                        Some(fence) => div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgb(CODE_BLOCK))
+                            .font_family("Menlo")
+                            .text_size(px(12.))
+                            .child(self.render_code(&fence, segment.text)),
+                        None => div().child(segment.text),
+                    }))
+                    .child(
+                        link(("copy", index), "Copy").on_click(cx.listener(
+                            move |_, _: &ClickEvent, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                            },
+                        )),
+                    )
+            }
+            Entry::Edit(card) => self.render_edit(index, card, cx),
+        })
+    }
+
+    /// The text of a code block, coloured if its fence names a known language.
+    fn render_code(&self, fence: &str, text: String) -> StyledText {
+        let text = SharedString::from(text);
+        let Some(language) = Language::for_name(fence) else {
+            return StyledText::new(text);
+        };
+        let colors = self.code_colors.borrow_mut().get(language, &text);
+        let highlights = colors.iter().map(|(range, token)| {
+            let style = HighlightStyle {
+                color: token.color().map(|color| rgb(color).into()),
+                ..Default::default()
+            };
+            (range.clone(), style)
+        });
+        StyledText::new(text).with_highlights(highlights.collect::<Vec<_>>())
+    }
+
+    fn render_edit(&self, index: usize, card: &EditCard, cx: &mut Context<Self>) -> gpui::Div {
+        let hidden = card.diff.len().saturating_sub(MAX_DIFF_LINES);
+        let lines = card.diff.iter().take(MAX_DIFF_LINES).map(|line| {
+            let (mark, text, background) = match line {
+                DiffLine::Same(text) => (" ", text.clone(), None),
+                DiffLine::Removed(text) => ("-", text.clone(), Some(REMOVED_LINE)),
+                DiffLine::Added(text) => ("+", text.clone(), Some(ADDED_LINE)),
+                DiffLine::Skipped(count) => {
+                    return div()
+                        .px_2()
+                        .text_color(rgb(DIM))
+                        .child(format!("⋯ {count} unchanged"));
+                }
+            };
+            div()
+                .px_2()
+                .when_some(background, |this, color| this.bg(rgba(color)))
+                .child(format!("{mark} {text}"))
+        });
+        let controls = match card.state {
+            EditState::Applied => div()
+                .flex()
+                .gap_3()
+                .child(
+                    link(("keep", index), "Keep").on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.keep_edit(index, cx)),
+                    ),
+                )
+                .child(
+                    link(("undo", index), "Undo").on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.undo_edit(index, cx)),
+                    ),
+                ),
+            EditState::Kept => div().child("Kept"),
+            EditState::Undone => div().child("Undone"),
+        };
+        div()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(CODE_BLOCK))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .text_size(px(11.))
+                    .text_color(rgb(DIM))
+                    .child(card.title.clone())
+                    .child(controls),
+            )
+            .child(
+                div()
+                    .py_1()
+                    .font_family("Menlo")
+                    .text_size(px(12.))
+                    .children(lines)
+                    .when(hidden > 0, |this| {
+                        this.child(
+                            div()
+                                .px_2()
+                                .text_color(rgb(DIM))
+                                .child(format!("⋯ {hidden} more lines")),
+                        )
+                    }),
+            )
+    }
+}
+
+/// A tool call that has run, or one that is still running.
+enum ToolRun {
+    Done(Result<String, String>),
+    Search(Task<Result<String, String>>),
+}
+
+/// Tells a background search to stop when whoever waits for it gives up.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// What the model is told about the workspace with each message: the open
+/// folder and the open tabs. `None` when no folder is open.
+fn workspace_note(project: &Project, cx: &App) -> Option<String> {
+    let folder = project.name()?;
+    let on_screen = project.active_index();
+    let tabs: Vec<String> = project
+        .tabs()
+        .iter()
+        .enumerate()
+        .map(|(index, editor)| {
+            let name = file_name(project, editor.read(cx).buffer());
+            if on_screen == Some(index) { format!("{name} (on screen)") } else { name }
+        })
+        .collect();
+    let tabs = if tabs.is_empty() { "none".to_string() } else { tabs.join(", ") };
+    Some(format!("<workspace>\nOpen folder: {folder}\nOpen tabs: {tabs}\n</workspace>"))
+}
+
+/// A small clickable label.
+fn link(id: impl Into<gpui::ElementId>, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .text_size(px(11.))
+        .text_color(rgb(DIM))
+        .cursor_pointer()
+        .hover(|style| style.text_color(rgb(ACCENT)))
+        .child(label)
+}
+
+/// The name a file goes by, for the user and for the model: its path inside
+/// the open folder.
+fn file_name(project: &Project, buffer: &Buffer) -> String {
+    match buffer.path() {
+        Some(path) => project.display_path(path),
+        None => "untitled".to_string(),
+    }
+}
+
+/// Identifies a version of the file, to tell whether the model has seen it.
+fn fingerprint(file_name: &str, text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (file_name, text).hash(&mut hasher);
+    hasher.finish()
+}
+
+struct UserContent {
+    /// Text blocks for the API: attached context first, the question last.
+    blocks: Vec<Value>,
+    /// Fingerprint of the file as the model will know it after this turn.
+    attached: Option<u64>,
+    /// Things the user should know about what was, or was not, sent.
+    notes: Vec<String>,
+}
+
+/// Builds the user's turn. `file_text` is `None` when the file is too large
+/// to attach; `file_len` is its size either way.
+fn user_content(
+    question: &str,
+    file_name: &str,
+    file_len: usize,
+    file_text: Option<&str>,
+    selection: Option<&str>,
+    last_attached: Option<u64>,
+) -> UserContent {
+    let text_block = |text: String| json!({"type": "text", "text": text});
+    let mut blocks = Vec::new();
+    let mut notes = Vec::new();
+    let mut attached = last_attached;
+
+    match file_text {
+        Some(text) => {
+            let version = fingerprint(file_name, text);
+            if last_attached != Some(version) {
+                blocks.push(text_block(if text.is_empty() {
+                    format!("<file path=\"{file_name}\">\n</file>\nThe file is empty.")
+                } else {
+                    format!("<file path=\"{file_name}\">\n{text}\n</file>")
+                }));
+                attached = Some(version);
+            }
+        }
+        None => notes.push(format!(
+            "{file_name} is {} KB, over the {} KB limit, so it was not attached. \
+             Select the part you are asking about to send just that.",
+            file_len / 1000,
+            MAX_ATTACHED_BYTES / 1000
+        )),
+    }
+    match selection {
+        Some(selection) if selection.len() > MAX_ATTACHED_BYTES => notes.push(format!(
+            "The selection is {} KB, over the {} KB limit, so it was not attached.",
+            selection.len() / 1000,
+            MAX_ATTACHED_BYTES / 1000
+        )),
+        Some(selection) => blocks.push(text_block(format!(
+            "<selection>\n{selection}\n</selection>"
+        ))),
+        None => {}
+    }
+    blocks.push(text_block(question.to_string()));
+    UserContent {
+        blocks,
+        attached,
+        notes,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Segment {
+    /// For a code block, the language its fence names, empty if it names
+    /// none. `None` for prose.
+    fence: Option<String>,
+    text: String,
+}
+
+/// Splits an answer into prose and fenced code blocks. A fence still open at
+/// the end, as happens mid-stream, is shown as code.
+fn segments(text: &str) -> Vec<Segment> {
+    let mut segments = Vec::new();
+    let mut lines: Vec<&str> = Vec::new();
+    // Set while reading a code block.
+    let mut fence: Option<String> = None;
+    let mut flush = |lines: &mut Vec<&str>, fence: Option<String>| {
+        let text = lines.join("\n");
+        let text = if fence.is_some() { text } else { text.trim().to_string() };
+        if !text.is_empty() {
+            segments.push(Segment { fence, text });
+        }
+        lines.clear();
+    };
+    for line in text.lines() {
+        if let Some(info) = line.trim_start().strip_prefix("```") {
+            let opens = fence.is_none();
+            flush(&mut lines, fence.take());
+            if opens {
+                // The language is the first word, as in "```rust,ignore".
+                let name = info
+                    .trim_start_matches('`')
+                    .trim_start()
+                    .split(|ch: char| ch.is_whitespace() || ",{:".contains(ch))
+                    .next()
+                    .unwrap_or_default();
+                fence = Some(name.to_string());
+            }
+        } else {
+            lines.push(line);
+        }
+    }
+    flush(&mut lines, fence);
+    segments
+}
+
+type CodeSpan = (Range<usize>, Token);
+
+/// The colours of the code blocks in the chat. Parsing every block again on
+/// each frame would be wasted work, so the result is kept for as long as the
+/// block stays on screen.
+#[derive(Default)]
+struct CodeColors {
+    /// What this frame has used so far.
+    current: HashMap<(&'static str, SharedString), Rc<[CodeSpan]>>,
+    /// What the frame before used and this one has not asked for yet.
+    previous: HashMap<(&'static str, SharedString), Rc<[CodeSpan]>>,
+}
+
+impl CodeColors {
+    /// Starts a frame. Whatever the frame that just ended did not use is dropped.
+    fn start_frame(&mut self) {
+        self.previous = std::mem::take(&mut self.current);
+    }
+
+    fn get(&mut self, language: &'static Language, text: &SharedString) -> Rc<[CodeSpan]> {
+        let key = (language.name, text.clone());
+        if let Some(colors) = self.current.get(&key) {
+            return colors.clone();
+        }
+        let colors = self
+            .previous
+            .remove(&key)
+            .unwrap_or_else(|| syntax::highlight(language, text).into());
+        self.current.insert(key, colors.clone());
+        colors
+    }
+}
+
+impl Render for AiPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.code_colors.get_mut().start_frame();
+        if let Some(input) = self.focus_request.take() {
+            window.focus(&input.focus_handle(cx));
+        }
+        let status: Option<SharedString> = self.pending.as_ref().map(|pending| {
+            match pending.progress {
+                Progress::Waiting => "Sending…",
+                Progress::Thinking => "Thinking…",
+                Progress::Answering => "Answering…",
+                Progress::Working => "Working…",
+            }
+            .into()
+        });
+        let entries: Vec<gpui::Div> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| self.render_entry(index, entry, cx))
+            .collect();
+
+        div()
+            .w(px(420.))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .text_size(px(13.))
+            .text_color(rgb(TEXT))
+            .child(
+                div()
+                    .h(px(32.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .text_size(px(12.))
+                    .text_color(rgb(DIM))
+                    .child(format!("AI  ·  {MODEL}"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(link("api-key", "API key").on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    this.show_key_field(!this.asking_for_key, cx);
+                                },
+                            )))
+                            .child(link("new-chat", "New chat").on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.new_chat(cx)),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("ai-messages")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    // The list sits in a block of its own: as direct flex items of
+                    // the scrolling box, cards would be squeezed to fit it instead
+                    // of overflowing and scrolling.
+                    .child(
+                        div()
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .when(self.entries.is_empty(), |this| {
+                                this.child(div().text_color(rgb(DIM)).child(
+                                    "Ask about the open file, or ask for a change to it. Enter \
+                                     sends, Shift-Enter starts a new line, Escape stops an answer.",
+                                ))
+                            })
+                            .children(entries),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .when_some(status, |this, status| {
+                        this.child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .text_size(px(12.))
+                                .text_color(rgb(DIM))
+                                .child(status)
+                                .child(link("stop", "Stop").on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx)),
+                                )),
+                        )
+                    })
+                    .when(self.asking_for_key, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .text_size(px(11.))
+                                .text_color(rgb(DIM))
+                                .child("Anthropic API key. Enter saves it in the Keychain, Escape cancels.")
+                                .child(
+                                    div()
+                                        .h(px(28.))
+                                        .px_2()
+                                        .py(px(3.))
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(rgb(ACCENT))
+                                        .bg(rgb(0x26282d))
+                                        .text_size(px(13.))
+                                        .text_color(rgb(TEXT))
+                                        .child(self.key_input.clone()),
+                                )
+                                .child(link("remove-key", "Remove the saved key").on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| this.remove_key(cx)),
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .h(px(96.))
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(0x26282d))
+                            .child(self.input.clone()),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::ai::testing::{http_response, serve, test_client};
+
+    fn sse(events: &[Value]) -> String {
+        let body: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+        http_response("200 OK", "text/event-stream", &body)
+    }
+
+    /// A response in which the model calls the edit tool once.
+    fn edit_call(id: &str, old_text: &str, new_text: &str) -> String {
+        let input = json!({"old_text": old_text, "new_text": new_text}).to_string();
+        sse(&[
+            json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": id, "name": tools::EDIT_FILE, "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta":
+                {"type": "input_json_delta", "partial_json": input}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+            json!({"type": "message_stop"}),
+        ])
+    }
+
+    /// A response in which the model answers in text and ends its turn.
+    fn answer(text: &str) -> String {
+        sse(&[
+            json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta":
+                {"type": "text_delta", "text": text}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+            json!({"type": "message_stop"}),
+        ])
+    }
+
+    /// Opens `file_text` in an editor with a panel talking to a local server
+    /// that will give `responses` in order.
+    fn panel_with_server(
+        file_text: &str,
+        responses: Vec<String>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Editor>, Entity<AiPanel>, std::thread::JoinHandle<Vec<String>>) {
+        let (url, server) = serve(responses);
+        let project = cx.new(|_| Project::new());
+        let editor = project.update(cx, |project, cx| project.add(Buffer::from_text(file_text), cx));
+        let panel = cx.new(|cx| {
+            let mut panel = AiPanel::new(project, cx);
+            panel.connect = Box::new(move || Some(test_client(url.clone())));
+            panel
+        });
+        (editor, panel, server)
+    }
+
+    /// Sends `question` and waits for the turn to end. The HTTP exchange runs
+    /// on a real thread, so this polls instead of relying on the test executor.
+    fn ask(panel: &Entity<AiPanel>, question: &str, cx: &mut TestAppContext) {
+        panel.update(cx, |panel, cx| {
+            panel
+                .input
+                .update(cx, |input, cx| input.set_buffer(Buffer::from_text(question), cx));
+            panel.submit(cx);
+        });
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if panel.read_with(cx, |panel, _| panel.pending.is_none()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the turn did not finish");
+    }
+
+    fn file_text(editor: &Entity<Editor>, cx: &mut TestAppContext) -> String {
+        editor.read_with(cx, |editor, _| editor.buffer().text())
+    }
+
+    /// The JSON bodies of the requests the server received.
+    fn bodies(server: std::thread::JoinHandle<Vec<String>>) -> Vec<Value> {
+        let requests = server.join().unwrap();
+        requests
+            .iter()
+            .map(|request| serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn the_model_edits_the_file_and_the_edit_can_be_undone(cx: &mut TestAppContext) {
+        let (editor, panel, server) = panel_with_server(
+            "let a = 1;\nlet b = 1;\n",
+            vec![edit_call("toolu_1", "a = 1", "a = 2"), answer("Changed a to 2.")],
+            cx,
+        );
+        ask(&panel, "Set a to 2", cx);
+
+        assert_eq!(file_text(&editor, cx), "let a = 2;\nlet b = 1;\n");
+        let requests = bodies(server);
+        assert_eq!(requests.len(), 2);
+        // The first request offers the tool and attaches the file.
+        assert_eq!(requests[0]["tools"][0]["name"], tools::EDIT_FILE);
+        let first_block = requests[0]["messages"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(first_block.starts_with("<file path=\"untitled\">\nlet a = 1;"));
+        // The second replays the call and answers it.
+        let messages = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"][0]["input"]["new_text"], "a = 2");
+        assert_eq!(
+            messages[2],
+            json!({"role": "user", "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "Applied.",
+                "is_error": false,
+            }]})
+        );
+
+        let card_index = panel.read_with(cx, |panel, _| {
+            // The whole turn is recorded, and the model's view of the file is current.
+            assert_eq!(panel.history.len(), 4);
+            assert_eq!(
+                panel.known.get("untitled"),
+                Some(&fingerprint("untitled", "let a = 2;\nlet b = 1;\n"))
+            );
+            let answers = panel.entries.iter().filter_map(|entry| match entry {
+                Entry::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            });
+            assert_eq!(answers.last(), Some("Changed a to 2."));
+            // The user is told that the change is not on disk yet.
+            assert!(matches!(
+                panel.entries.last(),
+                Some(Entry::Notice { text, .. }) if text.starts_with("Changed untitled.")
+            ));
+            let index = panel
+                .entries
+                .iter()
+                .position(|entry| matches!(entry, Entry::Edit(_)))
+                .expect("the edit has a card");
+            let Entry::Edit(card) = &panel.entries[index] else {
+                unreachable!()
+            };
+            assert_eq!(card.title, "untitled  ·  line 1");
+            assert_eq!(
+                card.diff,
+                [DiffLine::Removed("a = 1".into()), DiffLine::Added("a = 2".into())]
+            );
+            index
+        });
+
+        // Typing elsewhere does not stop the card from finding its edit.
+        editor.update(cx, |editor, cx| {
+            editor.apply_edit(0..0, "// header\n", cx);
+        });
+        panel.update(cx, |panel, cx| panel.undo_edit(card_index, cx));
+        assert_eq!(file_text(&editor, cx), "// header\nlet a = 1;\nlet b = 1;\n");
+        panel.read_with(cx, |panel, _| {
+            assert!(matches!(&panel.entries[card_index], Entry::Edit(card) if card.state == EditState::Undone));
+        });
+    }
+
+    /// A response in which the model calls one tool.
+    fn tool_call(id: &str, name: &str, input: Value) -> String {
+        sse(&[
+            json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta":
+                {"type": "input_json_delta", "partial_json": input.to_string()}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+            json!({"type": "message_stop"}),
+        ])
+    }
+
+    /// The tool result the model got back in request number `request`.
+    fn tool_result(requests: &[Value], request: usize) -> (String, bool) {
+        let result = &requests[request]["messages"].as_array().unwrap().last().unwrap()["content"][0];
+        assert_eq!(result["type"], "tool_result");
+        (
+            result["content"].as_str().unwrap().to_string(),
+            result["is_error"].as_bool().unwrap(),
+        )
+    }
+
+    #[gpui::test]
+    fn the_model_works_across_the_files_of_the_folder(cx: &mut TestAppContext) {
+        use crate::project::testing::TempProject;
+        let folder = TempProject::new(&[
+            ("src/a.rs", "fn a() {}\n"),
+            ("src/b.rs", "fn b() { a(); }\n"),
+            (".gitignore", ".env\n"),
+            (".env", "SECRET=1"),
+        ]);
+        let (url, server) = serve(vec![
+            tool_call("t1", tools::SEARCH_FILES, json!({"query": "a()"})),
+            tool_call("t2", tools::READ_FILE, json!({"path": "src/b.rs"})),
+            tool_call(
+                "t3",
+                tools::EDIT_FILE,
+                json!({"path": "src/b.rs", "old_text": "a();", "new_text": "a(); a();"}),
+            ),
+            tool_call("t4", tools::CREATE_FILE, json!({"path": "src/c.rs", "content": "fn c() {}\n"})),
+            tool_call("t5", tools::READ_FILE, json!({"path": ".env"})),
+            tool_call("t6", tools::READ_FILE, json!({"path": "../outside.txt"})),
+            tool_call("t7", tools::LIST_FILES, json!({"folder": "src"})),
+            answer("Done."),
+        ]);
+        let project = cx.new(|_| Project::new());
+        project.update(cx, |project, cx| {
+            project.set_root(&folder.root, cx).unwrap();
+            project.open(&folder.path("src/a.rs"), cx).unwrap();
+        });
+        cx.run_until_parked();
+        let panel = cx.new(|cx| {
+            let mut panel = AiPanel::new(project.clone(), cx);
+            panel.connect = Box::new(move || Some(test_client(url.clone())));
+            panel
+        });
+        ask(&panel, "Call a twice in b and add c", cx);
+
+        let requests = bodies(server);
+        assert_eq!(requests.len(), 8);
+        // With a folder open the model is told about it and gets every tool.
+        assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 5);
+        let blocks = requests[0]["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(
+            blocks[0]["text"],
+            format!(
+                "<workspace>\nOpen folder: {}\nOpen tabs: src/a.rs (on screen)\n</workspace>",
+                folder.root.file_name().unwrap().to_string_lossy()
+            )
+        );
+        assert!(blocks[1]["text"].as_str().unwrap().starts_with("<file path=\"src/a.rs\">"));
+
+        assert_eq!(tool_result(&requests, 1), ("src/a.rs:1: fn a() {}\nsrc/b.rs:1: fn b() { a(); }\n".into(), false));
+        assert_eq!(tool_result(&requests, 2), ("fn b() { a(); }\n".into(), false));
+        assert_eq!(tool_result(&requests, 3), ("Applied.".into(), false));
+        assert!(!tool_result(&requests, 4).1);
+        // Files git ignores and paths out of the folder are off limits.
+        let (refusal, is_error) = tool_result(&requests, 5);
+        assert!(is_error && refusal.contains(".gitignore"), "{refusal}");
+        let (refusal, is_error) = tool_result(&requests, 6);
+        assert!(is_error && refusal.contains("outside the project"), "{refusal}");
+        assert_eq!(tool_result(&requests, 7), ("src/a.rs\nsrc/b.rs\n".into(), false));
+
+        // Both files are open in tabs with the changes in them, unsaved.
+        let texts: Vec<(String, String, bool)> = project.read_with(cx, |project, cx| {
+            let tabs = project.tabs().iter();
+            tabs.map(|editor| {
+                let buffer = editor.read(cx).buffer();
+                (file_name(project, buffer), buffer.text(), buffer.is_dirty())
+            })
+            .collect()
+        });
+        assert_eq!(
+            texts,
+            [
+                ("src/a.rs".to_string(), "fn a() {}\n".to_string(), false),
+                ("src/b.rs".to_string(), "fn b() { a(); a(); }\n".to_string(), true),
+                ("src/c.rs".to_string(), "fn c() {}\n".to_string(), true),
+            ]
+        );
+        assert!(!folder.path("src/c.rs").exists());
+        assert_eq!(folder.read("src/b.rs"), "fn b() { a(); }\n");
+
+        panel.update(cx, |panel, cx| {
+            let cards: Vec<(usize, String)> = panel
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| match entry {
+                    Entry::Edit(card) => Some((index, card.title.clone())),
+                    _ => None,
+                })
+                .collect();
+            let titles: Vec<&str> = cards.iter().map(|(_, title)| title.as_str()).collect();
+            assert_eq!(titles, ["src/b.rs  ·  line 1", "src/c.rs  ·  new file"]);
+            assert!(matches!(
+                panel.entries.last(),
+                Some(Entry::Notice { text, .. }) if text.starts_with("Changed src/b.rs, src/c.rs.")
+            ));
+            // The model knows the files it read, wrote and was shown.
+            let mut known: Vec<&str> = panel.known.keys().map(String::as_str).collect();
+            known.sort();
+            assert_eq!(known, ["src/a.rs", "src/b.rs", "src/c.rs"]);
+            // Undoing the new file empties its tab.
+            panel.undo_edit(cards[1].0, cx);
+        });
+        let created = project.read_with(cx, |project, cx| project.tabs()[2].read(cx).text());
+        assert_eq!(created, "");
+    }
+
+    #[gpui::test]
+    fn a_missing_api_key_is_asked_for_and_the_question_then_sent(cx: &mut TestAppContext) {
+        let (url, server) = serve(vec![answer("Hello.")]);
+        let project = cx.new(|_| Project::new());
+        // What stands in for the Keychain.
+        let stored = Rc::new(RefCell::new(None::<String>));
+        let panel = cx.new(|cx| {
+            let mut panel = AiPanel::new(project, cx);
+            let key = stored.clone();
+            panel.connect = Box::new(move || key.borrow().as_ref().map(|_| test_client(url.clone())));
+            let key = stored.clone();
+            panel.store_key = Box::new(move |typed| {
+                *key.borrow_mut() = Some(typed.to_string());
+                Ok(())
+            });
+            panel
+        });
+
+        panel.update(cx, |panel, cx| {
+            panel.input.update(cx, |input, cx| input.set_text("Hi", cx));
+            panel.submit(cx);
+            assert!(panel.asking_for_key && panel.pending.is_none());
+            // The question is still there, and so far nothing but a notice was added.
+            assert_eq!(panel.input.read(cx).text(), "Hi");
+            assert!(matches!(panel.entries[..], [Entry::Notice { is_error: true, .. }]));
+
+            panel.key_input.update(cx, |input, cx| input.set_text("  typed-key\n", cx));
+            panel.save_key(cx);
+            assert!(!panel.asking_for_key);
+            assert_eq!(panel.key_input.read(cx).text(), "");
+        });
+        assert_eq!(stored.borrow().as_deref(), Some("typed-key"));
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if panel.read_with(cx, |panel, _| panel.pending.is_none()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(bodies(server).len(), 1);
+        panel.read_with(cx, |panel, _| {
+            assert!(matches!(panel.entries.last(), Some(Entry::Assistant(text)) if text == "Hello."));
+        });
+    }
+
+    #[gpui::test]
+    fn an_edit_that_does_not_fit_is_reported_to_the_model(cx: &mut TestAppContext) {
+        let (editor, panel, server) = panel_with_server(
+            "let a = 1;\nlet b = 1;\n",
+            vec![edit_call("toolu_1", "= 1", "= 2"), answer("Which one?")],
+            cx,
+        );
+        ask(&panel, "Set it to 2", cx);
+
+        assert_eq!(file_text(&editor, cx), "let a = 1;\nlet b = 1;\n");
+        let requests = bodies(server);
+        let result = &requests[1]["messages"][2]["content"][0];
+        assert_eq!(result["is_error"], true);
+        assert!(result["content"].as_str().unwrap().contains("matches 2 places"));
+        panel.read_with(cx, |panel, _| {
+            assert!(!panel.entries.iter().any(|entry| matches!(entry, Entry::Edit(_))));
+            assert_eq!(panel.history.len(), 4);
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_turn_is_left_out_of_the_conversation(cx: &mut TestAppContext) {
+        let rejected = r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+        let (_editor, panel, _server) = panel_with_server(
+            "let a = 1;\n",
+            vec![http_response("401 Unauthorized", "application/json", rejected)],
+            cx,
+        );
+        ask(&panel, "Hello", cx);
+
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.history.is_empty());
+            assert!(panel.known.is_empty());
+            assert!(matches!(
+                panel.entries.last(),
+                Some(Entry::Notice { text, is_error: true }) if text.contains("authentication_error")
+            ));
+        });
+    }
+
+    fn texts(content: &UserContent) -> Vec<&str> {
+        content
+            .blocks
+            .iter()
+            .map(|block| block["text"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_file_is_attached_once_until_it_changes() {
+        let first = user_content("Why?", "a.rs", 5, Some("let x"), None, None);
+        assert_eq!(
+            texts(&first),
+            ["<file path=\"a.rs\">\nlet x\n</file>", "Why?"]
+        );
+        assert!(first.notes.is_empty());
+
+        let same = user_content("And?", "a.rs", 5, Some("let x"), None, first.attached);
+        assert_eq!(texts(&same), ["And?"]);
+        assert_eq!(same.attached, first.attached);
+
+        let edited = user_content("Now?", "a.rs", 5, Some("let y"), None, first.attached);
+        assert_eq!(texts(&edited).len(), 2);
+        assert_ne!(edited.attached, first.attached);
+    }
+
+    #[test]
+    fn a_file_the_model_edited_itself_is_not_attached_again() {
+        // After an edit the panel records the fingerprint of the edited text.
+        let known = Some(fingerprint("a.rs", "let y"));
+        let next = user_content("Thanks", "a.rs", 5, Some("let y"), None, known);
+        assert_eq!(texts(&next), ["Thanks"]);
+    }
+
+    #[test]
+    fn the_selection_goes_between_the_file_and_the_question() {
+        let content = user_content("Explain", "a.rs", 5, Some("let x"), Some("x"), None);
+        assert_eq!(
+            texts(&content)[1..],
+            ["<selection>\nx\n</selection>", "Explain"]
+        );
+    }
+
+    #[test]
+    fn an_empty_file_is_described_as_empty() {
+        let content = user_content("Write main", "untitled", 0, Some(""), None, None);
+        assert_eq!(
+            texts(&content),
+            [
+                "<file path=\"untitled\">\n</file>\nThe file is empty.",
+                "Write main"
+            ]
+        );
+        assert_eq!(content.attached, Some(fingerprint("untitled", "")));
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_left_out_with_a_note() {
+        let content = user_content("Hi", "big.log", 2_500_000, None, None, None);
+        assert_eq!(texts(&content), ["Hi"]);
+        assert_eq!(content.notes.len(), 1);
+        assert!(content.notes[0].contains("big.log is 2500 KB"));
+    }
+
+    #[test]
+    fn answers_split_into_prose_and_code() {
+        let answer = "Use this:\n\n```rust\nfn main() {}\n\n    indented\n```\nDone.";
+        assert_eq!(
+            segments(answer),
+            [
+                Segment { fence: None, text: "Use this:".into() },
+                Segment { fence: Some("rust".into()), text: "fn main() {}\n\n    indented".into() },
+                Segment { fence: None, text: "Done.".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unclosed_fence_is_shown_as_code_while_streaming() {
+        assert_eq!(
+            segments("Look:\n```\nlet x"),
+            [
+                Segment { fence: None, text: "Look:".into() },
+                Segment { fence: Some(String::new()), text: "let x".into() },
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn code_in_an_answer_is_drawn_in_colour(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| {
+            let project = cx.new(|_| Project::new());
+            let mut panel = AiPanel::new(project, cx);
+            let answer = "Try:\n```rust\nlet s = \"привет\";\n```\n```\nno language\n```";
+            panel.entries.push(Entry::Assistant(answer.into()));
+            panel
+        });
+        cx.run_until_parked();
+        let panel = window.root(cx).unwrap();
+        panel.read_with(cx, |panel, _| {
+            // Only the block that names a language was parsed.
+            let colors = panel.code_colors.borrow();
+            let (language, code) = colors.current.keys().next().unwrap();
+            assert_eq!((*language, code.as_ref()), ("Rust", "let s = \"привет\";"));
+            assert_eq!(colors.current.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn a_long_chat_scrolls_instead_of_squeezing_its_cards(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| {
+            let project = cx.new(|_| Project::new());
+            let mut panel = AiPanel::new(project, cx);
+            for highlight in 0..100 {
+                panel.entries.push(Entry::Edit(EditCard {
+                    editor: WeakEntity::new_invalid(),
+                    title: "a.rs  ·  line 1".into(),
+                    old_text: "a".into(),
+                    new_text: "b".into(),
+                    diff: diff_lines("a", "b"),
+                    highlight,
+                    state: EditState::Kept,
+                }));
+            }
+            panel
+        });
+        cx.run_until_parked();
+        let panel = window.root(cx).unwrap();
+        // A card is a header and two diff lines, well over 40 px tall.
+        let scrollable = panel.read_with(cx, |panel, _| panel.scroll.max_offset().height);
+        assert!(scrollable > px(3000.), "only {scrollable:?} to scroll");
+    }
+
+    #[test]
+    fn a_fence_names_its_language_with_its_first_word() {
+        let fence = |answer: &str| segments(answer).remove(0).fence.unwrap();
+        assert_eq!(fence("```python title=\"a.py\"\nx = 1\n```"), "python");
+        assert_eq!(fence("```rust,ignore\nlet x;\n```"), "rust");
+        assert_eq!(fence("  ```` ts\nlet x;\n````"), "ts");
+    }
+
+    #[test]
+    fn code_colours_are_kept_while_a_block_is_shown() {
+        let rust = Language::for_name("rust").unwrap();
+        let code = SharedString::from("fn main() {}");
+        let mut colors = CodeColors::default();
+        colors.start_frame();
+        let first = colors.get(rust, &code);
+        assert_eq!(first[0], (0..2, Token::Keyword));
+        // The next frame shows the block again and reuses the result.
+        colors.start_frame();
+        assert!(Rc::ptr_eq(&first, &colors.get(rust, &code)));
+        // Two frames without the block, and it is forgotten.
+        colors.start_frame();
+        colors.start_frame();
+        assert!(colors.current.is_empty() && colors.previous.is_empty());
+    }
+}

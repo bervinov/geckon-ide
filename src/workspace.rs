@@ -1,0 +1,1233 @@
+//! The window's root view: file tree, tabs, the editor on screen, the AI
+//! panel, the status bar, and the commands that work on files.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use gpui::{
+    App, ClickEvent, Context, Entity, FocusHandle, Focusable, KeyBinding, PathPromptOptions,
+    PromptLevel, SharedString, Window, actions, div, prelude::*, px, rgb,
+};
+
+use crate::ai_panel::AiPanel;
+use crate::buffer::Buffer;
+use crate::editor::Editor;
+use crate::file_tree::{FileTree, FileTreeEvent};
+use crate::find_bar::{FindBar, FindBarEvent};
+use crate::picker::{Picker, PickerEvent};
+use crate::project::{Project, ProjectEvent};
+use crate::search_panel::{SearchPanel, SearchPanelEvent};
+use crate::session::Session;
+
+const BACKGROUND: u32 = 0x1e1f22;
+const TAB_BAR: u32 = 0x17181a;
+const TAB_TEXT: u32 = 0x7f848e;
+const ACTIVE_TAB_TEXT: u32 = 0xd7dae0;
+const BORDER: u32 = 0x2c2e33;
+const HOVER: u32 = 0x26282d;
+const STATUS_BAR: u32 = 0x17181a;
+const STATUS_TEXT: u32 = 0x9da5b4;
+const STATUS_ERROR: u32 = 0xe06c75;
+
+actions!(
+    workspace,
+    [
+        NewFile,
+        OpenFile,
+        OpenFolder,
+        Save,
+        SaveAs,
+        SaveAll,
+        CloseTab,
+        NextTab,
+        PreviousTab,
+        ToggleFileTree,
+        ToggleAiPanel,
+        QuickOpen,
+        GoToLine,
+        Find,
+        FindAndReplace,
+        FindNext,
+        FindPrevious,
+        FindInFiles,
+        Quit,
+    ]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-n", NewFile, None),
+        KeyBinding::new("cmd-o", OpenFile, None),
+        KeyBinding::new("cmd-shift-o", OpenFolder, None),
+        KeyBinding::new("cmd-s", Save, None),
+        KeyBinding::new("cmd-shift-s", SaveAs, None),
+        KeyBinding::new("cmd-alt-s", SaveAll, None),
+        KeyBinding::new("cmd-w", CloseTab, None),
+        // Shift turns the bracket keys into braces, and keyboards differ in
+        // which of the two they report.
+        KeyBinding::new("cmd-shift-]", NextTab, None),
+        KeyBinding::new("cmd-}", NextTab, None),
+        KeyBinding::new("alt-cmd-right", NextTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("cmd-shift-[", PreviousTab, None),
+        KeyBinding::new("cmd-{", PreviousTab, None),
+        KeyBinding::new("alt-cmd-left", PreviousTab, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new("cmd-b", ToggleFileTree, None),
+        KeyBinding::new("cmd-l", ToggleAiPanel, None),
+        KeyBinding::new("cmd-p", QuickOpen, None),
+        KeyBinding::new("ctrl-g", GoToLine, None),
+        KeyBinding::new("cmd-f", Find, None),
+        KeyBinding::new("cmd-alt-f", FindAndReplace, None),
+        KeyBinding::new("cmd-g", FindNext, None),
+        KeyBinding::new("cmd-shift-g", FindPrevious, None),
+        KeyBinding::new("cmd-shift-f", FindInFiles, None),
+        KeyBinding::new("cmd-q", Quit, None),
+    ]);
+}
+
+/// What the side bar on the left shows.
+#[derive(PartialEq)]
+enum SideBar {
+    Files,
+    Search,
+}
+
+pub struct Workspace {
+    /// Holds the keyboard focus while no tab is open, so shortcuts still work.
+    focus_handle: FocusHandle,
+    project: Entity<Project>,
+    file_tree: Entity<FileTree>,
+    search_panel: Entity<SearchPanel>,
+    side_bar: SideBar,
+    side_bar_visible: bool,
+    ai_panel: Entity<AiPanel>,
+    ai_panel_visible: bool,
+    find_bar: Entity<FindBar>,
+    /// The pop-up over the window, while one is open.
+    picker: Option<Entity<Picker>>,
+    /// The last file error, shown in the status bar until the next file command.
+    error: Option<SharedString>,
+    /// Where the open folder and tabs are written down for the next launch.
+    session_file: Option<PathBuf>,
+}
+
+impl Workspace {
+    /// Creates the view on `path`: a folder becomes the project, a file opens
+    /// in a tab (empty if it does not exist yet), and nothing gives a blank tab.
+    pub fn new(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut error = None;
+        let project = cx.new(|cx| {
+            let mut project = Project::new();
+            let opened = match &path {
+                None => {
+                    project.add(Buffer::new(), cx);
+                    Ok(())
+                }
+                Some(path) if path.is_dir() => project.set_root(path, cx),
+                Some(path) => project.open_or_create(path, cx).map(|_| ()),
+            };
+            if let (Err(cause), Some(path)) = (opened, &path) {
+                error = Some(open_error(path, &cause));
+                project.add(Buffer::new(), cx);
+            }
+            project
+        });
+        cx.observe(&project, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&project, window, |this, _, event, window, cx| match event {
+            ProjectEvent::ActiveChanged => {
+                this.focus_active_tab(window, cx);
+                this.update_title(window, cx);
+                this.save_session(cx);
+            }
+            ProjectEvent::Escaped => this.find_bar.update(cx, |bar, cx| bar.close(cx)),
+        })
+        .detach();
+        let find_bar = cx.new(|cx| FindBar::new(project.clone(), window, cx));
+        cx.subscribe_in(&find_bar, window, |this, _, event, window, cx| match event {
+            FindBarEvent::Dismissed => this.focus_tab(window, cx),
+        })
+        .detach();
+
+        let file_tree = cx.new(|cx| FileTree::new(project.clone(), cx));
+        cx.subscribe_in(&file_tree, window, |this, _, event, window, cx| match event {
+            FileTreeEvent::Open(path) => this.open_path(path, window, cx),
+        })
+        .detach();
+        let search_panel = cx.new(|cx| SearchPanel::new(project.clone(), cx));
+        cx.subscribe_in(&search_panel, window, |this, _, event, window, cx| match event {
+            SearchPanelEvent::Open { path, line, column, len } => {
+                this.open_match(path, *line, *column, *len, window, cx);
+            }
+            SearchPanelEvent::Dismissed => this.focus_tab(window, cx),
+        })
+        .detach();
+        // Files may have changed while another application was in front.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.refresh_files(cx);
+            }
+        })
+        .detach();
+
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |this, cx| {
+                if this.project.read(cx).unsaved_tabs(cx).is_empty() {
+                    return true;
+                }
+                this.confirm_discard_all(window, cx, |_, window, _| window.remove_window());
+                false
+            })
+            .unwrap_or(true)
+        });
+
+        let ai_panel = cx.new(|cx| AiPanel::new(project.clone(), cx));
+        let workspace = Self {
+            focus_handle: cx.focus_handle(),
+            project,
+            file_tree,
+            search_panel,
+            side_bar: SideBar::Files,
+            side_bar_visible: true,
+            ai_panel,
+            ai_panel_visible: true,
+            find_bar,
+            picker: None,
+            error,
+            session_file: None,
+        };
+        workspace.focus_tab(window, cx);
+        workspace.update_title(window, cx);
+        workspace
+    }
+
+    /// Creates the view on what was open last time, as recorded in
+    /// `session_file`, and keeps that record up to date from then on. A path
+    /// given on the command line wins over the record.
+    pub fn with_session(
+        path: Option<PathBuf>,
+        session_file: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let saved = match (&path, &session_file) {
+            (None, Some(file)) => Session::load(file),
+            _ => None,
+        };
+        // A folder or file that has gone since is quietly left out.
+        let folder = saved
+            .as_ref()
+            .and_then(|session| session.folder.clone())
+            .filter(|folder| folder.is_dir());
+        let mut workspace = Self::new(path.or(folder), window, cx);
+        if let Some(session) = saved {
+            workspace.project.update(cx, |project, cx| {
+                for tab in session.tabs.iter().filter(|tab| tab.is_file()) {
+                    project.open(tab, cx).ok();
+                }
+                if let Some(active) = session.active.filter(|active| active.is_file()) {
+                    project.open(&active, cx).ok();
+                }
+            });
+            workspace.focus_tab(window, cx);
+            workspace.update_title(window, cx);
+        }
+        workspace.session_file = session_file;
+        workspace.save_session(cx);
+        workspace
+    }
+
+    /// Writes down what is open. Failing to is not worth interrupting anyone
+    /// for: the next launch just starts blank.
+    fn save_session(&self, cx: &App) {
+        let Some(file) = &self.session_file else {
+            return;
+        };
+        let project = self.project.read(cx);
+        let path = |editor: &Entity<Editor>| editor.read(cx).buffer().path().map(Path::to_path_buf);
+        let session = Session {
+            folder: project.root().map(Path::to_path_buf),
+            tabs: project.tabs().iter().filter_map(path).collect(),
+            active: project.active_editor().and_then(path),
+        };
+        session.save(file).ok();
+    }
+
+    fn active_editor(&self, cx: &App) -> Option<Entity<Editor>> {
+        self.project.read(cx).active_editor().cloned()
+    }
+
+    /// Gives the keyboard to the tab on screen.
+    fn focus_tab(&self, window: &mut Window, cx: &App) {
+        match self.project.read(cx).active_editor() {
+            Some(editor) => window.focus(&editor.focus_handle(cx)),
+            None => window.focus(&self.focus_handle),
+        }
+    }
+
+    /// Follows a change of tab with the keyboard focus, unless the user is
+    /// typing to the AI: an edit it makes in another file must not pull the
+    /// cursor out of the prompt.
+    fn focus_active_tab(&self, window: &mut Window, cx: &App) {
+        if !self.ai_panel.read(cx).is_input_focused(window, cx) {
+            self.focus_tab(window, cx);
+        }
+    }
+
+    /// Picks up files created, removed or renamed on disk.
+    fn refresh_files(&mut self, cx: &mut Context<Self>) {
+        self.file_tree.update(cx, |tree, cx| tree.refresh(cx));
+        self.project.update(cx, |project, cx| project.reindex(cx));
+    }
+
+    /// Opens a file in a tab and moves the keyboard there.
+    pub fn open_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let opened = self.project.update(cx, |project, cx| project.open(path, cx));
+        self.error = opened.err().map(|cause| open_error(path, &cause));
+        self.focus_tab(window, cx);
+        cx.notify();
+    }
+
+    /// Runs `then` right away if nothing is unsaved; otherwise asks first, and
+    /// runs it once the changes are saved or the user chose to discard them.
+    fn confirm_discard_all(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let unsaved = self.project.read(cx).unsaved_tabs(cx).len();
+        if unsaved == 0 {
+            then(self, window, cx);
+            return;
+        }
+        let message = match unsaved {
+            1 => "One file has unsaved changes.".to_string(),
+            count => format!("{count} files have unsaved changes."),
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &message,
+            Some("Your changes will be lost if you don't save them."),
+            &["Save All", "Discard", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update_in(cx, |this, window, cx| match answer {
+                Ok(0) => {
+                    if this.save_all_tabs(cx) {
+                        then(this, window, cx);
+                    }
+                }
+                Ok(1) => then(this, window, cx),
+                _ => {}
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.project.update(cx, |project, cx| {
+            project.add(Buffer::new(), cx);
+        });
+        self.focus_tab(window, cx);
+    }
+
+    fn open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                for path in &paths {
+                    this.open_path(path, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_discard_all(window, cx, |_, window, cx| {
+            let paths = cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: None,
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(Ok(Some(paths))) = paths.await else {
+                    return;
+                };
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                this.update_in(cx, |this, window, cx| this.set_folder(&path, window, cx))
+                    .ok();
+            })
+            .detach();
+        });
+    }
+
+    /// Makes `path` the open folder, closing the tabs of the one before.
+    pub fn set_folder(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let opened = self
+            .project
+            .update(cx, |project, cx| project.set_root(path, cx));
+        self.error = opened.err().map(|cause| open_error(path, &cause));
+        self.side_bar = SideBar::Files;
+        self.side_bar_visible = true;
+        self.update_title(window, cx);
+        cx.notify();
+    }
+
+    fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.active_editor(cx) {
+            self.save_tab(editor, window, cx, |_, _, _| {});
+        }
+    }
+
+    fn save_as(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.active_editor(cx) {
+            self.save_tab_as(editor, window, cx, |_, _, _| {});
+        }
+    }
+
+    fn save_all(&mut self, _: &SaveAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_all_tabs(cx);
+        self.update_title(window, cx);
+    }
+
+    /// Saves a tab, asking for a name if its file has none, and runs `then`
+    /// if the file was written.
+    fn save_tab(
+        &mut self,
+        editor: Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let Some(path) = editor.read(cx).buffer().path().map(Path::to_path_buf) else {
+            self.save_tab_as(editor, window, cx, then);
+            return;
+        };
+        // A file that did not exist before the save is news to the file tree.
+        let is_new = !path.exists();
+        let result = editor.update(cx, |editor, cx| editor.save(cx));
+        if self.after_save(result, is_new, window, cx) {
+            then(self, window, cx);
+        }
+    }
+
+    fn save_tab_as(
+        &mut self,
+        editor: Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let current = editor.read(cx).buffer().path().map(Path::to_path_buf);
+        let directory = current
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(|| self.project.read(cx).root().map(Path::to_path_buf))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let name = current
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned());
+        let path = cx.prompt_for_new_path(&directory, name.as_deref());
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = path.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                let result = editor.update(cx, |editor, cx| editor.save_as(&path, cx));
+                if this.after_save(result, true, window, cx) {
+                    then(this, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reports the outcome of a save. Returns whether the file was written.
+    fn after_save(
+        &mut self,
+        result: io::Result<()>,
+        is_new: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let saved = result.is_ok();
+        self.error = result
+            .err()
+            .map(|cause| format!("Could not save: {cause}").into());
+        if saved && is_new {
+            self.refresh_files(cx);
+            // A tab that has just been given a name is worth remembering.
+            self.save_session(cx);
+        }
+        self.update_title(window, cx);
+        cx.notify();
+        saved
+    }
+
+    /// Saves every changed file that has a name. Returns whether nothing is
+    /// left unsaved.
+    fn save_all_tabs(&mut self, cx: &mut Context<Self>) -> bool {
+        let tabs = self.project.read(cx).tabs().to_vec();
+        let mut failure = None;
+        let mut untitled = false;
+        let mut created = false;
+        for editor in tabs {
+            let (is_dirty, path) = {
+                let buffer = editor.read(cx).buffer();
+                (buffer.is_dirty(), buffer.path().map(Path::to_path_buf))
+            };
+            match path {
+                _ if !is_dirty => {}
+                None => untitled = true,
+                Some(path) => {
+                    created |= !path.exists();
+                    if let Err(cause) = editor.update(cx, |editor, cx| editor.save(cx)) {
+                        failure = Some(format!("Could not save {}: {cause}", path.display()));
+                    }
+                }
+            }
+        }
+        if created {
+            self.refresh_files(cx);
+        }
+        self.error = match (failure, untitled) {
+            (Some(failure), _) => Some(failure.into()),
+            (None, true) => Some("Untitled files have to be saved one at a time.".into()),
+            (None, false) => None,
+        };
+        cx.notify();
+        self.error.is_none()
+    }
+
+    fn close_active_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_editor(cx) {
+            Some(editor) => self.close_tab(editor, window, cx),
+            // With nothing left to close, Cmd-W closes the window.
+            None => window.remove_window(),
+        }
+    }
+
+    /// Closes a tab, first asking what to do with unsaved changes in it.
+    fn close_tab(&mut self, editor: Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
+        let close = |this: &mut Self, editor: &Entity<Editor>, cx: &mut Context<Self>| {
+            this.project.update(cx, |project, cx| {
+                // The tab may have moved, or gone, while a dialog was open.
+                if let Some(index) = project.tabs().iter().position(|tab| tab == editor) {
+                    project.close(index, cx);
+                }
+            });
+        };
+        if !editor.read(cx).buffer().is_dirty() {
+            close(self, &editor, cx);
+            return;
+        }
+        let name = tab_title(editor.read(cx).buffer());
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Save changes to {name}?"),
+            Some("Your changes will be lost if you don't save them."),
+            &["Save", "Discard", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update_in(cx, |this, window, cx| match answer {
+                Ok(0) => {
+                    let saved = editor.clone();
+                    this.save_tab(editor, window, cx, move |this, _, cx| close(this, &saved, cx));
+                }
+                Ok(1) => close(this, &editor, cx),
+                _ => {}
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn next_tab(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.project
+            .update(cx, |project, cx| project.activate_relative(1, cx));
+    }
+
+    fn previous_tab(&mut self, _: &PreviousTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.project
+            .update(cx, |project, cx| project.activate_relative(-1, cx));
+    }
+
+    /// Cmd-B: show the file tree, or hide the side bar if the tree is showing.
+    fn toggle_file_tree(&mut self, _: &ToggleFileTree, window: &mut Window, cx: &mut Context<Self>) {
+        let hide = self.side_bar_visible && self.side_bar == SideBar::Files;
+        self.side_bar = SideBar::Files;
+        self.side_bar_visible = !hide;
+        // The keyboard must not stay in a search box that is no longer shown.
+        if self.search_panel.focus_handle(cx).is_focused(window) {
+            self.focus_tab(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Cmd-Shift-F: search the open folder. The selection, if it is within
+    /// one line, is what to look for.
+    fn find_in_files(&mut self, _: &FindInFiles, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.read(cx).root().is_none() {
+            self.error = Some("Open a folder first (Cmd-Shift-O) to search its files.".into());
+            cx.notify();
+            return;
+        }
+        self.side_bar = SideBar::Search;
+        self.side_bar_visible = true;
+        // The file list may have changed since it was last read.
+        self.project.update(cx, |project, cx| project.reindex(cx));
+        let selected = self
+            .active_editor(cx)
+            .and_then(|editor| editor.read(cx).selected_text())
+            .filter(|text| !text.contains('\n'));
+        self.search_panel
+            .update(cx, |panel, cx| panel.focus(selected.as_deref(), window, cx));
+        cx.notify();
+    }
+
+    /// Shows a search result: its file, with the match selected.
+    fn open_match(
+        &mut self,
+        path: &Path,
+        line: usize,
+        column: usize,
+        len: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.project.read(cx).root().map(Path::to_path_buf) else {
+            return;
+        };
+        self.open_path(&root.join(path), window, cx);
+        if self.error.is_some() {
+            return;
+        }
+        if let Some(editor) = self.active_editor(cx) {
+            editor.update(cx, |editor, cx| {
+                editor.go_to(line, column, cx);
+                let start = editor.selected_range().start;
+                editor.select_range(start..start + len, cx);
+            });
+        }
+    }
+
+    /// Cmd-L: jump into the AI prompt, or hide the panel if already typing there.
+    fn toggle_ai_panel(&mut self, _: &ToggleAiPanel, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = self.ai_panel.read(cx);
+        if self.ai_panel_visible && panel.is_input_focused(window, cx) {
+            self.ai_panel_visible = false;
+            self.focus_tab(window, cx);
+        } else {
+            self.ai_panel_visible = true;
+            panel.focus_input(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Cmd-P: pick a file of the open folder by typing part of its name.
+    fn quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            self.focus_tab(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.project.read(cx).root().is_none() {
+            self.error = Some("Open a folder first (Cmd-Shift-O) to go to its files.".into());
+            cx.notify();
+            return;
+        }
+        // The list on screen may be a moment old; a fresh one is on its way
+        // for the next time.
+        let files = self.project.read(cx).files();
+        self.project.update(cx, |project, cx| project.reindex(cx));
+        self.show_picker(cx.new(|cx| Picker::files(files, cx)), window, cx);
+    }
+
+    fn go_to_line(&mut self, _: &GoToLine, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            self.focus_tab(window, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(editor) = self.active_editor(cx) {
+            let line_count = editor.read(cx).buffer().line_count();
+            self.show_picker(cx.new(|cx| Picker::line(line_count, cx)), window, cx);
+        }
+    }
+
+    fn show_picker(&mut self, picker: Entity<Picker>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
+            this.picker = None;
+            match event {
+                PickerEvent::Dismissed => {}
+                PickerEvent::OpenFile(path) => {
+                    let root = this.project.read(cx).root().map(Path::to_path_buf);
+                    if let Some(root) = root {
+                        this.open_path(&root.join(path), window, cx);
+                    }
+                }
+                PickerEvent::GoTo { line, column } => {
+                    if let Some(editor) = this.active_editor(cx) {
+                        editor.update(cx, |editor, cx| editor.go_to(*line, *column, cx));
+                    }
+                }
+            }
+            this.focus_tab(window, cx);
+            cx.notify();
+        })
+        .detach();
+        window.focus(&picker.focus_handle(cx));
+        self.picker = Some(picker);
+        self.error = None;
+        cx.notify();
+    }
+
+    fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find_bar(false, window, cx);
+    }
+
+    fn find_and_replace(&mut self, _: &FindAndReplace, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find_bar(true, window, cx);
+    }
+
+    fn open_find_bar(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_editor(cx).is_some() {
+            self.find_bar
+                .update(cx, |bar, cx| bar.open(with_replace, window, cx));
+        }
+    }
+
+    fn find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.find_bar.update(cx, |bar, cx| bar.step(true, cx));
+    }
+
+    fn find_previous(&mut self, _: &FindPrevious, _: &mut Window, cx: &mut Context<Self>) {
+        self.find_bar.update(cx, |bar, cx| bar.step(false, cx));
+    }
+
+    fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_discard_all(window, cx, |_, _, cx| cx.quit());
+    }
+
+    fn update_title(&self, window: &mut Window, cx: &App) {
+        let project = self.project.read(cx);
+        let file = project
+            .active_editor()
+            .map(|editor| tab_title(editor.read(cx).buffer()));
+        let parts = [file, project.name(), Some("geckon".to_string())];
+        let title: Vec<String> = parts.into_iter().flatten().collect();
+        window.set_window_title(&title.join(" — "));
+    }
+
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let project = self.project.read(cx);
+        let active = project.active_index();
+        let tabs: Vec<_> = project
+            .tabs()
+            .iter()
+            .enumerate()
+            .map(|(index, editor)| {
+                let buffer = editor.read(cx).buffer();
+                let is_active = active == Some(index);
+                let (to_show, to_close) = (editor.clone(), editor.clone());
+                div()
+                    .id(("tab", index))
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl_3()
+                    .pr_2()
+                    .border_r_1()
+                    .border_color(rgb(BORDER))
+                    .cursor_pointer()
+                    .text_color(rgb(if is_active { ACTIVE_TAB_TEXT } else { TAB_TEXT }))
+                    .when(is_active, |this| this.bg(rgb(BACKGROUND)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.project.update(cx, |project, cx| {
+                            if let Some(index) = project.tabs().iter().position(|tab| *tab == to_show) {
+                                project.activate(index, cx);
+                            }
+                        });
+                        this.focus_tab(window, cx);
+                    }))
+                    .child(tab_title(buffer))
+                    .child(
+                        div()
+                            .id(("close-tab", index))
+                            .w(px(16.))
+                            .flex()
+                            .justify_center()
+                            .rounded_sm()
+                            .hover(|style| style.bg(rgb(HOVER)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                // Closing a tab is not also a click on the tab.
+                                cx.stop_propagation();
+                                this.close_tab(to_close.clone(), window, cx);
+                            }))
+                            // A changed file shows a dot where the cross would be.
+                            .child(if buffer.is_dirty() { "●" } else { "×" }),
+                    )
+            })
+            .collect();
+        div()
+            .id("tabs")
+            .h(px(32.))
+            .flex_none()
+            .flex()
+            .overflow_x_scroll()
+            .bg(rgb(TAB_BAR))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .text_size(px(12.))
+            .children(tabs)
+    }
+}
+
+/// The name a tab goes by.
+fn tab_title(buffer: &Buffer) -> String {
+    match buffer.path() {
+        Some(path) => path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned(),
+        None => "untitled".to_string(),
+    }
+}
+
+fn open_error(path: &Path, cause: &io::Error) -> SharedString {
+    format!("Could not open {}: {cause}", path.display()).into()
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let project = self.project.read(cx);
+        let has_folder = project.root().is_some();
+        let editor = project.active_editor().cloned();
+        let status = match &editor {
+            Some(editor) => {
+                let editor = editor.read(cx);
+                let buffer = editor.buffer();
+                let (line, column) = editor.cursor_line_and_column();
+                let mut file = match buffer.path() {
+                    Some(path) => project.display_path(path),
+                    None => "untitled".to_string(),
+                };
+                if buffer.is_dirty() {
+                    file.push_str(" ●");
+                }
+                let language = buffer.language_name().unwrap_or("Plain text");
+                let position = format!(
+                    "Ln {line}, Col {column}  ·  {} lines  ·  {language}",
+                    buffer.line_count()
+                );
+                (file, position)
+            }
+            None => (project.name().unwrap_or_default(), String::new()),
+        };
+
+        let center = match editor {
+            Some(editor) => div()
+                .flex_1()
+                .overflow_hidden()
+                .child(editor)
+                .into_any_element(),
+            None => div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .text_size(px(13.))
+                .text_color(rgb(TAB_TEXT))
+                .child("No file is open")
+                .child("Cmd-O opens a file, Cmd-Shift-O a folder, Cmd-N starts a new file")
+                .into_any_element(),
+        };
+        let tabs = self.render_tabs(cx);
+        let find_bar = self
+            .find_bar
+            .read(cx)
+            .is_open()
+            .then(|| self.find_bar.clone());
+
+        div()
+            .key_context("Workspace")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BACKGROUND))
+            .on_action(cx.listener(Self::new_file))
+            .on_action(cx.listener(Self::open_file))
+            .on_action(cx.listener(Self::open_folder))
+            .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(Self::save_as))
+            .on_action(cx.listener(Self::save_all))
+            .on_action(cx.listener(Self::close_active_tab))
+            .on_action(cx.listener(Self::next_tab))
+            .on_action(cx.listener(Self::previous_tab))
+            .on_action(cx.listener(Self::toggle_file_tree))
+            .on_action(cx.listener(Self::toggle_ai_panel))
+            .on_action(cx.listener(Self::quick_open))
+            .on_action(cx.listener(Self::go_to_line))
+            .on_action(cx.listener(Self::find))
+            .on_action(cx.listener(Self::find_and_replace))
+            .on_action(cx.listener(Self::find_next))
+            .on_action(cx.listener(Self::find_previous))
+            .on_action(cx.listener(Self::find_in_files))
+            .on_action(cx.listener(Self::quit))
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_row()
+                    .when(has_folder && self.side_bar_visible, |this| match self.side_bar {
+                        SideBar::Files => this.child(self.file_tree.clone()),
+                        SideBar::Search => this.child(self.search_panel.clone()),
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(tabs)
+                            .children(find_bar)
+                            .child(center),
+                    )
+                    .when(self.ai_panel_visible, |this| this.child(self.ai_panel.clone())),
+            )
+            .child(
+                div()
+                    .h(px(24.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .px_3()
+                    .bg(rgb(STATUS_BAR))
+                    .text_size(px(12.))
+                    .text_color(rgb(STATUS_TEXT))
+                    .child(match self.error.clone() {
+                        Some(error) => div().text_color(rgb(STATUS_ERROR)).child(error),
+                        None => div().child(status.0),
+                    })
+                    .child(status.1),
+            )
+            .children(self.picker.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{TestAppContext, VisualTestContext, WindowHandle};
+
+    use super::*;
+    use crate::project::testing::TempProject;
+
+    fn open(path: &Path, cx: &mut TestAppContext) -> WindowHandle<Workspace> {
+        cx.update(|cx| {
+            crate::editor::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let path = path.to_path_buf();
+        let window = cx.add_window(|window, cx| Workspace::new(Some(path), window, cx));
+        cx.run_until_parked();
+        window
+    }
+
+    /// The titles of the tabs, with the one on screen in brackets and a star
+    /// on those with unsaved changes.
+    fn tabs(window: WindowHandle<Workspace>, cx: &mut TestAppContext) -> Vec<String> {
+        window
+            .update(cx, |workspace, _, cx| {
+                let project = workspace.project.read(cx);
+                let active = project.active_index();
+                let tabs = project.tabs().iter().enumerate();
+                tabs.map(|(index, editor)| {
+                    let buffer = editor.read(cx).buffer();
+                    let star = if buffer.is_dirty() { "*" } else { "" };
+                    let title = format!("{}{star}", tab_title(buffer));
+                    if active == Some(index) { format!("[{title}]") } else { title }
+                })
+                .collect()
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn files_open_in_tabs_that_can_be_switched_and_closed(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.rs", "fn a() {}"), ("b.rs", "fn b() {}")]);
+        let window = open(&folder.root, cx);
+        assert_eq!(tabs(window, cx), Vec::<String>::new());
+
+        window
+            .update(cx, |workspace, window, cx| {
+                workspace.open_path(&folder.path("a.rs"), window, cx);
+                workspace.open_path(&folder.path("b.rs"), window, cx);
+            })
+            .unwrap();
+        assert_eq!(tabs(window, cx), ["a.rs", "[b.rs]"]);
+
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(tabs(window, &mut cx), ["[a.rs]", "b.rs"]);
+        // Typing lands in the tab on screen.
+        cx.simulate_input("x");
+        assert_eq!(tabs(window, &mut cx), ["[a.rs*]", "b.rs"]);
+        cx.simulate_keystrokes("cmd-s");
+        assert_eq!(tabs(window, &mut cx), ["[a.rs]", "b.rs"]);
+        assert_eq!(folder.read("a.rs"), "xfn a() {}");
+
+        cx.simulate_keystrokes("cmd-w");
+        assert_eq!(tabs(window, &mut cx), ["[b.rs]"]);
+        cx.simulate_keystrokes("cmd-w");
+        assert_eq!(tabs(window, &mut cx), Vec::<String>::new());
+        // With no tab the shortcuts still reach the workspace.
+        cx.simulate_keystrokes("cmd-n");
+        assert_eq!(tabs(window, &mut cx), ["[untitled]"]);
+    }
+
+    #[gpui::test]
+    fn a_file_is_reached_by_typing_part_of_its_name(cx: &mut TestAppContext) {
+        let lines = "line\n".repeat(50);
+        let folder = TempProject::new(&[("src/main.rs", &lines), ("src/lib.rs", ""), ("README.md", "")]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        cx.simulate_keystrokes("cmd-p");
+        cx.simulate_input("mai");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(tabs(window, &mut cx), ["[main.rs]"]);
+        // The pop-up is gone and the keyboard is in the file.
+        cx.simulate_input("x");
+        assert_eq!(tabs(window, &mut cx), ["[main.rs*]"]);
+
+        // Down moves through the matches and wraps; Escape leaves things as
+        // they were.
+        cx.simulate_keystrokes("cmd-p");
+        cx.simulate_input("rs");
+        cx.simulate_keystrokes("down down enter");
+        assert_eq!(tabs(window, &mut cx), ["main.rs*", "[lib.rs]"]);
+        cx.simulate_keystrokes("cmd-p escape");
+        assert_eq!(tabs(window, &mut cx).len(), 2);
+        assert!(window.update(&mut cx, |workspace, _, _| workspace.picker.is_none()).unwrap());
+
+        cx.simulate_keystrokes("ctrl-shift-tab ctrl-g");
+        cx.simulate_input("12:3");
+        cx.simulate_keystrokes("enter");
+        let position = window
+            .update(&mut cx, |workspace, _, cx| {
+                workspace.active_editor(cx).unwrap().read(cx).cursor_line_and_column()
+            })
+            .unwrap();
+        assert_eq!(position, (12, 3));
+    }
+
+    fn file_text(window: WindowHandle<Workspace>, cx: &mut TestAppContext) -> String {
+        window
+            .update(cx, |workspace, _, cx| workspace.active_editor(cx).unwrap().read(cx).text())
+            .unwrap()
+    }
+
+    fn selection(window: WindowHandle<Workspace>, cx: &mut TestAppContext) -> std::ops::Range<usize> {
+        window
+            .update(cx, |workspace, _, cx| {
+                workspace.active_editor(cx).unwrap().read(cx).selected_range()
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn text_is_found_as_it_is_typed_and_replaced(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.txt", "one two\nTwo three two\n")]);
+        let window = open(&folder.path("a.txt"), cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let count = |cx: &mut VisualTestContext| {
+            window
+                .update(cx, |workspace, _, cx| workspace.find_bar.read(cx).count_label())
+                .unwrap()
+        };
+
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("two");
+        assert_eq!(count(&mut cx), "1 of 3");
+        assert_eq!(selection(window, &mut cx), 4..7);
+        // Enter goes on, Shift-Enter back, and both wrap around.
+        cx.simulate_keystrokes("enter enter enter");
+        assert_eq!(selection(window, &mut cx), 4..7);
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(selection(window, &mut cx), 18..21);
+        // A capital letter makes the search exact.
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("Two");
+        assert_eq!(count(&mut cx), "1 of 1");
+
+        // Replace the match the search stands on, which is the one after the
+        // cursor rather than the first in the file. Then replace the rest.
+        cx.simulate_keystrokes("cmd-alt-f");
+        cx.simulate_input("two");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("2");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(file_text(window, &mut cx), "one two\n2 three two\n");
+        assert_eq!(count(&mut cx), "2 of 2");
+        window
+            .update(&mut cx, |workspace, _, cx| {
+                workspace.find_bar.update(cx, |bar, cx| bar.replace_all(cx))
+            })
+            .unwrap();
+        assert_eq!(file_text(window, &mut cx), "one 2\n2 three 2\n");
+        assert_eq!(count(&mut cx), "No results");
+        // Replacing everything is one step to undo.
+        cx.simulate_keystrokes("escape cmd-z");
+        assert_eq!(file_text(window, &mut cx), "one two\n2 three two\n");
+
+        // Escape has closed the bar and typing is back in the file.
+        assert!(!window.update(&mut cx, |workspace, _, cx| workspace.find_bar.read(cx).is_open()).unwrap());
+        cx.simulate_keystrokes("cmd-up");
+        cx.simulate_input("x");
+        assert!(file_text(window, &mut cx).starts_with("xone"));
+    }
+
+    #[gpui::test]
+    fn a_search_result_opens_its_file_at_the_match(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[
+            ("src/a.rs", "fn first() {}\n"),
+            ("src/b.rs", "// one\n    let wanted_name = 1;\n"),
+        ]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        cx.simulate_keystrokes("cmd-shift-f");
+        cx.simulate_input("wanted");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        assert_eq!(tabs(window, &mut cx), ["[b.rs]"]);
+        assert_eq!(selection(window, &mut cx), 15..21);
+        // The keyboard is in the file, on the match.
+        cx.simulate_input("x");
+        assert!(file_text(window, &mut cx).contains("let x_name"));
+    }
+
+    #[gpui::test]
+    fn the_next_launch_reopens_the_folder_and_its_tabs(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.rs", ""), ("b.rs", ""), ("c.rs", "")]);
+        let state = TempProject::new(&[]);
+        let session_file = state.path("session.json");
+        let launch = |path: Option<PathBuf>, cx: &mut TestAppContext| {
+            let session_file = Some(session_file.clone());
+            let window = cx.add_window(|window, cx| {
+                Workspace::with_session(path, session_file, window, cx)
+            });
+            cx.run_until_parked();
+            window
+        };
+
+        let first = launch(Some(folder.root.clone()), cx);
+        first
+            .update(cx, |workspace, window, cx| {
+                for name in ["a.rs", "b.rs", "c.rs"] {
+                    workspace.open_path(&folder.path(name), window, cx);
+                }
+                workspace.project.update(cx, |project, cx| {
+                    project.close(2, cx);
+                    project.activate(0, cx);
+                    // An untitled tab has nothing to come back to.
+                    project.add(Buffer::new(), cx);
+                    project.activate(0, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        std::fs::remove_file(folder.path("b.rs")).unwrap();
+
+        // A launch without a path picks up where the last one left off,
+        // minus the file that has been deleted since.
+        let second = launch(None, cx);
+        assert_eq!(tabs(second, cx), ["[a.rs]"]);
+        let root = second
+            .update(cx, |workspace, _, cx| workspace.project.read(cx).root().map(Path::to_path_buf))
+            .unwrap();
+        assert_eq!(root, Some(folder.root.clone()));
+    }
+
+    #[gpui::test]
+    fn closing_a_changed_tab_asks_first(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.rs", "one")]);
+        let window = open(&folder.path("a.rs"), cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_input("x");
+        assert_eq!(tabs(window, &mut cx), ["[a.rs*]"]);
+
+        cx.simulate_keystrokes("cmd-w");
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(tabs(window, &mut cx), ["[a.rs*]"]);
+
+        cx.simulate_keystrokes("cmd-w");
+        cx.simulate_prompt_answer("Save");
+        cx.run_until_parked();
+        assert_eq!(tabs(window, &mut cx), Vec::<String>::new());
+        assert_eq!(folder.read("a.rs"), "xone");
+    }
+
+    #[gpui::test]
+    fn save_all_writes_every_changed_file(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.rs", "a"), ("b.rs", "b")]);
+        let window = open(&folder.root, cx);
+        window
+            .update(cx, |workspace, window, cx| {
+                workspace.open_path(&folder.path("a.rs"), window, cx);
+                workspace.open_path(&folder.path("b.rs"), window, cx);
+            })
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_input("1");
+        cx.simulate_keystrokes("ctrl-tab");
+        cx.simulate_input("2");
+        assert_eq!(tabs(window, &mut cx), ["[a.rs*]", "b.rs*"]);
+        cx.simulate_keystrokes("cmd-alt-s");
+        assert_eq!(tabs(window, &mut cx), ["[a.rs]", "b.rs"]);
+        assert_eq!((folder.read("a.rs"), folder.read("b.rs")), ("2a".into(), "1b".into()));
+    }
+}

@@ -1,0 +1,285 @@
+//! Finding text: in one text, and across the files of a folder.
+//!
+//! Matching is "smart case": a query written all in lowercase finds any
+//! capitalization, and one with a capital letter in it is taken literally.
+
+use std::collections::HashMap;
+use std::fs;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Files larger than this are skipped when searching a folder: they are
+/// almost never source code, and reading them would stall the search.
+const MAX_SEARCHED_BYTES: u64 = 2 * 1024 * 1024;
+/// The longest piece of a line shown for a match.
+const MAX_SHOWN_LINE: usize = 240;
+
+/// Where `query` occurs in `text`, in order and without overlaps. Stops
+/// after `limit` matches.
+pub fn find_all(text: &str, query: &str, limit: usize) -> Vec<Range<usize>> {
+    let mut matches = Vec::new();
+    if query.is_empty() {
+        return matches;
+    }
+    if query.chars().any(char::is_uppercase) {
+        for (start, found) in text.match_indices(query).take(limit) {
+            matches.push(start..start + found.len());
+        }
+    } else if query.is_ascii() {
+        // An ASCII query can only start on a char boundary of valid UTF-8,
+        // so the text can be scanned as bytes.
+        let (text, query) = (text.as_bytes(), query.as_bytes());
+        let mut start = 0;
+        while start + query.len() <= text.len() && matches.len() < limit {
+            if text[start..start + query.len()].eq_ignore_ascii_case(query) {
+                matches.push(start..start + query.len());
+                start += query.len();
+            } else {
+                start += 1;
+            }
+        }
+    } else {
+        let query: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+        let mut skip_until = 0;
+        for (start, _) in text.char_indices() {
+            if start < skip_until {
+                continue;
+            }
+            if let Some(len) = folded_prefix_len(&text[start..], &query) {
+                matches.push(start..start + len);
+                skip_until = start + len;
+                if matches.len() == limit {
+                    break;
+                }
+            }
+        }
+    }
+    matches
+}
+
+/// The byte length of the start of `text` that equals the lowercase `query`
+/// when lowercased itself, if `text` starts that way.
+fn folded_prefix_len(text: &str, query: &[char]) -> Option<usize> {
+    let mut wanted = query.iter();
+    for (index, ch) in text.char_indices() {
+        for lower in ch.to_lowercase() {
+            match wanted.next() {
+                Some(expected) if *expected == lower => {}
+                Some(_) => return None,
+                // The query ran out in the middle of this char's lowercase form.
+                None => return None,
+            }
+        }
+        if wanted.len() == 0 {
+            return Some(index + ch.len_utf8());
+        }
+    }
+    None
+}
+
+/// One line of a file in which the query was found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileMatch {
+    /// Relative to the searched folder.
+    pub path: PathBuf,
+    /// One-based.
+    pub line: usize,
+    /// One-based, in chars.
+    pub column: usize,
+    /// The line, without leading whitespace and cut to a sensible length.
+    pub text: String,
+    /// The match inside `text`.
+    pub range: Range<usize>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct FileMatches {
+    pub matches: Vec<FileMatch>,
+    /// There were more matches than the limit allowed.
+    pub truncated: bool,
+}
+
+/// Searches `files`, given relative to `root`, for `query`. `unsaved` holds
+/// the current text of files that are open with changes not yet on disk; it
+/// is searched instead of the stale copy on disk. The search gives up early
+/// when `cancelled` is set.
+pub fn search_files(
+    root: &Path,
+    files: &[PathBuf],
+    unsaved: &HashMap<PathBuf, String>,
+    query: &str,
+    limit: usize,
+    cancelled: &AtomicBool,
+) -> FileMatches {
+    let mut found = FileMatches::default();
+    for path in files {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        let from_disk;
+        let text = match unsaved.get(path) {
+            Some(text) => text.as_str(),
+            None => match read_text(&root.join(path)) {
+                Some(text) => {
+                    from_disk = text;
+                    from_disk.as_str()
+                }
+                None => continue,
+            },
+        };
+        let room = limit - found.matches.len();
+        let ranges = find_all(text, query, room + 1);
+        if ranges.len() > room {
+            found.truncated = true;
+        }
+        found.matches.extend(
+            line_matches(text, &ranges[..ranges.len().min(room)])
+                .into_iter()
+                .map(|(line, column, text, range)| FileMatch {
+                    path: path.clone(),
+                    line,
+                    column,
+                    text,
+                    range,
+                }),
+        );
+        if found.truncated {
+            break;
+        }
+    }
+    found
+}
+
+/// The text of a file, unless it is too large, binary or not UTF-8.
+fn read_text(path: &Path) -> Option<String> {
+    if fs::metadata(path).ok()?.len() > MAX_SEARCHED_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Turns match offsets into what is shown for them: the one-based line and
+/// column, the line's text and the match's place in it. `ranges` are sorted.
+fn line_matches(text: &str, ranges: &[Range<usize>]) -> Vec<(usize, usize, String, Range<usize>)> {
+    let mut shown = Vec::with_capacity(ranges.len());
+    let mut line = 1;
+    let mut line_start = 0;
+    for range in ranges {
+        // Walk forward to the line the match starts on.
+        while let Some(newline) = text[line_start..range.start].find('\n') {
+            line_start += newline + 1;
+            line += 1;
+        }
+        let line_end = text[line_start..]
+            .find('\n')
+            .map_or(text.len(), |newline| line_start + newline);
+        let whole = text[line_start..line_end].trim_end_matches('\r');
+        let column = text[line_start..range.start].chars().count() + 1;
+
+        // Show the line from its first non-blank char, or from a little before
+        // the match if that lies far into a long line.
+        let indent = whole.len() - whole.trim_start().len();
+        let match_start = range.start - line_start;
+        let mut from = indent.min(match_start);
+        if match_start - from > MAX_SHOWN_LINE / 2 {
+            from = match_start - MAX_SHOWN_LINE / 4;
+            while !whole.is_char_boundary(from) {
+                from -= 1;
+            }
+        }
+        let mut to = whole.len().min(from + MAX_SHOWN_LINE);
+        while !whole.is_char_boundary(to) {
+            to -= 1;
+        }
+        let match_end = (range.end - line_start).clamp(match_start, to.max(match_start));
+        shown.push((
+            line,
+            column,
+            whole[from..to.max(match_end)].to_string(),
+            match_start - from..match_end - from,
+        ));
+    }
+    shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::testing::TempProject;
+
+    #[test]
+    fn lowercase_queries_ignore_case_and_others_do_not() {
+        let text = "Foo foo FOO";
+        assert_eq!(find_all(text, "foo", 99), [0..3, 4..7, 8..11]);
+        assert_eq!(find_all(text, "Foo", 99), [0..3]);
+        assert_eq!(find_all(text, "foo", 2), [0..3, 4..7]);
+        assert!(find_all(text, "", 99).is_empty());
+        assert!(find_all(text, "bar", 99).is_empty());
+        // Matches do not overlap.
+        assert_eq!(find_all("aaaa", "aa", 99), [0..2, 2..4]);
+    }
+
+    #[test]
+    fn other_alphabets_are_matched_without_regard_to_case() {
+        let text = "Привет, привет! ПРИВЕТ";
+        let found = find_all(text, "привет", 99);
+        assert_eq!(found.len(), 3);
+        assert_eq!(&text[found[2].clone()], "ПРИВЕТ");
+        assert_eq!(find_all(text, "Привет", 99).len(), 1);
+        // An ASCII query in non-ASCII text lands on char boundaries.
+        let found = find_all("я Rust и rust", "rust", 99);
+        assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn a_folder_is_searched_file_by_file() {
+        let folder = TempProject::new(&[
+            ("src/a.rs", "fn alpha() {}\n    let needle = 1;\n"),
+            ("src/b.rs", "// Needle here and needle there\n"),
+            ("image.bin", "needle\0binary"),
+        ]);
+        let files: Vec<PathBuf> = ["image.bin", "src/a.rs", "src/b.rs", "src/gone.rs"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let cancelled = AtomicBool::new(false);
+        let found = search_files(&folder.root, &files, &HashMap::new(), "needle", 99, &cancelled);
+        assert!(!found.truncated);
+        let shown: Vec<String> = found
+            .matches
+            .iter()
+            .map(|m| format!("{}:{}:{} {}", m.path.display(), m.line, m.column, &m.text[m.range.clone()]))
+            .collect();
+        assert_eq!(shown, ["src/a.rs:2:9 needle", "src/b.rs:1:4 Needle", "src/b.rs:1:20 needle"]);
+        // The line is shown without its indentation.
+        assert_eq!(found.matches[0].text, "let needle = 1;");
+
+        // The limit cuts the list short and says so.
+        let found = search_files(&folder.root, &files, &HashMap::new(), "needle", 2, &cancelled);
+        assert_eq!((found.matches.len(), found.truncated), (2, true));
+
+        // Unsaved text is searched in place of the file on disk.
+        let unsaved = HashMap::from([(PathBuf::from("src/a.rs"), "nothing".to_string())]);
+        let found = search_files(&folder.root, &files, &unsaved, "needle", 99, &cancelled);
+        assert_eq!(found.matches.len(), 2);
+
+        cancelled.store(true, Ordering::Relaxed);
+        let found = search_files(&folder.root, &files, &HashMap::new(), "needle", 99, &cancelled);
+        assert_eq!(found, FileMatches::default());
+    }
+
+    #[test]
+    fn a_match_deep_in_a_long_line_is_shown_with_what_is_around_it() {
+        let text = format!("{}needle{}", "x".repeat(1000), "y".repeat(1000));
+        let ranges = find_all(&text, "needle", 9);
+        let (line, column, shown, range) = line_matches(&text, &ranges).remove(0);
+        assert_eq!((line, column), (1, 1001));
+        assert!(shown.len() <= MAX_SHOWN_LINE);
+        assert_eq!(&shown[range], "needle");
+    }
+}

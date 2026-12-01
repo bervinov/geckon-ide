@@ -1,0 +1,578 @@
+//! Syntax highlighting: the languages geckon knows, and the syntax tree kept
+//! for a buffer.
+//!
+//! Parsing is done by tree-sitter. A buffer's tree is updated incrementally on
+//! every edit, and colours are looked up only for the bytes on screen, so
+//! neither typing nor scrolling depends on the size of the file.
+
+use std::cmp::Reverse;
+use std::ops::Range;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use ropey::Rope;
+use tree_sitter::{InputEdit, Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
+
+/// Files larger than this are shown without colours. Parsing takes about
+/// 40 ms per megabyte when a file is opened and 1 ms per megabyte on each
+/// edit, which past this size would be felt while typing.
+const MAX_HIGHLIGHTED_BYTES: usize = 4 * 1024 * 1024;
+
+/// What a piece of code is, as far as its colour goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Token {
+    #[default]
+    Plain,
+    Attribute,
+    Comment,
+    Constant,
+    Function,
+    Keyword,
+    Link,
+    /// Operators, escape sequences and other special marks.
+    Operator,
+    Property,
+    Punctuation,
+    String,
+    Tag,
+    Title,
+    Type,
+}
+
+impl Token {
+    /// The colour of the token, or `None` for the surrounding text colour.
+    pub fn color(self) -> Option<u32> {
+        Some(match self {
+            Token::Plain => return None,
+            Token::Attribute | Token::Constant => 0xd19a66,
+            Token::Comment => 0x7f848e,
+            Token::Function | Token::Link => 0x61afef,
+            Token::Keyword => 0xc678dd,
+            Token::Operator => 0x56b6c2,
+            Token::Property | Token::Tag | Token::Title => 0xe06c75,
+            Token::Punctuation => 0xabb2bf,
+            Token::String => 0x98c379,
+            Token::Type => 0xe5c07b,
+        })
+    }
+
+    /// The token for a capture name of a highlight query. A dotted name falls
+    /// back to its prefixes, so `function.method` is coloured as `function`.
+    fn for_capture(name: &str) -> Option<Token> {
+        const CAPTURES: &[(&str, Token)] = &[
+            ("attribute", Token::Attribute),
+            ("boolean", Token::Constant),
+            ("charset", Token::Keyword),
+            ("comment", Token::Comment),
+            ("constant", Token::Constant),
+            ("constructor", Token::Type),
+            ("delimiter", Token::Punctuation),
+            ("embedded", Token::Plain),
+            ("escape", Token::Operator),
+            ("function", Token::Function),
+            ("import", Token::Keyword),
+            ("keyframes", Token::Keyword),
+            ("keyword", Token::Keyword),
+            ("label", Token::Operator),
+            ("media", Token::Keyword),
+            ("module", Token::Type),
+            ("namespace", Token::Type),
+            ("none", Token::Plain),
+            ("number", Token::Constant),
+            ("operator", Token::Operator),
+            ("property", Token::Property),
+            ("punctuation", Token::Punctuation),
+            ("punctuation.special", Token::Operator),
+            ("string", Token::String),
+            ("string.escape", Token::Operator),
+            ("string.special", Token::Operator),
+            ("string.special.key", Token::Property),
+            ("supports", Token::Keyword),
+            ("tag", Token::Tag),
+            ("text.literal", Token::String),
+            ("text.reference", Token::Link),
+            ("text.title", Token::Title),
+            ("text.uri", Token::Link),
+            ("type", Token::Type),
+            ("variable", Token::Plain),
+            ("variable.builtin", Token::Property),
+        ];
+        let mut name = name;
+        loop {
+            if let Some((_, token)) = CAPTURES.iter().find(|(capture, _)| *capture == name) {
+                return Some(*token);
+            }
+            name = &name[..name.rfind('.')?];
+        }
+    }
+}
+
+/// A language geckon can highlight.
+pub struct Language {
+    pub name: &'static str,
+    /// File extensions, lowercase. They also name the language on a code fence.
+    extensions: &'static [&'static str],
+    /// Whole file names that are in this language whatever their extension.
+    file_names: &'static [&'static str],
+    /// More names a code fence may use.
+    aliases: &'static [&'static str],
+    grammar: fn() -> tree_sitter::Language,
+    /// Highlight queries, joined in order. Later patterns win, so a language
+    /// built on another one lists the base query first.
+    queries: &'static [&'static str],
+    /// The compiled grammar and query, built the first time they are needed.
+    loaded: OnceLock<Option<Loaded>>,
+}
+
+struct Loaded {
+    grammar: tree_sitter::Language,
+    query: Query,
+    /// The token of each capture of `query`, by capture index.
+    tokens: Vec<Option<Token>>,
+}
+
+const fn language(
+    name: &'static str,
+    extensions: &'static [&'static str],
+    file_names: &'static [&'static str],
+    aliases: &'static [&'static str],
+    grammar: fn() -> tree_sitter::Language,
+    queries: &'static [&'static str],
+) -> Language {
+    Language {
+        name,
+        extensions,
+        file_names,
+        aliases,
+        grammar,
+        queries,
+        loaded: OnceLock::new(),
+    }
+}
+
+static LANGUAGES: [Language; 15] = [
+    language(
+        "Rust",
+        &["rs"],
+        &[],
+        &[],
+        || tree_sitter_rust::LANGUAGE.into(),
+        &[tree_sitter_rust::HIGHLIGHTS_QUERY],
+    ),
+    language(
+        "Python",
+        &["py", "pyi", "pyw"],
+        &[],
+        &[],
+        || tree_sitter_python::LANGUAGE.into(),
+        &[tree_sitter_python::HIGHLIGHTS_QUERY],
+    ),
+    language(
+        "JavaScript",
+        &["js", "mjs", "cjs", "jsx"],
+        &[],
+        &[],
+        || tree_sitter_javascript::LANGUAGE.into(),
+        &[
+            tree_sitter_javascript::HIGHLIGHT_QUERY,
+            tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
+        ],
+    ),
+    language(
+        "TypeScript",
+        &["ts", "mts", "cts"],
+        &[],
+        &[],
+        || tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        &[
+            tree_sitter_javascript::HIGHLIGHT_QUERY,
+            tree_sitter_typescript::HIGHLIGHTS_QUERY,
+        ],
+    ),
+    language(
+        "TSX",
+        &["tsx"],
+        &[],
+        &[],
+        || tree_sitter_typescript::LANGUAGE_TSX.into(),
+        &[
+            tree_sitter_javascript::HIGHLIGHT_QUERY,
+            tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
+            tree_sitter_typescript::HIGHLIGHTS_QUERY,
+        ],
+    ),
+    language(
+        "JSON",
+        &["json", "jsonc", "geojson", "webmanifest"],
+        &[],
+        &[],
+        || tree_sitter_json::LANGUAGE.into(),
+        &[tree_sitter_json::HIGHLIGHTS_QUERY],
+    ),
+    language(
+        "Go",
+        &["go"],
+        &[],
+        &["golang"],
+        || tree_sitter_go::LANGUAGE.into(),
+        &[tree_sitter_go::HIGHLIGHTS_QUERY],
+    ),
+    language(
+        "C",
+        &["c", "h"],
+        &[],
+        &[],
+        || tree_sitter_c::LANGUAGE.into(),
+        &[tree_sitter_c::HIGHLIGHT_QUERY],
+    ),
+    language(
+        "C++",
+        &["cc", "cpp", "cxx", "hh", "hpp", "hxx"],
+        &[],
+        &[],
+        || tree_sitter_cpp::LANGUAGE.into(),
+        &[tree_sitter_c::HIGHLIGHT_QUERY, tree_sitter_cpp::HIGHLIGHT_QUERY],
+    ),
+    language(
+        "Shell",
+        &["sh", "bash", "zsh"],
+        &[".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile", ".zshenv"],
+        &[],
+        || tree_sitter_bash::LANGUAGE.into(),
+        &[tree_sitter_bash::HIGHLIGHT_QUERY],
+    ),
+    language(
+        "HTML",
+        &["html", "htm"],
+        &[],
+        &[],
+        || tree_sitter_html::LANGUAGE.into(),
+        &[tree_sitter_html::HIGHLIGHTS_QUERY],
+    ),
+    language(
+        "CSS",
+        &["css"],
+        &[],
+        &[],
+        || tree_sitter_css::LANGUAGE.into(),
+        &[tree_sitter_css::HIGHLIGHTS_QUERY],
+    ),
+    language(
+        "TOML",
+        &["toml"],
+        &["Cargo.lock"],
+        &[],
+        || tree_sitter_toml_ng::LANGUAGE.into(),
+        &[tree_sitter_toml_ng::HIGHLIGHTS_QUERY],
+    ),
+    language(
+        "YAML",
+        &["yaml", "yml"],
+        &[],
+        &[],
+        || tree_sitter_yaml::LANGUAGE.into(),
+        &[tree_sitter_yaml::HIGHLIGHTS_QUERY],
+    ),
+    // Only the block structure: headings, lists, code blocks and links. Emphasis
+    // and inline code need the separate inline grammar.
+    language(
+        "Markdown",
+        &["md", "markdown"],
+        &[],
+        &[],
+        || tree_sitter_md::LANGUAGE.into(),
+        &[tree_sitter_md::HIGHLIGHT_QUERY_BLOCK],
+    ),
+];
+
+impl Language {
+    /// The language of a file, judged by its name.
+    pub fn for_path(path: &Path) -> Option<&'static Language> {
+        let file_name = path.file_name()?.to_str()?;
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        LANGUAGES.iter().find(|language| {
+            language.file_names.contains(&file_name)
+                || extension
+                    .as_deref()
+                    .is_some_and(|extension| language.extensions.contains(&extension))
+        })
+    }
+
+    /// What starts a comment that runs to the end of the line, in languages
+    /// that have such comments.
+    pub fn line_comment(&self) -> Option<&'static str> {
+        match self.name {
+            "Rust" | "JavaScript" | "TypeScript" | "TSX" | "JSON" | "Go" | "C" | "C++" => Some("//"),
+            "Python" | "Shell" | "TOML" | "YAML" => Some("#"),
+            _ => None,
+        }
+    }
+
+    /// The language a code fence names, as in "```rust" or "```py".
+    pub fn for_name(name: &str) -> Option<&'static Language> {
+        let name = name.trim().to_ascii_lowercase();
+        LANGUAGES.iter().find(|language| {
+            language.name.eq_ignore_ascii_case(&name)
+                || language.extensions.contains(&name.as_str())
+                || language.aliases.contains(&name.as_str())
+        })
+    }
+
+    /// The compiled grammar and query, or `None` if the query does not fit
+    /// the grammar. The tests check that this never happens.
+    fn loaded(&self) -> Option<&Loaded> {
+        self.loaded
+            .get_or_init(|| {
+                let grammar = (self.grammar)();
+                let query = Query::new(&grammar, &self.queries.join("\n")).ok()?;
+                let tokens = query
+                    .capture_names()
+                    .iter()
+                    .map(|name| Token::for_capture(name))
+                    .collect();
+                Some(Loaded {
+                    grammar,
+                    query,
+                    tokens,
+                })
+            })
+            .as_ref()
+    }
+}
+
+/// The syntax tree of one text, kept in step with its edits.
+pub struct Syntax {
+    language: &'static Language,
+    loaded: &'static Loaded,
+    parser: Parser,
+    tree: Option<Tree>,
+}
+
+impl Syntax {
+    pub fn new(language: &'static Language, rope: &Rope) -> Option<Self> {
+        let loaded = language.loaded()?;
+        let mut parser = Parser::new();
+        parser.set_language(&loaded.grammar).ok()?;
+        let mut syntax = Self {
+            language,
+            loaded,
+            parser,
+            tree: None,
+        };
+        syntax.parse(rope);
+        Some(syntax)
+    }
+
+    /// The syntax of a file, if its language is known and it is small enough.
+    pub fn for_path(path: &Path, rope: &Rope) -> Option<Self> {
+        if rope.len_bytes() > MAX_HIGHLIGHTED_BYTES {
+            return None;
+        }
+        Self::new(Language::for_path(path)?, rope)
+    }
+
+    pub fn language(&self) -> &'static Language {
+        self.language
+    }
+
+    /// Updates the tree after `range` of `before` was replaced by `new_len`
+    /// bytes, giving `after`. Only the part of the tree the edit touched is
+    /// parsed again.
+    pub fn edit(&mut self, before: &Rope, after: &Rope, range: Range<usize>, new_len: usize) {
+        if let Some(tree) = &mut self.tree {
+            let new_end = range.start + new_len;
+            tree.edit(&InputEdit {
+                start_byte: range.start,
+                old_end_byte: range.end,
+                new_end_byte: new_end,
+                start_position: point(before, range.start),
+                old_end_position: point(before, range.end),
+                new_end_position: point(after, new_end),
+            });
+        }
+        self.parse(after);
+    }
+
+    fn parse(&mut self, rope: &Rope) {
+        let mut read = |offset: usize, _: Point| {
+            let (chunk, chunk_start, _, _) = rope.chunk_at_byte(offset);
+            &chunk.as_bytes()[offset - chunk_start..]
+        };
+        let tree = self
+            .parser
+            .parse_with_options(&mut read, self.tree.as_ref(), None);
+        self.tree = tree;
+    }
+
+    /// The token of every byte in `range`. Costs in proportion to the range,
+    /// not to the text.
+    pub fn tokens(&self, rope: &Rope, range: Range<usize>) -> Vec<Token> {
+        let mut tokens = vec![Token::Plain; range.len()];
+        let Some(tree) = &self.tree else {
+            return tokens;
+        };
+        let mut cursor = QueryCursor::new();
+        cursor.set_byte_range(range.clone());
+        let text = |node: Node| {
+            rope.byte_slice(node.byte_range())
+                .chunks()
+                .map(str::as_bytes)
+        };
+        let mut captures = cursor.captures(&self.loaded.query, tree.root_node(), text);
+        let mut spans = Vec::new();
+        while let Some((matched, index)) = captures.next() {
+            let capture = matched.captures()[*index];
+            if let Some(token) = self.loaded.tokens[capture.index as usize] {
+                let node = capture.node.byte_range();
+                spans.push((node.start, node.end, matched.pattern_index, token));
+            }
+        }
+        // Paint outer nodes first and inner ones over them; on the same node the
+        // later pattern wins, which is the order highlight queries are written in.
+        spans.sort_by_key(|(start, end, pattern, _)| (*start, Reverse(*end), *pattern));
+        for (start, end, _, token) in spans {
+            let from = start.max(range.start) - range.start;
+            let to = end.min(range.end).saturating_sub(range.start);
+            if from < to {
+                tokens[from..to].fill(token);
+            }
+        }
+        tokens
+    }
+}
+
+/// The row and byte column of an offset, as tree-sitter counts them.
+fn point(rope: &Rope, offset: usize) -> Point {
+    let row = rope.byte_to_line(offset);
+    Point::new(row, offset - rope.line_to_byte(row))
+}
+
+/// The coloured parts of a piece of code that is shown but not edited.
+pub fn highlight(language: &'static Language, text: &str) -> Vec<(Range<usize>, Token)> {
+    let rope = Rope::from_str(text);
+    let Some(syntax) = Syntax::new(language, &rope) else {
+        return Vec::new();
+    };
+    let mut spans: Vec<(Range<usize>, Token)> = Vec::new();
+    for (offset, token) in syntax.tokens(&rope, 0..text.len()).into_iter().enumerate() {
+        match spans.last_mut() {
+            Some((range, last)) if *last == token && range.end == offset => range.end += 1,
+            _ if token != Token::Plain => spans.push((offset..offset + 1, token)),
+            _ => {}
+        }
+    }
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The coloured pieces of `text`, in order, with what they are.
+    fn coloured(language: &str, text: &str) -> Vec<(String, Token)> {
+        let language = Language::for_name(language).unwrap();
+        highlight(language, text)
+            .into_iter()
+            .map(|(range, token)| (text[range].to_string(), token))
+            .collect()
+    }
+
+    fn token_of(pieces: &[(String, Token)], text: &str) -> Option<Token> {
+        pieces
+            .iter()
+            .find(|(piece, _)| piece == text)
+            .map(|(_, token)| *token)
+    }
+
+    #[test]
+    fn every_language_has_a_working_query() {
+        for language in &LANGUAGES {
+            assert!(language.loaded().is_some(), "{} does not load", language.name);
+        }
+    }
+
+    #[test]
+    fn a_file_name_tells_the_language() {
+        let name = |path: &str| Language::for_path(Path::new(path)).map(|language| language.name);
+        assert_eq!(name("src/main.rs"), Some("Rust"));
+        assert_eq!(name("App.TSX"), Some("TSX"));
+        assert_eq!(name("/project/Cargo.lock"), Some("TOML"));
+        assert_eq!(name("/home/me/.zshrc"), Some("Shell"));
+        assert_eq!(name("notes.txt"), None);
+        assert_eq!(name("Makefile"), None);
+    }
+
+    #[test]
+    fn a_code_fence_names_the_language() {
+        let name = |fence: &str| Language::for_name(fence).map(|language| language.name);
+        assert_eq!(name("rust"), Some("Rust"));
+        assert_eq!(name("py"), Some("Python"));
+        assert_eq!(name("TypeScript"), Some("TypeScript"));
+        assert_eq!(name("c++"), Some("C++"));
+        assert_eq!(name("golang"), Some("Go"));
+        assert_eq!(name("sh"), Some("Shell"));
+        assert_eq!(name(""), None);
+        assert_eq!(name("text"), None);
+    }
+
+    #[test]
+    fn rust_code_is_coloured_by_what_it_is() {
+        let pieces = coloured(
+            "rust",
+            "// note\nfn main() {\n    let name: String = \"a\\n\".into();\n}\n",
+        );
+        assert_eq!(token_of(&pieces, "// note"), Some(Token::Comment));
+        assert_eq!(token_of(&pieces, "fn"), Some(Token::Keyword));
+        assert_eq!(token_of(&pieces, "main"), Some(Token::Function));
+        assert_eq!(token_of(&pieces, "String"), Some(Token::Type));
+        assert_eq!(token_of(&pieces, "\"a"), Some(Token::String));
+        // The escape sequence is painted over the string it sits in.
+        assert_eq!(token_of(&pieces, "\\n"), Some(Token::Operator));
+        // Plain identifiers keep the text colour.
+        assert_eq!(token_of(&pieces, "name"), None);
+    }
+
+    #[test]
+    fn a_language_built_on_another_keeps_the_base_colours() {
+        let pieces = coloured("ts", "const total: number = add(1, 2);");
+        assert_eq!(token_of(&pieces, "const"), Some(Token::Keyword));
+        assert_eq!(token_of(&pieces, "number"), Some(Token::Type));
+        assert_eq!(token_of(&pieces, "add"), Some(Token::Function));
+        assert_eq!(token_of(&pieces, "1"), Some(Token::Constant));
+
+        let pieces = coloured("cpp", "class Shape { virtual int area() { return 0; } };");
+        assert_eq!(token_of(&pieces, "class"), Some(Token::Keyword));
+        assert_eq!(token_of(&pieces, "return"), Some(Token::Keyword));
+        assert_eq!(token_of(&pieces, "area"), Some(Token::Function));
+    }
+
+    #[test]
+    fn other_languages_are_coloured_too() {
+        let pieces = coloured("python", "def greet(name):\n    return f\"hi {name}\"  # say hi\n");
+        assert_eq!(token_of(&pieces, "def"), Some(Token::Keyword));
+        assert_eq!(token_of(&pieces, "greet"), Some(Token::Function));
+        assert_eq!(token_of(&pieces, "# say hi"), Some(Token::Comment));
+
+        let pieces = coloured("json", "{\"name\": \"geckon\", \"fast\": true}");
+        assert_eq!(token_of(&pieces, "\"geckon\""), Some(Token::String));
+        assert_eq!(token_of(&pieces, "true"), Some(Token::Constant));
+
+        let pieces = coloured("md", "# Title\n\nSome text.\n");
+        assert_eq!(token_of(&pieces, "Title"), Some(Token::Title));
+    }
+
+    #[test]
+    fn only_the_asked_range_is_coloured() {
+        let text = "fn a() {}\nfn b() {}\n";
+        let rope = Rope::from_str(text);
+        let syntax = Syntax::new(Language::for_name("rust").unwrap(), &rope).unwrap();
+        let all = syntax.tokens(&rope, 0..text.len());
+        assert_eq!(syntax.tokens(&rope, 10..19), all[10..19]);
+        // A range that starts inside a token still gets that token's colour.
+        assert_eq!(syntax.tokens(&rope, 11..12), [Token::Keyword]);
+        assert_eq!(syntax.tokens(&rope, 5..5), []);
+    }
+}
