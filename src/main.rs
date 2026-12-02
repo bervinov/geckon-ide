@@ -24,6 +24,7 @@ mod search_panel;
 mod session;
 mod settings;
 mod syntax;
+mod terminal;
 mod tools;
 mod workspace;
 
@@ -52,6 +53,7 @@ fn main() {
 
     app.run(move |cx: &mut App| {
         editor::bind_keys(cx);
+        terminal::bind_keys(cx);
         workspace::bind_keys(cx);
         // The workspace handles Quit first so it can ask about unsaved changes;
         // this handler is the fallback when no window is open.
@@ -162,6 +164,7 @@ fn menus() -> Vec<Menu> {
             items: vec![
                 MenuItem::action("File Tree", workspace::ToggleFileTree),
                 MenuItem::action("AI Panel", workspace::ToggleAiPanel),
+                MenuItem::action("Terminal", workspace::ToggleTerminal),
                 MenuItem::separator(),
                 MenuItem::action("Go to File…", workspace::QuickOpen),
                 MenuItem::action("Go to Line…", workspace::GoToLine),

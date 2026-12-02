@@ -23,6 +23,7 @@ use crate::project::{Project, ProjectEvent};
 use crate::search_panel::{SearchPanel, SearchPanelEvent};
 use crate::session::{Panels, Session};
 use crate::settings::{Settings, SettingsFile};
+use crate::terminal::{self, Terminal, TerminalEvent};
 
 const BACKGROUND: u32 = 0x1e1f22;
 const TAB_BAR: u32 = 0x17181a;
@@ -43,6 +44,11 @@ const MIN_PANEL_WIDTH: f32 = 180.;
 const FOLD_BELOW_WIDTH: f32 = 90.;
 /// What dragging a panel wider always leaves for the editor.
 const MIN_EDITOR_WIDTH: f32 = 240.;
+const TERMINAL_HEIGHT: f32 = 260.;
+const MIN_TERMINAL_HEIGHT: f32 = 100.;
+const FOLD_BELOW_HEIGHT: f32 = 50.;
+/// What dragging the terminal taller always leaves above it.
+const MIN_EDITOR_HEIGHT: f32 = 140.;
 const STATUS_BAR_HEIGHT: f32 = 24.;
 
 actions!(
@@ -70,6 +76,7 @@ actions!(
         GoBack,
         RenameSymbol,
         OpenSettings,
+        ToggleTerminal,
         Quit,
     ]
 );
@@ -106,6 +113,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl--", GoBack, None),
         KeyBinding::new("f2", RenameSymbol, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("ctrl-`", ToggleTerminal, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
 }
@@ -117,13 +125,26 @@ enum SideBar {
     Search,
 }
 
-/// One of the two panels beside the editor.
+/// What the name being asked for in the pop-up is for.
+enum Naming {
+    /// The symbol under the cursor, everywhere it is used.
+    Symbol,
+    /// A new file, or a new folder, in this folder.
+    NewFile(PathBuf),
+    NewFolder(PathBuf),
+    /// This file or folder.
+    Path(PathBuf),
+}
+
+/// One of the panels around the editor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Panel {
     /// The side bar on the left.
     SideBar,
     /// The AI panel on the right.
     Ai,
+    /// The terminal under the editor.
+    Terminal,
 }
 
 pub struct Workspace {
@@ -138,6 +159,11 @@ pub struct Workspace {
     ai_panel: Entity<AiPanel>,
     ai_panel_visible: bool,
     ai_panel_width: Pixels,
+    /// The shell under the editor, once it has been asked for. It lives on
+    /// while its panel is hidden.
+    terminal: Option<Entity<Terminal>>,
+    terminal_visible: bool,
+    terminal_height: Pixels,
     /// The panel whose edge is being dragged.
     resizing: Option<Panel>,
     find_bar: Entity<FindBar>,
@@ -148,6 +174,12 @@ pub struct Workspace {
     _ai_completions: Entity<AiCompletions>,
     /// The pop-up over the window, while one is open.
     picker: Option<Entity<Picker>>,
+    /// What the name the pop-up is asking for will be given to.
+    naming: Option<Naming>,
+    /// Puts a file or folder in the Trash; tests delete outright instead.
+    trash: Box<dyn Fn(&Path) -> Result<(), String>>,
+    /// Starts the shell for the terminal; tests start a plain one.
+    start_shell: Box<dyn Fn(Option<PathBuf>) -> io::Result<terminal::Started>>,
     /// The last file error, shown in the status bar until the next file command.
     error: Option<SharedString>,
     /// Where the open folder and tabs are written down for the next launch.
@@ -195,6 +227,20 @@ impl Workspace {
         let file_tree = cx.new(|cx| FileTree::new(project.clone(), cx));
         cx.subscribe_in(&file_tree, window, |this, _, event, window, cx| match event {
             FileTreeEvent::Open(path) => this.open_path(path, window, cx),
+            FileTreeEvent::NewFile(folder) => {
+                let hint = format!("New file in {}", this.shown(folder, cx));
+                this.ask_name(Naming::NewFile(folder.clone()), "", hint, window, cx);
+            }
+            FileTreeEvent::NewFolder(folder) => {
+                let hint = format!("New folder in {}", this.shown(folder, cx));
+                this.ask_name(Naming::NewFolder(folder.clone()), "", hint, window, cx);
+            }
+            FileTreeEvent::Rename(path) => {
+                let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+                let hint = format!("Rename {}", this.shown(path, cx));
+                this.ask_name(Naming::Path(path.clone()), &name.unwrap_or_default(), hint, window, cx);
+            }
+            FileTreeEvent::Delete(path) => this.delete_path(path.clone(), window, cx),
         })
         .detach();
         let inline_edit = cx.new(|cx| inline_edit::InlineEdit::new(project.clone(), cx));
@@ -246,12 +292,18 @@ impl Workspace {
             ai_panel,
             ai_panel_visible: true,
             ai_panel_width: px(AI_PANEL_WIDTH),
+            terminal: None,
+            terminal_visible: false,
+            terminal_height: px(TERMINAL_HEIGHT),
             resizing: None,
             find_bar,
             inline_edit,
             language_servers,
             _ai_completions: ai_completions,
             picker: None,
+            naming: None,
+            trash: Box::new(|path| trash::delete(path).map_err(|cause| cause.to_string())),
+            start_shell: Box::new(terminal::start_shell),
             error,
             session_file: None,
         };
@@ -332,16 +384,72 @@ impl Workspace {
         match panel {
             Panel::SideBar => self.side_bar_visible = !self.side_bar_visible,
             Panel::Ai => self.ai_panel_visible = !self.ai_panel_visible,
+            Panel::Terminal => return self.show_terminal(!self.terminal_visible, window, cx),
         }
         self.leave_hidden_panels(window, cx);
         self.save_session(cx);
         cx.notify();
     }
 
+    /// Shows the terminal and puts the keyboard in it, starting a shell if
+    /// none is running; or hides it and gives the keyboard back to the file.
+    fn show_terminal(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if show && self.terminal.is_none() {
+            let folder = self.project.read(cx).root().map(Path::to_path_buf);
+            match (self.start_shell)(folder) {
+                Ok(started) => {
+                    let terminal = cx.new(|cx| Terminal::new(started, cx));
+                    cx.subscribe_in(&terminal, window, |this, terminal, event, window, cx| match event {
+                        // The shell has ended; the next time a new one starts.
+                        TerminalEvent::Exited => {
+                            let had_keyboard = terminal.focus_handle(cx).is_focused(window);
+                            this.terminal = None;
+                            this.terminal_visible = false;
+                            if had_keyboard {
+                                this.focus_tab(window, cx);
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .detach();
+                    self.terminal = Some(terminal);
+                }
+                Err(cause) => {
+                    self.error = Some(format!("Could not start a shell: {cause}").into());
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.terminal_visible = show;
+        match (&self.terminal, show) {
+            (Some(terminal), true) => window.focus(&terminal.focus_handle(cx)),
+            _ => self.leave_hidden_panels(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Control-Backtick: to the terminal, or back from it, hiding it.
+    fn toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        let in_terminal = self
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.focus_handle(cx).is_focused(window));
+        // From elsewhere the key goes to a terminal that is already showing.
+        self.show_terminal(!(self.terminal_visible && in_terminal), window, cx);
+    }
+
     fn leave_hidden_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let in_side_bar = self.search_panel.focus_handle(cx).is_focused(window);
         let in_ai_panel = self.ai_panel.read(cx).is_input_focused(window, cx);
-        if (in_side_bar && !self.side_bar_visible) || (in_ai_panel && !self.ai_panel_visible) {
+        let in_terminal = self
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.focus_handle(cx).is_focused(window));
+        if (in_side_bar && !self.side_bar_visible)
+            || (in_ai_panel && !self.ai_panel_visible)
+            || (in_terminal && !self.terminal_visible)
+        {
             self.focus_tab(window, cx);
         }
     }
@@ -355,6 +463,7 @@ impl Workspace {
             match panel {
                 Panel::SideBar => self.side_bar_width = px(SIDE_BAR_WIDTH),
                 Panel::Ai => self.ai_panel_width = px(AI_PANEL_WIDTH),
+                Panel::Terminal => self.terminal_height = px(TERMINAL_HEIGHT),
             }
             self.save_session(cx);
         } else {
@@ -375,10 +484,20 @@ impl Workspace {
             self.release_panel_edge(window, cx);
             return;
         }
+        if panel == Panel::Terminal {
+            // The terminal is measured up from the status bar.
+            let viewport = window.viewport_size().height;
+            let wanted = viewport - px(STATUS_BAR_HEIGHT) - event.position.y;
+            let tallest = (viewport - px(STATUS_BAR_HEIGHT + MIN_EDITOR_HEIGHT)).max(px(MIN_TERMINAL_HEIGHT));
+            self.terminal_visible = wanted >= px(FOLD_BELOW_HEIGHT);
+            self.terminal_height = wanted.clamp(px(MIN_TERMINAL_HEIGHT), tallest);
+            cx.notify();
+            return;
+        }
         let viewport = window.viewport_size().width;
         let (wanted, other) = match panel {
             Panel::SideBar => (event.position.x, self.ai_panel_visible.then_some(self.ai_panel_width)),
-            Panel::Ai => (viewport - event.position.x, self.side_bar_visible.then_some(self.side_bar_width)),
+            _ => (viewport - event.position.x, self.side_bar_visible.then_some(self.side_bar_width)),
         };
         let visible = wanted >= px(FOLD_BELOW_WIDTH);
         let widest = (viewport - other.unwrap_or(px(0.)) - px(MIN_EDITOR_WIDTH)).max(px(MIN_PANEL_WIDTH));
@@ -388,7 +507,7 @@ impl Workspace {
                 self.side_bar_visible = visible;
                 self.side_bar_width = width;
             }
-            Panel::Ai => {
+            _ => {
                 self.ai_panel_visible = visible;
                 self.ai_panel_width = width;
             }
@@ -412,21 +531,33 @@ impl Workspace {
             .id(match panel {
                 Panel::SideBar => "side-bar-edge",
                 Panel::Ai => "ai-panel-edge",
+                Panel::Terminal => "terminal-edge",
             })
             .absolute()
-            .top_0()
-            .bottom(px(STATUS_BAR_HEIGHT))
-            .w(half * 2.)
-            .cursor(CursorStyle::ResizeLeftRight)
             .hover(|style| style.bg(rgba(RESIZE_HANDLE)))
             .when(self.resizing == Some(panel), |this| this.bg(rgba(RESIZE_HANDLE)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| this.press_panel_edge(panel, event, cx)),
             );
+        let upright = |edge: gpui::Stateful<gpui::Div>| {
+            edge.top_0()
+                .bottom(px(STATUS_BAR_HEIGHT))
+                .w(half * 2.)
+                .cursor(CursorStyle::ResizeLeftRight)
+        };
         match panel {
-            Panel::SideBar => edge.left(self.side_bar_width - half),
-            Panel::Ai => edge.right(self.ai_panel_width - half),
+            Panel::SideBar => upright(edge).left(self.side_bar_width - half),
+            Panel::Ai => upright(edge).right(self.ai_panel_width - half),
+            // The terminal's edge is its top, between the side panels.
+            Panel::Terminal => {
+                let has_side_bar = self.side_bar_visible && self.project.read(cx).root().is_some();
+                edge.left(if has_side_bar { self.side_bar_width } else { px(0.) })
+                    .right(if self.ai_panel_visible { self.ai_panel_width } else { px(0.) })
+                    .bottom(px(STATUS_BAR_HEIGHT) + self.terminal_height - half)
+                    .h(half * 2.)
+                    .cursor(CursorStyle::ResizeUpDown)
+            }
         }
     }
 
@@ -939,7 +1070,7 @@ impl Workspace {
         cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
             this.picker = None;
             match event {
-                PickerEvent::Dismissed => {}
+                PickerEvent::Dismissed => this.naming = None,
                 PickerEvent::OpenFile(path) => {
                     let root = this.project.read(cx).root().map(Path::to_path_buf);
                     if let Some(root) = root {
@@ -951,7 +1082,7 @@ impl Workspace {
                         editor.update(cx, |editor, cx| editor.go_to(*line, *column, cx));
                     }
                 }
-                PickerEvent::Rename(name) => this.rename_to(name, window, cx),
+                PickerEvent::Named(name) => this.named(name, window, cx),
             }
             this.focus_tab(window, cx);
             cx.notify();
@@ -991,7 +1122,161 @@ impl Workspace {
         if current.trim().is_empty() {
             return;
         }
-        self.show_picker(cx.new(|cx| Picker::rename(&current, cx)), window, cx);
+        let hint = format!("Enter renames {current} everywhere it is used");
+        self.ask_name(Naming::Symbol, &current, hint, window, cx);
+    }
+
+    /// A path as the user knows it: inside the open folder, or "the folder"
+    /// for the open folder itself.
+    fn shown(&self, path: &Path, cx: &App) -> String {
+        let project = self.project.read(cx);
+        match project.root() {
+            Some(root) if root == path => project.name().unwrap_or_default(),
+            _ => project.display_path(path),
+        }
+    }
+
+    /// Asks for a name in the pop-up; `named` gets the answer.
+    fn ask_name(
+        &mut self,
+        naming: Naming,
+        current: &str,
+        hint: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_picker(cx.new(|cx| Picker::name(current, hint, cx)), window, cx);
+        self.naming = Some(naming);
+    }
+
+    /// A name was entered in the pop-up.
+    fn named(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let outcome = match self.naming.take() {
+            None => Ok(()),
+            Some(Naming::Symbol) => {
+                self.rename_to(name, window, cx);
+                Ok(())
+            }
+            Some(Naming::NewFile(folder)) => self.create_file(&folder, name, window, cx),
+            Some(Naming::NewFolder(folder)) => self.create_folder(&folder, name, cx),
+            Some(Naming::Path(path)) => self.rename_path(&path, name, cx),
+        };
+        self.error = outcome.err().map(SharedString::from);
+        cx.notify();
+    }
+
+    fn create_file(
+        &mut self,
+        folder: &Path,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let path = child_path(folder, name)?;
+        if path.exists() {
+            return Err(format!("{} already exists.", self.shown(&path, cx)));
+        }
+        // The name may lead through folders that do not exist yet.
+        let created = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::File::create_new(&path).map(|_| ()));
+        created.map_err(|cause| format!("Could not create {name}: {cause}"))?;
+        self.show_in_tree(&path, cx);
+        self.open_path(&path, window, cx);
+        Ok(())
+    }
+
+    fn create_folder(&mut self, folder: &Path, name: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let path = child_path(folder, name)?;
+        if path.exists() {
+            return Err(format!("{} already exists.", self.shown(&path, cx)));
+        }
+        std::fs::create_dir_all(&path).map_err(|cause| format!("Could not create {name}: {cause}"))?;
+        self.show_in_tree(&path, cx);
+        Ok(())
+    }
+
+    /// Refreshes the tree with the folders leading to `path` opened.
+    fn show_in_tree(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let root = self.project.read(cx).root().map(Path::to_path_buf);
+        self.file_tree.update(cx, |tree, cx| {
+            let within = |folder: &&Path| root.as_deref().is_some_and(|root| folder.starts_with(root) && *folder != root);
+            for folder in path.ancestors().skip(1).take_while(within) {
+                tree.expand(folder, cx);
+            }
+        });
+        self.refresh_files(cx);
+    }
+
+    /// Gives a file or folder another name in the folder it is in. Tabs on
+    /// it, or on files inside it, follow.
+    fn rename_path(&mut self, path: &Path, name: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let folder = path.parent().ok_or("That cannot be renamed.")?;
+        let target = child_path(folder, name)?;
+        if target.parent() != Some(folder) {
+            return Err("A name cannot contain a slash; to move a file, drag it in the Finder.".into());
+        }
+        // Renaming onto something that exists would replace it without a trace.
+        if target.exists() {
+            return Err(format!("{} already exists.", self.shown(&target, cx)));
+        }
+        std::fs::rename(path, &target).map_err(|cause| format!("Could not rename: {cause}"))?;
+        for editor in self.project.read(cx).tabs().to_vec() {
+            let moved = editor.read(cx).buffer().path().and_then(|open| {
+                let inside = open.strip_prefix(path).ok()?;
+                Some(if inside.as_os_str().is_empty() { target.clone() } else { target.join(inside) })
+            });
+            if let Some(moved) = moved {
+                editor.update(cx, |editor, cx| editor.file_moved(&moved, cx));
+            }
+        }
+        self.refresh_files(cx);
+        self.save_session(cx);
+        Ok(())
+    }
+
+    /// Moves a file or folder to the Trash, after asking. Tabs on it close,
+    /// unless they hold changes that are not saved anywhere else.
+    fn delete_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.shown(&path, cx);
+        let detail = if path.is_dir() {
+            "The folder and everything in it go to the Trash, where they can be put back from."
+        } else {
+            "The file goes to the Trash, where it can be put back from."
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Move {shown} to the Trash?"),
+            Some(detail),
+            &["Move to Trash", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            this.update_in(cx, |this, _, cx| {
+                if let Err(reason) = (this.trash)(&path) {
+                    this.error = Some(format!("Could not move {shown} to the Trash: {reason}").into());
+                    cx.notify();
+                    return;
+                }
+                this.error = None;
+                this.project.update(cx, |project, cx| {
+                    let gone = |editor: &Entity<Editor>, cx: &App| {
+                        let buffer = editor.read(cx).buffer();
+                        buffer.path().is_some_and(|open| open.starts_with(&path)) && !buffer.is_dirty()
+                    };
+                    while let Some(index) = project.tabs().iter().position(|tab| gone(tab, cx)) {
+                        project.close(index, cx);
+                    }
+                });
+                this.refresh_files(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn rename_to(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1127,6 +1412,28 @@ impl Workspace {
     }
 }
 
+/// The path of something named `name` in `folder`. The name may lead through
+/// folders, but not out of `folder` or to nowhere.
+fn child_path(folder: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = name.trim();
+    let mut path = folder.to_path_buf();
+    let mut parts = 0;
+    for part in Path::new(name).components() {
+        match part {
+            std::path::Component::Normal(part) => {
+                path.push(part);
+                parts += 1;
+            }
+            std::path::Component::CurDir => {}
+            _ => return Err(format!("{name} is not a name inside this folder.")),
+        }
+    }
+    if parts == 0 {
+        return Err("A name is needed.".to_string());
+    }
+    Ok(path)
+}
+
 /// A word in the status bar that shows whether a panel is open and, when
 /// clicked, opens or closes it.
 fn panel_switch(id: &'static str, label: &'static str, is_open: bool) -> gpui::Stateful<gpui::Div> {
@@ -1256,6 +1563,8 @@ impl Render for Workspace {
         };
         let tabs = self.render_tabs(cx);
         let side_bar_shown = has_folder && self.side_bar_visible;
+        let terminal = self.terminal.clone().filter(|_| self.terminal_visible);
+        let terminal_shown = terminal.is_some();
         let find_bar = self
             .find_bar
             .read(cx)
@@ -1297,6 +1606,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::rename_symbol))
             .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::quit))
             .on_mouse_move(cx.listener(Self::drag_panel_edge))
             .on_mouse_up(
@@ -1326,7 +1636,15 @@ impl Render for Workspace {
                             .child(tabs)
                             .children(find_bar)
                             .children(inline_edit)
-                            .child(center),
+                            .child(center)
+                            .children(terminal.map(|terminal| {
+                                div()
+                                    .h(self.terminal_height)
+                                    .flex_none()
+                                    .border_t_1()
+                                    .border_color(rgb(BORDER))
+                                    .child(terminal)
+                            })),
                     )
                     .when(self.ai_panel_visible, |this| {
                         this.child(
@@ -1377,6 +1695,11 @@ impl Render for Workspace {
                             .flex()
                             .gap_4()
                             .child(status.1)
+                            .child(panel_switch("toggle-terminal", "Terminal", terminal_shown).on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.toggle_panel(Panel::Terminal, window, cx)
+                                }),
+                            ))
                             .child(panel_switch("toggle-ai-panel", "AI", self.ai_panel_visible).on_click(
                                 cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.toggle_panel(Panel::Ai, window, cx)
@@ -1386,6 +1709,7 @@ impl Render for Workspace {
             )
             .children(side_bar_shown.then(|| self.panel_edge(Panel::SideBar, cx)))
             .children(self.ai_panel_visible.then(|| self.panel_edge(Panel::Ai, cx)))
+            .children(terminal_shown.then(|| self.panel_edge(Panel::Terminal, cx)))
             .children(completion)
             .children(hover.map(|(origin, text)| {
                 div()
@@ -1927,6 +2251,150 @@ mod tests {
             })
             .unwrap();
         assert_eq!(restored, (false, 300., true));
+    }
+
+    #[gpui::test]
+    fn files_are_made_renamed_and_removed_from_the_tree(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("src/main.rs", "fn main() {}\n"), ("notes.txt", "notes\n")]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        // Tests remove for good instead of filling the Trash.
+        window
+            .update(&mut cx, |workspace, _, _| {
+                workspace.trash = Box::new(|path| {
+                    let removed = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+                    removed.map_err(|cause| cause.to_string())
+                });
+            })
+            .unwrap();
+        let tree_asks = |event: FileTreeEvent, cx: &mut VisualTestContext| {
+            window
+                .update(cx, |workspace, _, cx| workspace.file_tree.update(cx, |_, cx| cx.emit(event)))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let error = |cx: &mut VisualTestContext| {
+            window.update(cx, |workspace, _, _| workspace.error.clone()).unwrap().map(|error| error.to_string())
+        };
+
+        // A new file, through folders that are made on the way, opens in a tab.
+        tree_asks(FileTreeEvent::NewFile(folder.path("src")), &mut cx);
+        cx.simulate_input("ui/panel.rs");
+        cx.simulate_keystrokes("enter");
+        assert!(folder.path("src/ui/panel.rs").is_file());
+        assert_eq!(tabs(window, &mut cx), ["[panel.rs]"]);
+        // A name that is taken, or that leads out of the folder, is refused.
+        tree_asks(FileTreeEvent::NewFile(folder.path("src")), &mut cx);
+        cx.simulate_input("main.rs");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(error(&mut cx).as_deref(), Some("src/main.rs already exists."));
+        tree_asks(FileTreeEvent::NewFolder(folder.root.clone()), &mut cx);
+        cx.simulate_input("../outside");
+        cx.simulate_keystrokes("enter");
+        assert!(error(&mut cx).unwrap().contains("not a name inside this folder"));
+        assert!(!folder.root.parent().unwrap().join("outside").exists());
+        tree_asks(FileTreeEvent::NewFolder(folder.root.clone()), &mut cx);
+        cx.simulate_input("docs");
+        cx.simulate_keystrokes("enter");
+        assert!(folder.path("docs").is_dir());
+
+        // Renaming a folder takes the open file inside it along, text and all.
+        cx.simulate_input("x");
+        tree_asks(FileTreeEvent::Rename(folder.path("src/ui")), &mut cx);
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("views");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(error(&mut cx), None);
+        assert!(folder.path("src/views/panel.rs").is_file() && !folder.path("src/ui").exists());
+        let open_path = window
+            .update(&mut cx, |workspace, _, cx| {
+                workspace.active_editor(cx).unwrap().read(cx).buffer().path().map(Path::to_path_buf)
+            })
+            .unwrap();
+        assert_eq!(open_path, Some(folder.path("src/views/panel.rs")));
+        assert_eq!(tabs(window, &mut cx), ["[panel.rs*]"]);
+        // Nothing is ever renamed onto something that exists.
+        tree_asks(FileTreeEvent::Rename(folder.path("notes.txt")), &mut cx);
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("docs");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(error(&mut cx).as_deref(), Some("docs already exists."));
+        assert_eq!(folder.read("notes.txt"), "notes\n");
+
+        // Deleting asks first, and leaves a tab with unsaved work open.
+        tree_asks(FileTreeEvent::Delete(folder.path("notes.txt")), &mut cx);
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(folder.path("notes.txt").exists());
+        window
+            .update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("src/main.rs"), window, cx))
+            .unwrap();
+        tree_asks(FileTreeEvent::Delete(folder.path("src")), &mut cx);
+        cx.simulate_prompt_answer("Move to Trash");
+        cx.run_until_parked();
+        assert!(!folder.path("src").exists());
+        assert_eq!(tabs(window, &mut cx), ["[panel.rs*]"]);
+    }
+
+    #[gpui::test]
+    fn the_terminal_opens_under_the_editor_and_takes_the_keyboard(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::terminal::bind_keys);
+        let folder = TempProject::new(&[("a.rs", "fn a() {}\n")]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(&mut cx, |workspace, window, cx| {
+                // A plain shell, without whatever the user's own prints at login.
+                workspace.start_shell = Box::new(|folder| crate::terminal::start("/bin/sh", &[], folder));
+                workspace.open_path(&folder.path("a.rs"), window, cx);
+            })
+            .unwrap();
+        let screen = |cx: &mut VisualTestContext| {
+            window
+                .update(cx, |workspace, _, cx| workspace.terminal.as_ref().map(|terminal| terminal.read(cx).text()))
+                .unwrap()
+        };
+        let shown = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, _| workspace.terminal_visible).unwrap();
+
+        cx.simulate_keystrokes("ctrl-`");
+        assert!(shown(&mut cx));
+        // What is typed now goes to the shell, which runs in the open folder.
+        cx.simulate_input("pwd");
+        cx.simulate_keystrokes("enter");
+        let name = folder.root.file_name().unwrap().to_string_lossy().into_owned();
+        wait_until(&mut cx, |cx| screen(cx).is_some_and(|text| text.contains(&name)));
+        assert_eq!(file_text(window, &mut cx), "fn a() {}\n");
+
+        // The same key hides it again and typing is back in the file; the
+        // shell lives on behind the scenes.
+        cx.simulate_keystrokes("ctrl-`");
+        assert!(!shown(&mut cx));
+        cx.simulate_input("x");
+        assert_eq!(file_text(window, &mut cx), "xfn a() {}\n");
+        cx.simulate_keystrokes("ctrl-`");
+        assert!(screen(&mut cx).unwrap().contains(&name));
+
+        // Dragging its top edge changes its height, and far enough folds it.
+        let (height, viewport) = window
+            .update(&mut cx, |workspace, window, _| (f32::from(workspace.terminal_height), f32::from(window.viewport_size().height)))
+            .unwrap();
+        let edge = viewport - STATUS_BAR_HEIGHT - height;
+        let none = gpui::Modifiers::default();
+        cx.simulate_mouse_down(point(px(500.), px(edge)), MouseButton::Left, none);
+        cx.simulate_mouse_move(point(px(500.), px(edge - 60.)), MouseButton::Left, none);
+        cx.simulate_mouse_up(point(px(500.), px(edge - 60.)), MouseButton::Left, none);
+        let taller = window.update(&mut cx, |workspace, _, _| f32::from(workspace.terminal_height)).unwrap();
+        assert_eq!(taller, height + 60.);
+
+        // When the shell ends the panel goes, and the next time starts afresh.
+        cx.simulate_input("exit");
+        cx.simulate_keystrokes("enter");
+        wait_until(&mut cx, |cx| !shown(cx));
+        assert!(window.update(&mut cx, |workspace, _, _| workspace.terminal.is_none()).unwrap());
+        cx.simulate_input("y");
+        assert_eq!(file_text(window, &mut cx), "xyfn a() {}\n");
     }
 
     #[gpui::test]

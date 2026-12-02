@@ -77,6 +77,12 @@ impl Buffer {
         Ok(buffer)
     }
 
+    /// Follows the file to a new name on disk. The text and whether it has
+    /// unsaved changes stay as they are.
+    pub fn moved_to(&mut self, path: &Path) {
+        self.set_path(path);
+    }
+
     /// Names the file, and picks the language its name stands for.
     fn set_path(&mut self, path: &Path) {
         let language = Language::for_path(path).map(|language| language.name);

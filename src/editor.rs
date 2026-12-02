@@ -621,6 +621,12 @@ impl Editor {
         &self.line_changes
     }
 
+    /// The file was renamed or moved on disk; the tab goes with it.
+    pub fn file_moved(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.buffer.moved_to(path);
+        cx.notify();
+    }
+
     /// Takes in the file as it is on disk now, after something else changed
     /// it. The view and the cursor stay where they were, as far as the new
     /// text allows; the undo history belongs to the old text and is dropped.
