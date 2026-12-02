@@ -11,13 +11,13 @@ use gpui::{
 };
 
 use crate::ai_completion::AiCompletions;
-use crate::ai_panel::AiPanel;
+use crate::ai_panel::{AiPanel, AiPanelEvent};
 use crate::buffer::Buffer;
 use crate::editor::Editor;
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::find_bar::{FindBar, FindBarEvent};
 use crate::inline_edit::{self, InlineEditEvent};
-use crate::language_servers::LanguageServers;
+use crate::language_servers::{CodeAction, LanguageServers};
 use crate::picker::{Picker, PickerEvent};
 use crate::project::{Project, ProjectEvent};
 use crate::search_panel::{SearchPanel, SearchPanelEvent};
@@ -50,6 +50,8 @@ const FOLD_BELOW_HEIGHT: f32 = 50.;
 /// What dragging the terminal taller always leaves above it.
 const MIN_EDITOR_HEIGHT: f32 = 140.;
 const STATUS_BAR_HEIGHT: f32 = 24.;
+/// How many folders are remembered as lately opened.
+const MAX_RECENT_FOLDERS: usize = 12;
 
 actions!(
     workspace,
@@ -77,6 +79,10 @@ actions!(
         RenameSymbol,
         OpenSettings,
         ToggleTerminal,
+        QuickFix,
+        FindReferences,
+        FixWithAi,
+        OpenRecent,
         Quit,
     ]
 );
@@ -114,6 +120,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f2", RenameSymbol, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("ctrl-`", ToggleTerminal, None),
+        KeyBinding::new("cmd-.", QuickFix, None),
+        KeyBinding::new("shift-f12", FindReferences, None),
+        KeyBinding::new("cmd-shift-.", FixWithAi, None),
+        KeyBinding::new("ctrl-r", OpenRecent, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
 }
@@ -134,6 +144,16 @@ enum Naming {
     NewFolder(PathBuf),
     /// This file or folder.
     Path(PathBuf),
+}
+
+/// What the list in the pop-up is a choice between.
+enum Choosing {
+    /// Things the language server offers to do at the cursor.
+    CodeActions(Vec<CodeAction>),
+    /// A file of the folder, to send along with the next message to the AI.
+    ChatFile,
+    /// A folder that was open lately, to open again.
+    RecentFolder(Vec<PathBuf>),
 }
 
 /// One of the panels around the editor.
@@ -176,6 +196,8 @@ pub struct Workspace {
     picker: Option<Entity<Picker>>,
     /// What the name the pop-up is asking for will be given to.
     naming: Option<Naming>,
+    /// What the list in the pop-up offers.
+    choosing: Option<Choosing>,
     /// Puts a file or folder in the Trash; tests delete outright instead.
     trash: Box<dyn Fn(&Path) -> Result<(), String>>,
     /// Starts the shell for the terminal; tests start a plain one.
@@ -184,6 +206,8 @@ pub struct Workspace {
     error: Option<SharedString>,
     /// Where the open folder and tabs are written down for the next launch.
     session_file: Option<PathBuf>,
+    /// The folders opened lately, the latest first.
+    recent_folders: Vec<PathBuf>,
 }
 
 impl Workspace {
@@ -281,6 +305,14 @@ impl Workspace {
         });
 
         let ai_panel = cx.new(|cx| AiPanel::new(project.clone(), cx));
+        cx.subscribe_in(&ai_panel, window, |this, _, event, window, cx| match event {
+            AiPanelEvent::PickFile => {
+                let files = this.project.read(cx).files();
+                this.show_picker(cx.new(|cx| Picker::files(files, cx)), window, cx);
+                this.choosing = Some(Choosing::ChatFile);
+            }
+        })
+        .detach();
         let workspace = Self {
             focus_handle: cx.focus_handle(),
             project,
@@ -302,10 +334,12 @@ impl Workspace {
             _ai_completions: ai_completions,
             picker: None,
             naming: None,
+            choosing: None,
             trash: Box::new(|path| trash::delete(path).map_err(|cause| cause.to_string())),
             start_shell: Box::new(terminal::start_shell),
             error,
             session_file: None,
+            recent_folders: Vec::new(),
         };
         workspace.focus_tab(window, cx);
         workspace.update_title(window, cx);
@@ -325,6 +359,7 @@ impl Workspace {
         // The arrangement of the panels is kept whatever is being opened;
         // the folder and tabs only when nothing was asked for.
         let panels = session.as_ref().and_then(|session| session.panels);
+        let recent = session.as_ref().map(|session| session.recent.clone()).unwrap_or_default();
         let saved = session.filter(|_| path.is_none());
         // A folder or file that has gone since is quietly left out.
         let folder = saved
@@ -352,6 +387,8 @@ impl Workspace {
             workspace.update_title(window, cx);
         }
         workspace.session_file = session_file;
+        workspace.recent_folders = recent;
+        workspace.remember_folder(cx);
         workspace.save_session(cx);
         workspace
     }
@@ -368,6 +405,7 @@ impl Workspace {
             folder: project.root().map(Path::to_path_buf),
             tabs: project.tabs().iter().filter_map(path).collect(),
             active: project.active_editor().and_then(path),
+            recent: self.recent_folders.clone(),
             panels: Some(Panels {
                 side_bar_width: self.side_bar_width.into(),
                 side_bar_visible: self.side_bar_visible,
@@ -376,6 +414,47 @@ impl Workspace {
             }),
         };
         session.save(file).ok();
+    }
+
+    /// Puts the open folder at the head of the folders opened lately.
+    fn remember_folder(&mut self, cx: &App) {
+        if let Some(folder) = self.project.read(cx).root().map(Path::to_path_buf) {
+            self.recent_folders.retain(|recent| *recent != folder);
+            self.recent_folders.insert(0, folder);
+            self.recent_folders.truncate(MAX_RECENT_FOLDERS);
+        }
+    }
+
+    /// The folders opened lately that are still there, other than the one
+    /// that is open now.
+    fn other_recent_folders(&self, cx: &App) -> Vec<PathBuf> {
+        let open = self.project.read(cx).root();
+        self.recent_folders
+            .iter()
+            .filter(|folder| Some(folder.as_path()) != open && folder.is_dir())
+            .cloned()
+            .collect()
+    }
+
+    /// Control-R: a list of the folders opened lately, to go back to one.
+    fn open_recent(&mut self, _: &OpenRecent, window: &mut Window, cx: &mut Context<Self>) {
+        let folders = self.other_recent_folders(cx);
+        if folders.is_empty() {
+            self.error = Some("No other folder has been opened lately.".into());
+            cx.notify();
+            return;
+        }
+        let labels = folders.iter().map(|folder| recent_label(folder)).collect();
+        self.show_picker(cx.new(|cx| Picker::choices(labels, "Open a recent folder…", cx)), window, cx);
+        self.choosing = Some(Choosing::RecentFolder(folders));
+    }
+
+    /// Opens a folder in place of the one that is open, after dealing with
+    /// unsaved changes.
+    fn switch_folder(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_discard_all(window, cx, move |this, window, cx| {
+            this.set_folder(&folder, window, cx);
+        });
     }
 
     /// Shows or hides a panel. The keyboard never stays in a panel that is
@@ -707,6 +786,8 @@ impl Workspace {
         self.error = opened.err().map(|cause| open_error(path, &cause));
         self.side_bar = SideBar::Files;
         self.side_bar_visible = true;
+        self.remember_folder(cx);
+        self.save_session(cx);
         self.update_title(window, cx);
         cx.notify();
     }
@@ -1070,11 +1151,24 @@ impl Workspace {
         cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
             this.picker = None;
             match event {
-                PickerEvent::Dismissed => this.naming = None,
+                PickerEvent::Dismissed => {
+                    this.naming = None;
+                    this.choosing = None;
+                }
+                PickerEvent::Chosen(index) => this.chosen(*index, window, cx),
                 PickerEvent::OpenFile(path) => {
                     let root = this.project.read(cx).root().map(Path::to_path_buf);
-                    if let Some(root) = root {
-                        this.open_path(&root.join(path), window, cx);
+                    let for_chat = matches!(this.choosing.take(), Some(Choosing::ChatFile));
+                    match root {
+                        // The file was picked for the assistant, not to be opened.
+                        Some(root) if for_chat => {
+                            this.ai_panel.update(cx, |panel, cx| panel.attach(root.join(path), cx));
+                            this.ai_panel.read(cx).focus_input(window, cx);
+                            cx.notify();
+                            return;
+                        }
+                        Some(root) => this.open_path(&root.join(path), window, cx),
+                        None => {}
                     }
                 }
                 PickerEvent::GoTo { line, column } => {
@@ -1097,6 +1191,110 @@ impl Workspace {
     /// Cmd-K: rewrite the selection by instruction.
     fn edit_inline(&mut self, _: &InlineEdit, window: &mut Window, cx: &mut Context<Self>) {
         self.inline_edit.update(cx, |bar, cx| bar.open(window, cx));
+    }
+
+    /// One of the choices in the pop-up was taken.
+    fn chosen(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match self.choosing.take() {
+            Some(Choosing::RecentFolder(folders)) => {
+                if let Some(folder) = folders.get(index) {
+                    self.switch_folder(folder.clone(), window, cx);
+                }
+            }
+            Some(Choosing::CodeActions(actions)) => {
+                if let Some(action) = actions.get(index) {
+                    self.language_servers
+                        .update(cx, |servers, cx| servers.apply_code_action(action, cx));
+                }
+            }
+            Some(Choosing::ChatFile) | None => {}
+        }
+    }
+
+    /// Cmd-Period: what the language server can do about the code at the
+    /// cursor, as a list to pick from.
+    fn quick_fix(&mut self, _: &QuickFix, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor(cx) else {
+            return;
+        };
+        let actions = self
+            .language_servers
+            .update(cx, |servers, cx| servers.code_actions(&editor, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let actions = actions.await;
+            this.update_in(cx, |this, window, cx| {
+                if actions.is_empty() {
+                    this.error = Some("The language server has nothing to offer here.".into());
+                    cx.notify();
+                    return;
+                }
+                let titles = actions.iter().map(|action| action.title.clone()).collect();
+                this.show_picker(cx.new(|cx| Picker::choices(titles, "What to do…", cx)), window, cx);
+                this.choosing = Some(Choosing::CodeActions(actions));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Shift-F12: everywhere the name at the cursor is used, listed in the
+    /// side bar.
+    fn find_references(&mut self, _: &FindReferences, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor(cx) else {
+            return;
+        };
+        let found = self
+            .language_servers
+            .update(cx, |servers, cx| servers.references(&editor, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let found = found.await;
+            this.update_in(cx, |this, _, cx| {
+                let Some((name, uses)) = found.filter(|(_, uses)| !uses.matches.is_empty()) else {
+                    this.error = Some("The language server found no uses of this.".into());
+                    cx.notify();
+                    return;
+                };
+                let label = match uses.matches.len() {
+                    1 => format!("1 use of {name}"),
+                    count => format!("{count} uses of {name}"),
+                };
+                this.search_panel
+                    .update(cx, |panel, cx| panel.show_results(label, uses, cx));
+                this.side_bar = SideBar::Search;
+                this.side_bar_visible = true;
+                this.error = None;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Cmd-Shift-Period: hands the problem under the cursor to the assistant.
+    fn fix_with_ai(&mut self, _: &FixWithAi, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor(cx) else {
+            return;
+        };
+        let request = {
+            let editor = editor.read(cx);
+            let project = self.project.read(cx);
+            editor.diagnostic_at_cursor().map(|problem| {
+                let file = match editor.buffer().path() {
+                    Some(path) => project.display_path(path),
+                    None => "this file".to_string(),
+                };
+                let line = editor.buffer().offset_to_position(problem.range.start).line + 1;
+                format!("Fix this problem in {file}, line {line}:\n{}", problem.message)
+            })
+        };
+        let Some(request) = request else {
+            self.error = Some("Put the cursor on an underlined problem first (F8 goes to the next one).".into());
+            cx.notify();
+            return;
+        };
+        self.ai_panel_visible = true;
+        self.ai_panel.update(cx, |panel, cx| panel.ask(&request, cx));
+        cx.notify();
     }
 
     /// F2: rename what the cursor is on, everywhere it is used.
@@ -1412,6 +1610,20 @@ impl Workspace {
     }
 }
 
+/// A folder as it is listed among those opened lately: its name, then
+/// where it is, with the home folder written as `~`.
+fn recent_label(folder: &Path) -> String {
+    let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy();
+    let parent = folder.parent().unwrap_or(folder);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let shown = match home.as_deref().and_then(|home| parent.strip_prefix(home).ok()) {
+        Some(inside) if inside.as_os_str().is_empty() => "~".to_string(),
+        Some(inside) => format!("~/{}", inside.display()),
+        None => parent.display().to_string(),
+    };
+    format!("{name}  —  {shown}")
+}
+
 /// The path of something named `name` in `folder`. The name may lead through
 /// folders, but not out of `folder` or to nowhere.
 fn child_path(folder: &Path, name: &str) -> Result<PathBuf, String> {
@@ -1542,6 +1754,7 @@ impl Render for Workspace {
         });
         let branch = project.branch().map(|branch| format!("⎇ {branch}"));
 
+        let recent = if editor.is_none() { self.other_recent_folders(cx) } else { Vec::new() };
         let center = match editor {
             Some(editor) => div()
                 .flex_1()
@@ -1559,6 +1772,27 @@ impl Render for Workspace {
                 .text_color(rgb(TAB_TEXT))
                 .child("No file is open")
                 .child("Cmd-O opens a file, Cmd-Shift-O a folder, Cmd-N starts a new file")
+                // The folders opened lately, a click away.
+                .children((!recent.is_empty()).then(|| {
+                    div()
+                        .mt_4()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .child("Recent folders")
+                        .children(recent.into_iter().take(6).enumerate().map(|(index, folder)| {
+                            div()
+                                .id(("recent-folder", index))
+                                .cursor_pointer()
+                                .text_color(rgb(0x61afef))
+                                .hover(|style| style.text_color(rgb(ACTIVE_TAB_TEXT)))
+                                .child(recent_label(&folder))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.switch_folder(folder.clone(), window, cx)
+                                }))
+                        }))
+                }))
                 .into_any_element(),
         };
         let tabs = self.render_tabs(cx);
@@ -1607,6 +1841,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::rename_symbol))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::toggle_terminal))
+            .on_action(cx.listener(Self::quick_fix))
+            .on_action(cx.listener(Self::find_references))
+            .on_action(cx.listener(Self::fix_with_ai))
+            .on_action(cx.listener(Self::open_recent))
             .on_action(cx.listener(Self::quit))
             .on_mouse_move(cx.listener(Self::drag_panel_edge))
             .on_mouse_up(
@@ -1683,9 +1921,23 @@ impl Render for Workspace {
                             .children(branch.map(|branch| div().flex_none().child(branch)))
                             .child(match (self.error.clone(), problem) {
                                 (Some(error), _) => div().text_color(rgb(STATUS_ERROR)).child(error),
-                                (None, Some((message, color))) => {
-                                    div().truncate().text_color(rgb(color)).child(message)
-                                }
+                                // A problem comes with a way to hand it to the assistant.
+                                (None, Some((message, color))) => div()
+                                    .flex()
+                                    .gap_3()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .id("fix-with-ai")
+                                            .flex_none()
+                                            .cursor_pointer()
+                                            .text_color(rgb(0x61afef))
+                                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                                this.fix_with_ai(&FixWithAi, window, cx)
+                                            }))
+                                            .child("Fix with AI"),
+                                    )
+                                    .child(div().truncate().text_color(rgb(color)).child(message)),
                                 (None, None) => div().truncate().child(status.0),
                             }),
                     )
@@ -2395,6 +2647,99 @@ mod tests {
         assert!(window.update(&mut cx, |workspace, _, _| workspace.terminal.is_none()).unwrap());
         cx.simulate_input("y");
         assert_eq!(file_text(window, &mut cx), "xyfn a() {}\n");
+    }
+
+    #[gpui::test]
+    fn a_problem_is_handed_to_the_assistant_in_one_step(cx: &mut TestAppContext) {
+        use crate::ai::testing::{serve, test_client, text_response};
+        use crate::editor::{Diagnostic, Severity};
+        let folder = TempProject::new(&[("src/a.rs", "fn main() {\n    wrong();\n}\n")]);
+        let (url, server) = serve(vec![text_response("Renamed it.")]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(&mut cx, |workspace, window, cx| {
+                workspace
+                    .ai_panel
+                    .update(cx, |panel, _| panel.connect_with(move || Some(test_client(url.clone()))));
+                workspace.ai_panel_visible = false;
+                workspace.open_path(&folder.path("src/a.rs"), window, cx);
+            })
+            .unwrap();
+
+        // Away from any problem there is nothing to hand over.
+        cx.simulate_keystrokes("cmd-shift-.");
+        let error = window.update(&mut cx, |workspace, _, _| workspace.error.clone()).unwrap();
+        assert!(error.unwrap().contains("Put the cursor on an underlined problem"));
+
+        window
+            .update(&mut cx, |workspace, _, cx| {
+                workspace.active_editor(cx).unwrap().update(cx, |editor, cx| {
+                    editor.set_diagnostics(
+                        vec![Diagnostic {
+                            range: 16..21,
+                            severity: Severity::Error,
+                            message: "cannot find function `wrong`\nhelp: did you mean `right`?".into(),
+                        }],
+                        cx,
+                    );
+                    editor.go_to(2, 7, cx);
+                });
+            })
+            .unwrap();
+        cx.simulate_keystrokes("cmd-shift-.");
+        assert!(window.update(&mut cx, |workspace, _, _| workspace.ai_panel_visible).unwrap());
+        let requests = server.join().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        // The file goes along, and the question names the place and the problem.
+        assert!(blocks.iter().any(|block| block["text"].as_str().unwrap().starts_with("<file path=\"src/a.rs\">")));
+        assert_eq!(
+            blocks.last().unwrap()["text"],
+            "Fix this problem in src/a.rs, line 2:\ncannot find function `wrong`\nhelp: did you mean `right`?"
+        );
+    }
+
+    #[gpui::test]
+    fn folders_opened_lately_are_a_keystroke_away(cx: &mut TestAppContext) {
+        let first = TempProject::new(&[("a.rs", "")]);
+        let second = TempProject::new(&[("b.rs", "")]);
+        let state = TempProject::new(&[]);
+        let session_file = state.path("session.json");
+        cx.update(|cx| {
+            crate::editor::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let launch = |path: PathBuf, cx: &mut TestAppContext| {
+            let session_file = Some(session_file.clone());
+            let window = cx.add_window(|window, cx| Workspace::with_session(Some(path), session_file, window, cx));
+            cx.run_until_parked();
+            window
+        };
+        launch(first.root.clone(), cx);
+        let window = launch(second.root.clone(), cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let root = |cx: &mut VisualTestContext| {
+            window
+                .update(cx, |workspace, _, cx| workspace.project.read(cx).root().map(Path::to_path_buf))
+                .unwrap()
+        };
+        let recent = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, _| workspace.recent_folders.clone()).unwrap();
+        // The folder that is open leads the list; the one before follows.
+        assert_eq!(recent(&mut cx), [second.root.clone(), first.root.clone()]);
+
+        // The list offers the other folder, and choosing it opens it.
+        cx.simulate_keystrokes("ctrl-r enter");
+        assert_eq!(root(&mut cx), Some(first.root.clone()));
+        assert_eq!(recent(&mut cx), [first.root.clone(), second.root.clone()]);
+        // A folder that is gone is no longer offered.
+        drop(second);
+        cx.simulate_keystrokes("ctrl-r");
+        let error = window.update(&mut cx, |workspace, _, _| workspace.error.clone()).unwrap();
+        assert_eq!(error.map(|error| error.to_string()).as_deref(), Some("No other folder has been opened lately."));
+
+        assert!(recent_label(Path::new("/tmp/projects/app")).starts_with("app  —  /tmp/projects"));
     }
 
     #[gpui::test]

@@ -345,6 +345,17 @@ pub fn initialize_params(folder: &Path) -> Value {
                 "hover": {"contentFormat": ["plaintext", "markdown"]},
                 "formatting": {},
                 "rename": {},
+                "references": {},
+                // Fixes are wanted as edits, which the editor can apply
+                // itself, rather than as commands for the server to run.
+                "codeAction": {
+                    "codeActionLiteralSupport": {
+                        "codeActionKind": {
+                            "valueSet": ["", "quickfix", "refactor", "refactor.extract",
+                                "refactor.inline", "refactor.rewrite", "source"]
+                        }
+                    }
+                },
                 "completion": {
                     "completionItem": {
                         "snippetSupport": false,

@@ -15,6 +15,8 @@ pub struct Session {
     pub active: Option<PathBuf>,
     /// How the panels beside the editor were arranged.
     pub panels: Option<Panels>,
+    /// The folders opened lately, the latest first.
+    pub recent: Vec<PathBuf>,
 }
 
 /// The widths of the two panels beside the editor, in points, and whether
@@ -50,6 +52,7 @@ impl Session {
             folder: path(&saved["folder"]),
             tabs: saved["tabs"].as_array()?.iter().filter_map(path).collect(),
             active: path(&saved["active"]),
+            recent: saved["recent"].as_array().into_iter().flatten().filter_map(path).collect(),
             panels: (|| {
                 let panels = &saved["panels"];
                 Some(Panels {
@@ -70,6 +73,7 @@ impl Session {
             "folder": self.folder,
             "tabs": self.tabs,
             "active": self.active,
+            "recent": self.recent,
             "panels": self.panels.map(|panels| json!({
                 "side_bar_width": panels.side_bar_width,
                 "side_bar_visible": panels.side_bar_visible,
@@ -96,6 +100,7 @@ mod tests {
             folder: Some("/work/app".into()),
             tabs: vec!["/work/app/src/main.rs".into(), "/work/notes.txt".into()],
             active: Some("/work/notes.txt".into()),
+            recent: vec!["/work/app".into(), "/work/old".into()],
             panels: Some(Panels {
                 side_bar_width: 300.,
                 side_bar_visible: false,

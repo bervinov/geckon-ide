@@ -75,6 +75,9 @@ pub struct SearchPanel {
     query: String,
     /// Read the query as a regular expression.
     is_regex: bool,
+    /// What the results are, when they are not for the query: the uses of a
+    /// name, say, as found by a language server.
+    label: Option<SharedString>,
     /// Why the query cannot be searched for, if it is a pattern that does
     /// not parse.
     error: Option<SharedString>,
@@ -109,6 +112,7 @@ impl SearchPanel {
             input,
             query: String::new(),
             is_regex: false,
+            label: None,
             error: None,
             results: FileMatches::default(),
             rows: Vec::new(),
@@ -126,11 +130,21 @@ impl SearchPanel {
         window.focus(&self.input.focus_handle(cx));
     }
 
+    /// Shows results that came from elsewhere than a search, under `label`.
+    pub fn show_results(&mut self, label: String, results: FileMatches, cx: &mut Context<Self>) {
+        self.running = None;
+        self.error = None;
+        self.label = Some(label.into());
+        self.set_results(results);
+        cx.notify();
+    }
+
     /// Starts over with `query`, dropping any search still under way.
     fn search(&mut self, query: String, cx: &mut Context<Self>) {
         self.query = query.clone();
         self.running = None;
         self.error = None;
+        self.label = None;
         self.set_results(FileMatches::default());
         cx.notify();
         let project = self.project.read(cx);
@@ -230,6 +244,8 @@ impl SearchPanel {
             .count();
         if let Some(error) = &self.error {
             error.clone()
+        } else if let Some(label) = &self.label {
+            label.clone()
         } else if self.running.is_some() {
             "Searching…".into()
         } else if self.query.chars().count() < MIN_QUERY_CHARS {

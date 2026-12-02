@@ -1,7 +1,7 @@
 //! The pop-up for jumping somewhere: to a file by a few letters of its name
 //! (Cmd-P), or to a line by its number (Ctrl-G).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
@@ -35,6 +35,8 @@ pub enum PickerEvent {
     GoTo { line: usize, column: usize },
     /// A name was entered.
     Named(String),
+    /// One of the choices on offer was taken; this is its place in the list.
+    Chosen(usize),
 }
 
 enum Kind {
@@ -45,6 +47,12 @@ enum Kind {
     },
     Line {
         line_count: usize,
+    },
+    /// A list of things to pick one of.
+    Choices {
+        items: Vec<String>,
+        /// Indices into `items` of those that fit the query, best first.
+        matches: Vec<usize>,
     },
     Name {
         /// The name as it is now, if this is a renaming.
@@ -72,6 +80,12 @@ impl Picker {
 
     pub fn line(line_count: usize, cx: &mut Context<Self>) -> Self {
         Self::new(Kind::Line { line_count }, "Line, or line:column", cx)
+    }
+
+    /// A list to choose from, narrowed by typing.
+    pub fn choices(items: Vec<String>, placeholder: &'static str, cx: &mut Context<Self>) -> Self {
+        let matches = match_items(&items, "");
+        Self::new(Kind::Choices { items, matches }, placeholder, cx)
     }
 
     /// A field for a name. It starts out holding `current`, which is empty
@@ -113,8 +127,10 @@ impl Picker {
     }
 
     fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
-        if let Kind::Files { files, matches } = &mut self.kind {
-            *matches = match_files(files, &query);
+        match &mut self.kind {
+            Kind::Files { files, matches } => *matches = match_files(files, &query),
+            Kind::Choices { items, matches } => *matches = match_items(items, &query),
+            Kind::Line { .. } | Kind::Name { .. } => {}
         }
         self.query = query;
         self.selected = 0;
@@ -123,7 +139,7 @@ impl Picker {
     }
 
     fn select(&mut self, step: isize, cx: &mut Context<Self>) {
-        let Kind::Files { matches, .. } = &self.kind else {
+        let (Kind::Files { matches, .. } | Kind::Choices { matches, .. }) = &self.kind else {
             return;
         };
         if matches.is_empty() {
@@ -146,6 +162,11 @@ impl Picker {
                 Some((line, column)) => cx.emit(PickerEvent::GoTo { line, column }),
                 None => cx.emit(PickerEvent::Dismissed),
             },
+            Kind::Choices { matches, .. } => {
+                if let Some(index) = matches.get(self.selected) {
+                    cx.emit(PickerEvent::Chosen(*index));
+                }
+            }
             Kind::Name { current, .. } => {
                 let name = self.input.read(cx).text().trim().to_string();
                 if name.is_empty() || name == *current {
@@ -155,6 +176,26 @@ impl Picker {
                 }
             }
         }
+    }
+
+    fn render_choice(&self, row: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let Kind::Choices { items, matches } = &self.kind else {
+            return div().id(row);
+        };
+        div()
+            .id(row)
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .flex()
+            .items_center()
+            .px_3()
+            .cursor_pointer()
+            .when(row == self.selected, |this| this.bg(rgb(SELECTED)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.selected = row;
+                this.confirm(cx);
+            }))
+            .child(div().truncate().child(items[matches[row]].clone()))
     }
 
     fn render_file(&self, row: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -222,7 +263,7 @@ fn match_files(files: &[PathBuf], query: &str) -> Vec<usize> {
     let mut scored: Vec<(i32, usize)> = files
         .iter()
         .enumerate()
-        .filter_map(|(index, path)| Some((score(&query, path)?, index)))
+        .filter_map(|(index, path)| Some((score(&query, &path.to_string_lossy())?, index)))
         .collect();
     // Best score first; among equals the shorter path, then the listed order.
     scored.sort_by_key(|(score, index)| {
@@ -232,17 +273,36 @@ fn match_files(files: &[PathBuf], query: &str) -> Vec<usize> {
     scored.into_iter().map(|(_, index)| index).collect()
 }
 
+/// The items that match `query`, best first, as indices into `items`. With
+/// no query they come in the order given, which is theirs to mean something.
+fn match_items(items: &[String], query: &str) -> Vec<usize> {
+    let query: Vec<char> = query
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if query.is_empty() {
+        return (0..items.len()).collect();
+    }
+    let mut scored: Vec<(i32, usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| Some((score(&query, item)?, index)))
+        .collect();
+    scored.sort_by_key(|(score, index)| (std::cmp::Reverse(*score), *index));
+    scored.into_iter().map(|(_, index)| index).collect()
+}
+
 /// How well `path` matches the lowercase `query`, or `None` if the letters of
 /// the query do not all appear in the path in order. Letters score more when
 /// they follow each other, start a word, or sit in the file name.
-fn score(query: &[char], path: &Path) -> Option<i32> {
+fn score(query: &[char], text: &str) -> Option<i32> {
     const START_OF_WORD: i32 = 8;
     const IN_FILE_NAME: i32 = 3;
     const CONSECUTIVE: i32 = 6;
     const GAP: i32 = 1;
     const NONE: i32 = i32::MIN / 2;
 
-    let text = path.to_string_lossy();
     let original: Vec<char> = text.chars().collect();
     let lower: Vec<char> = original
         .iter()
@@ -311,6 +371,25 @@ impl Render for Picker {
                     rows,
                     cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
                         range.map(|row| this.render_file(row, cx)).collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(self.scroll.clone())
+                .h(px(ROW_HEIGHT * rows.min(MAX_VISIBLE_ROWS) as f32))
+                .into_any_element()
+            }
+            Kind::Choices { matches, .. } if matches.is_empty() => div()
+                .px_3()
+                .py_2()
+                .text_color(rgb(DIM))
+                .child("Nothing matches")
+                .into_any_element(),
+            Kind::Choices { matches, .. } => {
+                let rows = matches.len();
+                uniform_list(
+                    "picker-choices",
+                    rows,
+                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                        range.map(|row| this.render_choice(row, cx)).collect::<Vec<_>>()
                     }),
                 )
                 .track_scroll(self.scroll.clone())
@@ -443,6 +522,7 @@ mod tests {
                     PickerEvent::OpenFile(path) => path.display().to_string(),
                     PickerEvent::GoTo { line, column } => format!("{line}:{column}"),
                     PickerEvent::Named(name) => format!("named {name}"),
+                    PickerEvent::Chosen(index) => format!("chose {index}"),
                 });
             })
             .detach();
@@ -466,6 +546,25 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(*events.borrow(), ["b/three.rs"]);
+
+        // A list of choices narrows the same way, and answers with the
+        // place of the choice in the list as it was given.
+        let picker = cx.new(|cx| Picker::choices(vec!["Add import".into(), "Remove unused".into(), "Inline".into()], "Do…", cx));
+        cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(&picker, move |_, event, _| {
+                if let PickerEvent::Chosen(index) = event {
+                    events.borrow_mut().push(format!("chose {index}"));
+                }
+            })
+            .detach();
+        });
+        picker.update(cx, |picker, cx| {
+            picker.set_query("un".into(), cx);
+            picker.confirm(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(events.borrow().last().map(String::as_str), Some("chose 1"));
 
         let picker = cx.new(|cx| Picker::line(100, cx));
         picker.update(cx, |picker, cx| {

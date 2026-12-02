@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,8 +24,9 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::channel::oneshot;
 use gpui::{
-    App, ClickEvent, ClipboardItem, Context, Entity, Focusable, HighlightStyle, ScrollHandle,
-    SharedString, StyledText, Task, WeakEntity, Window, div, prelude::*, px, rgb, rgba,
+    App, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, Focusable, FontWeight,
+    HighlightStyle, ScrollHandle, SharedString, StyledText, Task, WeakEntity, Window, div,
+    prelude::*, px, rgb, rgba,
 };
 use serde_json::{Value, json};
 
@@ -57,6 +58,9 @@ const MAX_ATTACHED_BYTES: usize = 300_000;
 const MAX_REQUESTS_PER_TURN: usize = 20;
 /// Diff lines shown on one edit card before the rest is summarized.
 const MAX_DIFF_LINES: usize = 80;
+/// A saved chat larger than this is not written: it would mostly be copies
+/// of files, and slow every turn down.
+const MAX_SAVED_CHAT_BYTES: usize = 30 * 1024 * 1024;
 /// A command the model runs is stopped after this long.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 /// Lines of a command's output shown on its card; the model gets all of it.
@@ -158,6 +162,63 @@ enum Entry {
     Command(CommandCard),
 }
 
+impl Entry {
+    /// The entry as it is written down between launches.
+    fn save(&self) -> Value {
+        match self {
+            Entry::User(text) => json!({"kind": "user", "text": text}),
+            Entry::Assistant(text) => json!({"kind": "assistant", "text": text}),
+            Entry::Notice { text, is_error } => json!({"kind": "notice", "text": text, "is_error": is_error}),
+            Entry::Edit(card) => json!({
+                "kind": "edit",
+                "title": card.title,
+                "old_text": card.old_text,
+                "new_text": card.new_text,
+                "undone": card.state == EditState::Undone,
+            }),
+            Entry::Command(card) => {
+                let (status, output) = match &card.state {
+                    CommandState::Finished { status, output } => (status.as_str(), output.as_str()),
+                    CommandState::Refused => ("Not allowed", ""),
+                    _ => ("Stopped", ""),
+                };
+                json!({"kind": "command", "command": card.command, "status": status, "output": output})
+            }
+        }
+    }
+
+    /// An entry read back. Cards come back as a record of what happened:
+    /// the tabs and commands they acted on are gone.
+    fn restore(saved: &Value) -> Option<Entry> {
+        let text = |key: &str| saved[key].as_str().unwrap_or_default().to_string();
+        Some(match saved["kind"].as_str()? {
+            "user" => Entry::User(text("text")),
+            "assistant" => Entry::Assistant(text("text")),
+            "notice" => Entry::Notice {
+                text: text("text"),
+                is_error: saved["is_error"].as_bool().unwrap_or(false),
+            },
+            "edit" => Entry::Edit(EditCard {
+                editor: WeakEntity::new_invalid(),
+                title: text("title"),
+                diff: diff_lines(&text("old_text"), &text("new_text")),
+                old_text: text("old_text"),
+                new_text: text("new_text"),
+                highlight: 0,
+                state: if saved["undone"] == true { EditState::Undone } else { EditState::Kept },
+            }),
+            "command" => Entry::Command(CommandCard {
+                command: text("command"),
+                state: CommandState::Finished {
+                    output: text("output"),
+                    status: text("status"),
+                },
+            }),
+            _ => return None,
+        })
+    }
+}
+
 #[derive(PartialEq)]
 enum Progress {
     Waiting,
@@ -180,6 +241,11 @@ struct Pending {
     requests: usize,
     /// Dropping the task cancels the request.
     _request: Task<()>,
+}
+
+pub enum AiPanelEvent {
+    /// The user wants to pick a file to send along with the next message.
+    PickFile,
 }
 
 pub struct AiPanel {
@@ -205,7 +271,16 @@ pub struct AiPanel {
     remove_key: Box<dyn Fn() -> Result<(), String>>,
     scroll: ScrollHandle,
     code_colors: RefCell<CodeColors>,
+    /// Files to send along with the next message, besides the one on screen.
+    attachments: Vec<PathBuf>,
+    /// Where chats are kept between launches, one file per folder. `None`
+    /// keeps nothing.
+    chats_dir: Option<PathBuf>,
+    /// The folder whose chat is the one on screen.
+    chat_root: Option<PathBuf>,
 }
+
+impl EventEmitter<AiPanelEvent> for AiPanel {}
 
 impl AiPanel {
     pub fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
@@ -223,7 +298,15 @@ impl AiPanel {
             _ => {}
         })
         .detach();
-        Self {
+        // Another folder has another conversation.
+        cx.observe(&project, |this, _, cx| this.follow_folder(cx)).detach();
+        // Tests keep their chats to themselves unless they ask otherwise.
+        let chats_dir = if cfg!(test) {
+            None
+        } else {
+            crate::session::default_file().map(|session| session.with_file_name("chats"))
+        };
+        let mut panel = Self {
             project,
             input,
             history: Vec::new(),
@@ -238,11 +321,103 @@ impl AiPanel {
             remove_key: Box::new(crate::keychain::remove_api_key),
             scroll: ScrollHandle::new(),
             code_colors: RefCell::default(),
+            attachments: Vec::new(),
+            chats_dir,
+            chat_root: None,
+        };
+        panel.follow_folder(cx);
+        panel
+    }
+
+    #[cfg(test)]
+    pub fn connect_with(&mut self, connect: impl Fn() -> Option<Client> + 'static) {
+        self.connect = Box::new(connect);
+    }
+
+    /// Adds a file to what the next message takes along.
+    pub fn attach(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !self.attachments.contains(&path) {
+            self.attachments.push(path);
+        }
+        cx.notify();
+    }
+
+    /// The file a folder's chat is kept in.
+    fn chat_file(&self, folder: &Path) -> Option<PathBuf> {
+        // FNV-1a over the path: the same name for the same folder on every run.
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in folder.as_os_str().as_encoded_bytes() {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+        }
+        Some(self.chats_dir.as_ref()?.join(format!("{hash:016x}.json")))
+    }
+
+    /// Switches to the chat of the open folder when the folder changes.
+    fn follow_folder(&mut self, cx: &mut Context<Self>) {
+        let folder = self.project.read(cx).root().map(Path::to_path_buf);
+        if folder == self.chat_root {
+            return;
+        }
+        self.chat_root = folder.clone();
+        self.pending = None;
+        self.history.clear();
+        self.entries.clear();
+        self.known.clear();
+        self.attachments.clear();
+        let saved = folder
+            .and_then(|folder| self.chat_file(&folder))
+            .and_then(|file| std::fs::read_to_string(file).ok())
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        if let Some(saved) = saved {
+            self.entries = saved["entries"].as_array().into_iter().flatten().filter_map(Entry::restore).collect();
+            // The conversation itself can only go on with the model that held it.
+            if saved["model"].as_str() == Some(ai::model().as_str()) {
+                self.history = saved["history"].as_array().cloned().unwrap_or_default();
+            } else if !self.entries.is_empty() {
+                self.notice("This chat was with another model, so the assistant starts afresh from here.", false);
+            }
+            self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    /// Writes the chat down for the next launch. Failing to is not worth
+    /// interrupting anyone for.
+    fn save_chat(&self) {
+        let Some(file) = self.chat_root.as_ref().and_then(|folder| self.chat_file(folder)) else {
+            return;
+        };
+        if self.entries.is_empty() {
+            std::fs::remove_file(file).ok();
+            return;
+        }
+        let saved = json!({
+            "model": ai::model(),
+            "history": self.history,
+            "entries": self.entries.iter().map(Entry::save).collect::<Vec<_>>(),
+        })
+        .to_string();
+        if saved.len() <= MAX_SAVED_CHAT_BYTES {
+            if let Some(folder) = file.parent() {
+                std::fs::create_dir_all(folder).ok();
+            }
+            std::fs::write(file, saved).ok();
         }
     }
 
     pub fn focus_input(&self, window: &mut Window, cx: &App) {
         window.focus(&self.input.focus_handle(cx));
+    }
+
+    /// Sends `question` as if the user had typed it.
+    pub fn ask(&mut self, question: &str, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            self.notice("The assistant is still busy with the last request.", false);
+            cx.notify();
+            return;
+        }
+        self.input.update(cx, |input, cx| input.set_text(question, cx));
+        self.submit(cx);
     }
 
     pub fn is_input_focused(&self, window: &Window, cx: &App) -> bool {
@@ -292,11 +467,42 @@ impl AiPanel {
                 notes: Vec::new(),
             },
         };
+        // Files picked to go along come before the question, each as it is
+        // in its tab if it has one, and only if the model has not seen it so.
+        let mut attached = Vec::new();
+        for path in &self.attachments {
+            let name = project.display_path(path);
+            let text = match project.tab_for_path(path, cx) {
+                Some(tab) => Ok(project.tabs()[tab].read(cx).text()),
+                None => tools::read_from_disk(path, &name),
+            };
+            match text {
+                Ok(text) if text.len() <= MAX_ATTACHED_BYTES => {
+                    let version = fingerprint(&name, &text);
+                    if known.insert(name.clone(), version) != Some(version) {
+                        let block = format!("<file path=\"{name}\">\n{text}\n</file>");
+                        let before_question = content.blocks.len() - 1;
+                        content.blocks.insert(before_question, json!({"type": "text", "text": block}));
+                    }
+                    attached.push(name);
+                }
+                Ok(text) => content.notes.push(format!(
+                    "{name} is {} KB, over the {} KB limit, so it was not attached.",
+                    text.len() / 1000,
+                    MAX_ATTACHED_BYTES / 1000
+                )),
+                Err(reason) => content.notes.push(reason),
+            }
+        }
+        if !attached.is_empty() {
+            content.notes.insert(0, format!("Attached {}", attached.join(", ")));
+        }
         if let Some(workspace) = workspace_note(project, cx) {
             content
                 .blocks
                 .insert(0, json!({"type": "text", "text": workspace}));
         }
+        self.attachments.clear();
 
         self.entries.push(Entry::User(question));
         for note in content.notes {
@@ -390,6 +596,10 @@ impl AiPanel {
             }
             StreamEvent::Done(response) => self.finish(response, cx),
             StreamEvent::Failed(message) => self.fail(&message),
+        }
+        // A turn that has ended, either way, is worth writing down.
+        if self.pending.is_none() {
+            self.save_chat();
         }
         self.scroll.scroll_to_bottom();
         cx.notify();
@@ -907,6 +1117,7 @@ impl AiPanel {
     fn stop(&mut self, cx: &mut Context<Self>) {
         if self.pending.is_some() {
             self.fail("Stopped.");
+            self.save_chat();
             cx.notify();
         }
     }
@@ -919,6 +1130,7 @@ impl AiPanel {
         for editor in self.project.read(cx).tabs().to_vec() {
             editor.update(cx, |editor, cx| editor.clear_highlights(cx));
         }
+        self.save_chat();
         cx.notify();
     }
 
@@ -951,7 +1163,7 @@ impl AiPanel {
                     .gap_2()
                     .children(segments(text).into_iter().enumerate().map(|(block, segment)| {
                         let Some(fence) = segment.fence else {
-                            return div().child(segment.text);
+                            return div().child(render_prose(&segment.text));
                         };
                         let code = segment.text.clone();
                         div()
@@ -1274,6 +1486,85 @@ fn user_content(
     }
 }
 
+/// How a stretch of prose is set off from the text around it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mark {
+    Bold,
+    Code,
+}
+
+/// Reads the light formatting models put into prose all the same: `**bold**`
+/// and `` `code` `` within a line, `#` headings and `-` lists at its start.
+/// Returns the text without the marks and where each marked stretch is.
+fn inline_marks(text: &str) -> (String, Vec<(Range<usize>, Mark)>) {
+    let mut plain = String::with_capacity(text.len());
+    let mut marks = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        if number > 0 {
+            plain.push('\n');
+        }
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let mut rest = line.trim_start();
+        plain.push_str(indent);
+        let line_start = plain.len();
+        let heading = rest.trim_start_matches('#');
+        let is_heading = heading.len() < rest.len() && heading.starts_with(' ');
+        if is_heading {
+            rest = heading.trim_start();
+        } else if let Some(item) = rest.strip_prefix("- ").or(rest.strip_prefix("* ")) {
+            plain.push_str("• ");
+            rest = item;
+        }
+        while !rest.is_empty() {
+            // The nearest opening mark, and where the stretch it opens ends.
+            let code = rest.find('`').and_then(|open| {
+                let close = rest[open + 1..].find('`')?;
+                Some((open, 1, close, Mark::Code))
+            });
+            let bold = rest.find("**").and_then(|open| {
+                let close = rest[open + 2..].find("**")?;
+                Some((open, 2, close, Mark::Bold))
+            });
+            let Some((open, width, len, mark)) = [code, bold].into_iter().flatten().min_by_key(|found| found.0) else {
+                break;
+            };
+            plain.push_str(&rest[..open]);
+            let inner = &rest[open + width..open + width + len];
+            if !inner.is_empty() {
+                marks.push((plain.len()..plain.len() + inner.len(), mark));
+            }
+            plain.push_str(inner);
+            rest = &rest[open + width + len + width..];
+        }
+        plain.push_str(rest);
+        if is_heading && plain.len() > line_start {
+            // A heading is bold from end to end, whatever is inside it.
+            marks.retain(|(range, _)| range.start < line_start);
+            marks.push((line_start..plain.len(), Mark::Bold));
+        }
+    }
+    (plain, marks)
+}
+
+/// Prose of an answer, with its light formatting shown rather than spelled out.
+fn render_prose(text: &str) -> StyledText {
+    let (plain, marks) = inline_marks(text);
+    let highlights = marks.into_iter().map(|(range, mark)| {
+        let style = match mark {
+            Mark::Bold => HighlightStyle {
+                font_weight: Some(FontWeight::BOLD),
+                ..Default::default()
+            },
+            Mark::Code => HighlightStyle {
+                color: Some(rgb(0xe5c07b).into()),
+                ..Default::default()
+            },
+        };
+        (range, style)
+    });
+    StyledText::new(plain).with_highlights(highlights.collect::<Vec<_>>())
+}
+
 #[derive(Debug, PartialEq)]
 struct Segment {
     /// For a code block, the language its fence names, empty if it names
@@ -1367,6 +1658,7 @@ impl Render for AiPanel {
             }
             .into()
         });
+        let has_folder = self.project.read(cx).root().is_some();
         let entries: Vec<gpui::Div> = self
             .entries
             .iter()
@@ -1454,6 +1746,39 @@ impl Render for AiPanel {
                                 .child(link("stop", "Stop").on_click(
                                     cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx)),
                                 )),
+                        )
+                    })
+                    .when(has_folder || !self.attachments.is_empty(), |this| {
+                        let chips = self.attachments.iter().enumerate().map(|(index, path)| {
+                            let name = self.project.read(cx).display_path(path);
+                            div()
+                                .id(("attachment", index))
+                                .flex_none()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(rgb(USER_BUBBLE))
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(rgb(ERROR)))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    if index < this.attachments.len() {
+                                        this.attachments.remove(index);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(format!("{name} ×"))
+                        });
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(11.))
+                                .text_color(rgb(DIM))
+                                .children(chips)
+                                .child(link("attach-file", "Attach file…").on_click(cx.listener(
+                                    |_, _: &ClickEvent, _, cx| cx.emit(AiPanelEvent::PickFile),
+                                ))),
                         )
                     })
                     .when(self.asking_for_key, |this| {
@@ -1915,6 +2240,97 @@ mod tests {
                 .collect();
             assert_eq!(states, ["The command succeeded.", "refused"]);
         });
+    }
+
+    #[test]
+    fn light_formatting_in_prose_is_shown_not_spelled_out() {
+        let (plain, marks) = inline_marks("Use `cargo test` to **check** it.");
+        assert_eq!(plain, "Use cargo test to check it.");
+        assert_eq!(marks, [(4..14, Mark::Code), (18..23, Mark::Bold)]);
+        // Stars inside code are code, and a mark left open is just text.
+        assert_eq!(inline_marks("`a ** b` and **open"), ("a ** b and **open".to_string(), vec![(0..6, Mark::Code)]));
+        assert_eq!(inline_marks("2 * 3 * 4").0, "2 * 3 * 4");
+
+        let (plain, marks) = inline_marks("## Steps\n- first\n  * second `x`\nplain");
+        assert_eq!(plain, "Steps\n• first\n  • second x\nplain");
+        assert_eq!(marks, [(0..5, Mark::Bold), (29..30, Mark::Code)]);
+        assert_eq!(inline_marks("#hashtag and C#"), ("#hashtag and C#".to_string(), Vec::new()));
+        assert_eq!(inline_marks(""), (String::new(), Vec::new()));
+    }
+
+    #[gpui::test]
+    fn a_chat_is_kept_with_its_folder_and_files_can_be_sent_along(cx: &mut TestAppContext) {
+        use crate::project::testing::TempProject;
+        let folder = TempProject::new(&[("a.rs", "fn a() {}\n"), ("b.rs", "fn b() {}\n")]);
+        let state = TempProject::new(&[]);
+        let (url, server) = serve(vec![
+            tool_call("t1", tools::EDIT_FILE, json!({"old_text": "fn a() {}", "new_text": "fn a() { b() }"})),
+            answer("Now **a** calls `b`."),
+        ]);
+        let project = cx.new(|_| Project::new());
+        project.update(cx, |project, cx| {
+            project.set_root(&folder.root, cx).unwrap();
+            project.open(&folder.path("a.rs"), cx).unwrap();
+        });
+        cx.run_until_parked();
+        let open_panel = |cx: &mut TestAppContext| {
+            let (project, chats, url) = (project.clone(), state.path("chats"), url.clone());
+            cx.new(|cx| {
+                let mut panel = AiPanel::new(project, cx);
+                panel.connect_with(move || Some(test_client(url.clone())));
+                panel.chats_dir = Some(chats);
+                // The folder was there before the place to keep chats was.
+                panel.chat_root = None;
+                panel.follow_folder(cx);
+                panel
+            })
+        };
+
+        let panel = open_panel(cx);
+        panel.update(cx, |panel, cx| {
+            panel.attach(folder.path("b.rs"), cx);
+            panel.attach(folder.path("b.rs"), cx);
+            assert_eq!(panel.attachments.len(), 1);
+        });
+        ask(&panel, "Call b from a", cx);
+        let requests = bodies(server);
+        // The picked file went along, after the one on screen.
+        let texts: Vec<&str> = requests[0]["messages"][0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| block["text"].as_str().unwrap())
+            .collect();
+        assert!(texts[1].starts_with("<file path=\"a.rs\">"));
+        assert_eq!(texts[2], "<file path=\"b.rs\">\nfn b() {}\n\n</file>");
+        assert_eq!(texts[3], "Call b from a");
+        panel.read_with(cx, |panel, _| assert!(panel.attachments.is_empty()));
+
+        // Another launch finds the chat again: what was said, and the cards
+        // as a record of what was done.
+        let kinds = |panel: &Entity<AiPanel>, cx: &mut TestAppContext| -> Vec<&'static str> {
+            panel.read_with(cx, |panel, _| {
+                let kind = |entry: &Entry| match entry {
+                    Entry::User(_) => "user",
+                    Entry::Assistant(_) => "assistant",
+                    Entry::Notice { .. } => "notice",
+                    Entry::Edit(_) => "edit",
+                    Entry::Command(_) => "command",
+                };
+                panel.entries.iter().map(kind).collect()
+            })
+        };
+        let before = kinds(&panel, cx);
+        assert!(before.contains(&"edit") && before.contains(&"user"));
+        let again = open_panel(cx);
+        assert_eq!(kinds(&again, cx), before);
+        again.update(cx, |again, cx| {
+            assert_eq!(again.history.len(), 4);
+            assert!(again.known.is_empty());
+            // A fresh chat is not kept around once it is cleared.
+            again.new_chat(cx);
+        });
+        assert!(kinds(&open_panel(cx), cx).is_empty());
     }
 
     #[test]

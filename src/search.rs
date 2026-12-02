@@ -218,7 +218,7 @@ fn read_text(path: &Path) -> Option<String> {
 
 /// Turns match offsets into what is shown for them: the one-based line and
 /// column, the line's text and the match's place in it. `ranges` are sorted.
-fn line_matches(text: &str, ranges: &[Range<usize>]) -> Vec<(usize, usize, String, Range<usize>)> {
+pub fn line_matches(text: &str, ranges: &[Range<usize>]) -> Vec<(usize, usize, String, Range<usize>)> {
     let mut shown = Vec::with_capacity(ranges.len());
     let mut line = 1;
     let mut line_start = 0;

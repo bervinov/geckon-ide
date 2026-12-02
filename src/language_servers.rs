@@ -19,12 +19,20 @@ use serde_json::{Value, json};
 use crate::editor::{Completion, Diagnostic, Editor, EditorEvent, Severity};
 use crate::lsp::{self, Connection, Encoding, Process, ServerKind};
 use crate::project::{Project, ProjectEvent};
+use crate::search::{FileMatch, FileMatches};
 
 /// Edits are sent to the server once typing has paused this long, so that a
 /// burst of keystrokes costs one message.
 const SYNC_DELAY: Duration = Duration::from_millis(200);
 /// More completions than this are not taken from one answer.
 const MAX_COMPLETIONS: usize = 1000;
+/// How often a question is asked again when the server says its answer was
+/// overtaken by events, and how long to wait in between.
+const RETRIES: usize = 4;
+const RETRY_DELAY: Duration = Duration::from_millis(250);
+/// The error a server gives for a request whose answer went stale while it
+/// was being worked out, typically because the server was still loading.
+const CONTENT_MODIFIED: i64 = -32801;
 
 /// Starts a server of a kind in a folder. The real one launches a process;
 /// tests hand out a connection to a fake.
@@ -62,6 +70,33 @@ impl Server {
         self.outgoing.send(message).ok();
         answered
     }
+
+    /// Sends a request and waits for its answer, asking again while the
+    /// server says the answer went stale. A server gives that answer to
+    /// whatever was in flight when the text changed or while it is still
+    /// loading the project; the question itself was fine. `None` if the
+    /// server has gone.
+    fn ask(
+        self: &Rc<Self>,
+        executor: gpui::BackgroundExecutor,
+        method: &'static str,
+        params: Value,
+    ) -> impl Future<Output = Option<Value>> + use<> {
+        // The first try goes out now, in order with whatever is sent next.
+        let first = self.request(method, params.clone());
+        let server = self.clone();
+        async move {
+            let mut answer = first.await.ok()?;
+            for _ in 0..RETRIES {
+                if answer["error"]["code"].as_i64() != Some(CONTENT_MODIFIED) {
+                    break;
+                }
+                executor.timer(RETRY_DELAY).await;
+                answer = server.request(method, params.clone()).await.ok()?;
+            }
+            Some(answer)
+        }
+    }
 }
 
 /// An open file as its server knows it.
@@ -81,6 +116,9 @@ struct Document {
     flush: Option<Task<()>>,
     /// The completion request in flight; a newer one replaces it.
     completion: Option<Task<()>>,
+    /// The problems as the server reported them. It wants them back when
+    /// asked how to fix them.
+    reported: Vec<Value>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -251,6 +289,7 @@ impl LanguageServers {
                 was_dirty: false,
                 flush: None,
                 completion: None,
+                reported: Vec::new(),
                 _subscriptions: subscriptions,
             },
         );
@@ -511,11 +550,12 @@ impl LanguageServers {
         };
         let Some(document) = self
             .documents
-            .values()
+            .values_mut()
             .find(|document| document.kind.name == name && document.path == path)
         else {
             return;
         };
+        document.reported = params["diagnostics"].as_array().cloned().unwrap_or_default();
         let Some(editor) = document.editor.upgrade() else {
             return;
         };
@@ -556,13 +596,14 @@ impl LanguageServers {
             let cursor = editor.selected_range().end;
             (editor.completion_anchor(), encoding.position(editor.buffer(), cursor))
         };
-        let answer = server.request(
+        let answer = server.ask(
+            cx.background_executor().clone(),
             "textDocument/completion",
             json!({"textDocument": {"uri": document.uri}, "position": position}),
         );
         let editor = editor.downgrade();
         document.completion = Some(cx.spawn(async move |_, cx| {
-            let Ok(answer) = answer.await else {
+            let Some(answer) = answer.await else {
                 return;
             };
             let items = completions(&answer["result"]);
@@ -589,13 +630,14 @@ impl LanguageServers {
             let cursor = editor.selected_range().end;
             (cursor, encoding.position(editor.buffer(), cursor))
         };
-        let answer = server.request(
+        let answer = server.ask(
+            cx.background_executor().clone(),
             "textDocument/definition",
             json!({"textDocument": {"uri": document.uri}, "position": position}),
         );
         let from = (document.path.clone(), cursor);
         cx.spawn(async move |this, cx| {
-            let Ok(answer) = answer.await else {
+            let Some(answer) = answer.await else {
                 return;
             };
             // One location, a list of them, or a list of links to them.
@@ -637,13 +679,14 @@ impl LanguageServers {
             return;
         };
         let position = encoding.position(editor.read(cx).buffer(), offset);
-        let answer = server.request(
+        let answer = server.ask(
+            cx.background_executor().clone(),
             "textDocument/hover",
             json!({"textDocument": {"uri": document.uri}, "position": position}),
         );
         let editor = editor.downgrade();
         cx.spawn(async move |_, cx| {
-            let Ok(answer) = answer.await else {
+            let Some(answer) = answer.await else {
                 return;
             };
             let text = lsp::hover_text(&answer["result"]["contents"]);
@@ -679,9 +722,9 @@ impl LanguageServers {
             cx.spawn(async move |_, cx| apply(&editor, &item, cx)).detach();
             return;
         }
-        let answer = server.request("completionItem/resolve", item.clone());
+        let answer = server.ask(cx.background_executor().clone(), "completionItem/resolve", item.clone());
         cx.spawn(async move |_, cx| {
-            if let Ok(answer) = answer.await {
+            if let Some(answer) = answer.await {
                 apply(&editor, &answer["result"], cx);
             }
         })
@@ -699,7 +742,8 @@ impl LanguageServers {
         if server.capabilities.borrow()["documentFormattingProvider"].is_null() {
             return Task::ready(());
         }
-        let answer = server.request(
+        let answer = server.ask(
+            cx.background_executor().clone(),
             "textDocument/formatting",
             json!({
                 "textDocument": {"uri": document.uri},
@@ -709,7 +753,7 @@ impl LanguageServers {
         let version = editor.read(cx).buffer().version();
         let editor = editor.downgrade();
         cx.spawn(async move |_, cx| {
-            let Ok(answer) = answer.await else {
+            let Some(answer) = answer.await else {
                 return;
             };
             editor
@@ -753,35 +797,177 @@ impl LanguageServers {
             let editor = editor.read(cx);
             encoding.position(editor.buffer(), editor.selected_range().end)
         };
-        let answer = server.request(
+        let answer = server.ask(
+            cx.background_executor().clone(),
             "textDocument/rename",
             json!({"textDocument": {"uri": document.uri}, "position": position, "newName": new_name}),
         );
         let origin = document.path.clone();
         cx.spawn(async move |this, cx| {
-            let answer = answer.await.map_err(|_| "The language server stopped.".to_string())?;
+            let answer = answer.await.ok_or_else(|| "The language server stopped.".to_string())?;
             if let Some(message) = answer["error"]["message"].as_str() {
                 return Err(message.to_string());
             }
-            let files = lsp::workspace_edits(&answer["result"]);
-            this.update(cx, |this, cx| {
-                let mut changed = 0;
-                for (path, edits) in &files {
-                    let opened = this.project.update(cx, |project, cx| project.open(path, cx));
-                    let Ok(target) = opened else {
-                        continue;
-                    };
-                    target.update(cx, |target, cx| {
-                        let edits = lsp::text_edits(encoding, target.buffer(), edits);
-                        target.apply_edits(edits, cx);
-                    });
-                    changed += 1;
-                }
-                // Back to the file the rename was asked in.
-                this.project.update(cx, |project, cx| project.open(&origin, cx)).ok();
-                changed
+            this.update(cx, |this, cx| this.apply_workspace_edit(&answer["result"], encoding, &origin, cx))
+                .map_err(|_| "The window was closed.".to_string())
+        })
+    }
+
+    /// Applies edits a server asked for, in however many files. The files
+    /// are opened in tabs with the edits in them, unsaved, and the tab on
+    /// `origin` is shown again afterwards. Returns how many files changed.
+    fn apply_workspace_edit(
+        &mut self,
+        edit: &Value,
+        encoding: Encoding,
+        origin: &Path,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let mut changed = 0;
+        for (path, edits) in lsp::workspace_edits(edit) {
+            let opened = self.project.update(cx, |project, cx| project.open(&path, cx));
+            let Ok(target) = opened else {
+                continue;
+            };
+            target.update(cx, |target, cx| {
+                let edits = lsp::text_edits(encoding, target.buffer(), &edits);
+                target.apply_edits(edits, cx);
+            });
+            changed += 1;
+        }
+        self.project.update(cx, |project, cx| project.open(origin, cx)).ok();
+        changed
+    }
+
+    /// Asks the server what can be done at the cursor, or with the selection:
+    /// fixes for the problems there, and rewrites it knows.
+    pub fn code_actions(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) -> Task<Vec<CodeAction>> {
+        let id = editor.entity_id();
+        self.flush(id, cx);
+        let (Some((server, encoding)), Some(document)) = (self.ready_server(id), self.documents.get(&id)) else {
+            return Task::ready(Vec::new());
+        };
+        let (range, line) = {
+            let editor = editor.read(cx);
+            let (buffer, selection) = (editor.buffer(), editor.selected_range());
+            let range = json!({
+                "start": encoding.position(buffer, selection.start),
+                "end": encoding.position(buffer, selection.end),
+            });
+            (range, buffer.offset_to_position(selection.end).line as u64)
+        };
+        // The server ties its fixes to the problems it reported on the line.
+        let on_line: Vec<&Value> = document
+            .reported
+            .iter()
+            .filter(|problem| {
+                let range = &problem["range"];
+                range["start"]["line"].as_u64() <= Some(line) && Some(line) <= range["end"]["line"].as_u64()
             })
-            .map_err(|_| "The window was closed.".to_string())
+            .collect();
+        let answer = server.ask(
+            cx.background_executor().clone(),
+            "textDocument/codeAction",
+            json!({
+                "textDocument": {"uri": document.uri},
+                "range": range,
+                "context": {"diagnostics": on_line},
+            }),
+        );
+        let origin = document.path.clone();
+        cx.spawn(async move |_, _| {
+            let Some(answer) = answer.await else {
+                return Vec::new();
+            };
+            answer["result"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                // Only actions that say what to change can be applied here.
+                .filter(|action| action["edit"].is_object() && action["disabled"].is_null())
+                .filter_map(|action| {
+                    Some(CodeAction {
+                        title: action["title"].as_str()?.to_string(),
+                        edit: action["edit"].clone(),
+                        encoding,
+                        origin: origin.clone(),
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// Carries out an action the server offered. Returns how many files changed.
+    pub fn apply_code_action(&mut self, action: &CodeAction, cx: &mut Context<Self>) -> usize {
+        self.apply_workspace_edit(&action.edit, action.encoding, &action.origin, cx)
+    }
+
+    /// Asks the server where the name at the cursor is used. The answer is
+    /// one match per use, with the line it is on, and the name itself.
+    pub fn references(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) -> Task<Option<(String, FileMatches)>> {
+        let id = editor.entity_id();
+        self.flush(id, cx);
+        let (Some((server, encoding)), Some(document)) = (self.ready_server(id), self.documents.get(&id)) else {
+            return Task::ready(None);
+        };
+        let (position, name) = {
+            let editor = editor.read(cx);
+            let (buffer, cursor) = (editor.buffer(), editor.selected_range().end);
+            (encoding.position(buffer, cursor), buffer.slice(buffer.word_range(cursor)))
+        };
+        let answer = server.ask(
+            cx.background_executor().clone(),
+            "textDocument/references",
+            json!({
+                "textDocument": {"uri": document.uri},
+                "position": position,
+                "context": {"includeDeclaration": true},
+            }),
+        );
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await?;
+            // The uses, file by file, in the order the server gave the files.
+            let mut files: Vec<(PathBuf, Vec<Value>)> = Vec::new();
+            for location in answer["result"].as_array()? {
+                let Some(path) = location["uri"].as_str().and_then(lsp::uri_to_path) else {
+                    continue;
+                };
+                match files.iter_mut().find(|(file, _)| *file == path) {
+                    Some((_, ranges)) => ranges.push(location["range"].clone()),
+                    None => files.push((path, vec![location["range"].clone()])),
+                }
+            }
+            let found = this
+                .update(cx, |this, cx| {
+                    let project = this.project.read(cx);
+                    let mut found = FileMatches::default();
+                    for (path, ranges) in files {
+                        // A file open in a tab is read as it is there.
+                        let open = project.tab_for_path(&path, cx).map(|tab| project.tabs()[tab].read(cx).text());
+                        let Some(text) = open.or_else(|| std::fs::read_to_string(&path).ok()) else {
+                            continue;
+                        };
+                        let buffer = crate::buffer::Buffer::from_text(&text);
+                        let mut uses: Vec<std::ops::Range<usize>> = ranges
+                            .iter()
+                            .map(|range| encoding.offset(&buffer, &range["start"])..encoding.offset(&buffer, &range["end"]))
+                            .collect();
+                        uses.sort_by_key(|range| range.start);
+                        let shown = PathBuf::from(project.display_path(&path));
+                        for (line, column, text, range) in crate::search::line_matches(&text, &uses) {
+                            found.matches.push(FileMatch {
+                                path: shown.clone(),
+                                line,
+                                column,
+                                text,
+                                range,
+                            });
+                        }
+                    }
+                    found
+                })
+                .ok()?;
+            Some((name, found))
         })
     }
 
@@ -795,6 +981,16 @@ impl LanguageServers {
             editor.update(cx, |editor, cx| editor.select_range(offset..offset, cx));
         }
     }
+}
+
+/// Something a server offers to do to the code: a fix or a rewrite.
+pub struct CodeAction {
+    pub title: String,
+    /// The edits it consists of, as the server wrote them.
+    edit: Value,
+    encoding: Encoding,
+    /// The file it was asked for in.
+    origin: PathBuf,
 }
 
 /// The completions in a server's answer, which is a list of items or an
@@ -856,6 +1052,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("timed out");
+    }
+
+    /// Waits for a task whose answer comes from the fake server's thread.
+    fn wait_for<T: 'static>(cx: &mut TestAppContext, task: Task<T>) -> T {
+        let done = std::rc::Rc::new(std::cell::RefCell::new(None));
+        cx.update(|cx| {
+            let done = done.clone();
+            cx.spawn(async move |_| {
+                *done.borrow_mut() = Some(task.await);
+            })
+            .detach();
+        });
+        wait_until(cx, |_| done.borrow().is_some());
+        done.borrow_mut().take().expect("just checked")
     }
 
     /// A project on `folder` with language servers that are fakes played by
@@ -962,6 +1172,11 @@ mod tests {
             move |mut server| {
                 initialize(&mut server);
                 server.expect("textDocument/didOpen");
+                // A server that is still loading says its answer went stale;
+                // the question comes again by itself.
+                let asked = server.expect("textDocument/completion");
+                server.send(json!({"jsonrpc": "2.0", "id": asked["id"],
+                    "error": {"code": -32801, "message": "content modified"}}));
                 let asked = server.expect("textDocument/completion");
                 // The letter just typed has reached the server before the question.
                 assert_eq!(asked["params"]["position"], json!({"line": 3, "character": 3}));
@@ -994,6 +1209,28 @@ mod tests {
                     asked["params"]["textDocument"]["uri"].as_str().unwrap(): [whole_word(5, 1)],
                     other.as_str(): [whole_word(2, 5)],
                 }}));
+                let asked = server.expect("textDocument/references");
+                assert_eq!(asked["params"]["context"]["includeDeclaration"], true);
+                let own = asked["params"]["textDocument"]["uri"].clone();
+                let name_at = |line: u64, from: u64| json!({"start": {"line": line, "character": from},
+                    "end": {"line": line, "character": from + 6}});
+                server.reply(&asked, json!([
+                    {"uri": own, "range": name_at(5, 1)},
+                    {"uri": other, "range": name_at(2, 5)},
+                ]));
+                let asked = server.expect("textDocument/codeAction");
+                server.reply(&asked, json!([
+                    {"title": "Add a comment", "kind": "quickfix", "edit": {"changes": {
+                        own.as_str().unwrap(): [{"range": {"start": {"line": 0, "character": 0},
+                            "end": {"line": 0, "character": 0}}, "newText": "// fixed\n"}],
+                    }}},
+                    // An action without edits cannot be applied by the editor.
+                    {"title": "Run the server's own command", "command": {"command": "x"}},
+                ]));
+                // Stale again, this time for the definition.
+                let asked = server.expect("textDocument/definition");
+                server.send(json!({"jsonrpc": "2.0", "id": asked["id"],
+                    "error": {"code": -32801, "message": "content modified"}}));
                 let asked = server.expect("textDocument/definition");
                 server.reply(&asked, json!([{"uri": other,
                     "range": {"start": {"line": 2, "character": 5}, "end": {"line": 2, "character": 11}}}]));
@@ -1050,9 +1287,30 @@ mod tests {
         assert_eq!(texts[1], "package a\n\nfunc assist() {}\n");
         assert_eq!(project.read_with(cx, |project, _| project.active_index()), Some(0));
 
+        // The uses of a name come back as lines to show, file by file.
+        let uses = servers.update(cx, |servers, cx| servers.references(&editor, cx));
+        cx.run_until_parked();
+        let uses = wait_for(cx, uses).expect("references");
+        assert_eq!(uses.0, "assist");
+        let lines: Vec<String> = uses
+            .1
+            .matches
+            .iter()
+            .map(|found| format!("{}:{} {}", found.path.display(), found.line, found.text))
+            .collect();
+        assert_eq!(lines, ["a.go:6 assist()", "b.go:3 func assist() {}"]);
+
+        // A fix the server offers is applied when chosen.
+        let actions = servers.update(cx, |servers, cx| servers.code_actions(&editor, cx));
+        let actions = wait_for(cx, actions);
+        let titles: Vec<&str> = actions.iter().map(|action| action.title.as_str()).collect();
+        assert_eq!(titles, ["Add a comment"]);
+        assert_eq!(servers.update(cx, |servers, cx| servers.apply_code_action(&actions[0], cx)), 1);
+        assert!(editor.read_with(cx, |editor, _| editor.text().starts_with("// fixed\n// formatted\n")));
+
         // Going to the definition shows the other file at the name.
         editor.update(cx, |editor, cx| {
-            editor.go_to(6, 3, cx);
+            editor.go_to(7, 3, cx);
             cx.emit(EditorEvent::DefinitionRequested);
         });
         wait_until(cx, |cx| project.read_with(cx, |project, _| project.active_index() == Some(1)));
@@ -1061,7 +1319,7 @@ mod tests {
         // And going back returns to where the question was asked.
         servers.update(cx, |servers, cx| servers.go_back(cx));
         assert_eq!(project.read_with(cx, |project, _| project.active_index()), Some(0));
-        assert_eq!(editor.read_with(cx, |editor, _| editor.cursor_line_and_column()), (6, 3));
+        assert_eq!(editor.read_with(cx, |editor, _| editor.cursor_line_and_column()), (7, 3));
     }
 
     #[gpui::test]
