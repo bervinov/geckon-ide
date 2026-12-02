@@ -25,7 +25,6 @@ const ACTIVE: u32 = 0x2c313a;
 const MODIFIED: u32 = 0xe5c07b;
 const ADDED: u32 = 0x98c379;
 
-const WIDTH: f32 = 240.;
 const ROW_HEIGHT: f32 = 22.;
 const INDENT: f32 = 12.;
 
@@ -154,9 +153,7 @@ impl Render for FileTree {
             .and_then(|editor| editor.read(cx).buffer().path().map(Path::to_path_buf));
 
         div()
-            .w(px(WIDTH))
-            .h_full()
-            .flex_none()
+            .size_full()
             .flex()
             .flex_col()
             .border_r_1()
@@ -198,6 +195,7 @@ impl Render for FileTree {
                             items.push(
                                 div()
                                     .id(index)
+                                    .w_full()
                                     .h(px(ROW_HEIGHT))
                                     .flex()
                                     .items_center()

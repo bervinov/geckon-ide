@@ -29,7 +29,6 @@ const MATCH: u32 = 0xe5c07b;
 const ACCENT: u32 = 0x61afef;
 const ERROR: u32 = 0xe06c75;
 
-const WIDTH: f32 = 320.;
 const ROW_HEIGHT: f32 = 22.;
 /// A query shorter than this would match nearly every line.
 const MIN_QUERY_CHARS: usize = 2;
@@ -253,7 +252,7 @@ impl SearchPanel {
     }
 
     fn render_row(&self, index: usize, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let row = div().id(index).h(px(ROW_HEIGHT)).flex().items_center().gap_2();
+        let row = div().id(index).w_full().h(px(ROW_HEIGHT)).flex().items_center().gap_2();
         match &self.rows[index] {
             Row::File(path, count) => row
                 .px_2()
@@ -295,9 +294,7 @@ impl Focusable for SearchPanel {
 impl Render for SearchPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .w(px(WIDTH))
-            .h_full()
-            .flex_none()
+            .size_full()
             .flex()
             .flex_col()
             .border_r_1()

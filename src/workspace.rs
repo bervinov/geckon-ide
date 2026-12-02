@@ -5,8 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    App, ClickEvent, Context, Entity, FocusHandle, Focusable, KeyBinding, PathPromptOptions,
-    PromptLevel, SharedString, Window, actions, div, prelude::*, px, rgb,
+    App, ClickEvent, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
+    MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, PromptLevel, SharedString, Window,
+    actions, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::ai_completion::AiCompletions;
@@ -20,7 +21,7 @@ use crate::language_servers::LanguageServers;
 use crate::picker::{Picker, PickerEvent};
 use crate::project::{Project, ProjectEvent};
 use crate::search_panel::{SearchPanel, SearchPanelEvent};
-use crate::session::Session;
+use crate::session::{Panels, Session};
 use crate::settings::{Settings, SettingsFile};
 
 const BACKGROUND: u32 = 0x1e1f22;
@@ -32,6 +33,17 @@ const HOVER: u32 = 0x26282d;
 const STATUS_BAR: u32 = 0x17181a;
 const STATUS_TEXT: u32 = 0x9da5b4;
 const STATUS_ERROR: u32 = 0xe06c75;
+const RESIZE_HANDLE: u32 = 0x61afef66;
+
+const SIDE_BAR_WIDTH: f32 = 260.;
+const AI_PANEL_WIDTH: f32 = 420.;
+/// A panel is not dragged narrower than this; dragged well past it, it folds
+/// away altogether.
+const MIN_PANEL_WIDTH: f32 = 180.;
+const FOLD_BELOW_WIDTH: f32 = 90.;
+/// What dragging a panel wider always leaves for the editor.
+const MIN_EDITOR_WIDTH: f32 = 240.;
+const STATUS_BAR_HEIGHT: f32 = 24.;
 
 actions!(
     workspace,
@@ -105,6 +117,15 @@ enum SideBar {
     Search,
 }
 
+/// One of the two panels beside the editor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Panel {
+    /// The side bar on the left.
+    SideBar,
+    /// The AI panel on the right.
+    Ai,
+}
+
 pub struct Workspace {
     /// Holds the keyboard focus while no tab is open, so shortcuts still work.
     focus_handle: FocusHandle,
@@ -113,8 +134,12 @@ pub struct Workspace {
     search_panel: Entity<SearchPanel>,
     side_bar: SideBar,
     side_bar_visible: bool,
+    side_bar_width: Pixels,
     ai_panel: Entity<AiPanel>,
     ai_panel_visible: bool,
+    ai_panel_width: Pixels,
+    /// The panel whose edge is being dragged.
+    resizing: Option<Panel>,
     find_bar: Entity<FindBar>,
     inline_edit: Entity<inline_edit::InlineEdit>,
     language_servers: Entity<LanguageServers>,
@@ -217,8 +242,11 @@ impl Workspace {
             search_panel,
             side_bar: SideBar::Files,
             side_bar_visible: true,
+            side_bar_width: px(SIDE_BAR_WIDTH),
             ai_panel,
             ai_panel_visible: true,
+            ai_panel_width: px(AI_PANEL_WIDTH),
+            resizing: None,
             find_bar,
             inline_edit,
             language_servers,
@@ -241,16 +269,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let saved = match (&path, &session_file) {
-            (None, Some(file)) => Session::load(file),
-            _ => None,
-        };
+        let session = session_file.as_deref().and_then(Session::load);
+        // The arrangement of the panels is kept whatever is being opened;
+        // the folder and tabs only when nothing was asked for.
+        let panels = session.as_ref().and_then(|session| session.panels);
+        let saved = session.filter(|_| path.is_none());
         // A folder or file that has gone since is quietly left out.
         let folder = saved
             .as_ref()
             .and_then(|session| session.folder.clone())
             .filter(|folder| folder.is_dir());
         let mut workspace = Self::new(path.or(folder), window, cx);
+        if let Some(panels) = panels {
+            let width = |saved: f32| px(saved.clamp(MIN_PANEL_WIDTH, 1200.));
+            workspace.side_bar_width = width(panels.side_bar_width);
+            workspace.side_bar_visible = panels.side_bar_visible;
+            workspace.ai_panel_width = width(panels.ai_panel_width);
+            workspace.ai_panel_visible = panels.ai_panel_visible;
+        }
         if let Some(session) = saved {
             workspace.project.update(cx, |project, cx| {
                 for tab in session.tabs.iter().filter(|tab| tab.is_file()) {
@@ -280,8 +316,118 @@ impl Workspace {
             folder: project.root().map(Path::to_path_buf),
             tabs: project.tabs().iter().filter_map(path).collect(),
             active: project.active_editor().and_then(path),
+            panels: Some(Panels {
+                side_bar_width: self.side_bar_width.into(),
+                side_bar_visible: self.side_bar_visible,
+                ai_panel_width: self.ai_panel_width.into(),
+                ai_panel_visible: self.ai_panel_visible,
+            }),
         };
         session.save(file).ok();
+    }
+
+    /// Shows or hides a panel. The keyboard never stays in a panel that is
+    /// no longer on screen.
+    fn toggle_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        match panel {
+            Panel::SideBar => self.side_bar_visible = !self.side_bar_visible,
+            Panel::Ai => self.ai_panel_visible = !self.ai_panel_visible,
+        }
+        self.leave_hidden_panels(window, cx);
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    fn leave_hidden_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let in_side_bar = self.search_panel.focus_handle(cx).is_focused(window);
+        let in_ai_panel = self.ai_panel.read(cx).is_input_focused(window, cx);
+        if (in_side_bar && !self.side_bar_visible) || (in_ai_panel && !self.ai_panel_visible) {
+            self.focus_tab(window, cx);
+        }
+    }
+
+    /// The edge of a panel was pressed: a drag resizes the panel, and a
+    /// double click puts it back to its usual width.
+    fn press_panel_edge(&mut self, panel: Panel, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        // The press is not also a click in the text under the edge.
+        cx.stop_propagation();
+        if event.click_count >= 2 {
+            match panel {
+                Panel::SideBar => self.side_bar_width = px(SIDE_BAR_WIDTH),
+                Panel::Ai => self.ai_panel_width = px(AI_PANEL_WIDTH),
+            }
+            self.save_session(cx);
+        } else {
+            self.resizing = Some(panel);
+        }
+        cx.notify();
+    }
+
+    /// The pointer moved with a panel's edge held: the panel follows it.
+    /// Dragged nearly shut, the panel folds away; dragged back out, it
+    /// returns.
+    fn drag_panel_edge(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.resizing else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            // The button was let go outside the window.
+            self.release_panel_edge(window, cx);
+            return;
+        }
+        let viewport = window.viewport_size().width;
+        let (wanted, other) = match panel {
+            Panel::SideBar => (event.position.x, self.ai_panel_visible.then_some(self.ai_panel_width)),
+            Panel::Ai => (viewport - event.position.x, self.side_bar_visible.then_some(self.side_bar_width)),
+        };
+        let visible = wanted >= px(FOLD_BELOW_WIDTH);
+        let widest = (viewport - other.unwrap_or(px(0.)) - px(MIN_EDITOR_WIDTH)).max(px(MIN_PANEL_WIDTH));
+        let width = wanted.clamp(px(MIN_PANEL_WIDTH), widest);
+        match panel {
+            Panel::SideBar => {
+                self.side_bar_visible = visible;
+                self.side_bar_width = width;
+            }
+            Panel::Ai => {
+                self.ai_panel_visible = visible;
+                self.ai_panel_width = width;
+            }
+        }
+        cx.notify();
+    }
+
+    fn release_panel_edge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.resizing.take().is_some() {
+            self.leave_hidden_panels(window, cx);
+            self.save_session(cx);
+            cx.notify();
+        }
+    }
+
+    /// The strip along a panel's inner edge that can be dragged. It lies over
+    /// the edge without taking room of its own.
+    fn panel_edge(&self, panel: Panel, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let half = px(3.);
+        let edge = div()
+            .id(match panel {
+                Panel::SideBar => "side-bar-edge",
+                Panel::Ai => "ai-panel-edge",
+            })
+            .absolute()
+            .top_0()
+            .bottom(px(STATUS_BAR_HEIGHT))
+            .w(half * 2.)
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(|style| style.bg(rgba(RESIZE_HANDLE)))
+            .when(self.resizing == Some(panel), |this| this.bg(rgba(RESIZE_HANDLE)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| this.press_panel_edge(panel, event, cx)),
+            );
+        match panel {
+            Panel::SideBar => edge.left(self.side_bar_width - half),
+            Panel::Ai => edge.right(self.ai_panel_width - half),
+        }
     }
 
     fn active_editor(&self, cx: &App) -> Option<Entity<Editor>> {
@@ -694,6 +840,7 @@ impl Workspace {
         if self.search_panel.focus_handle(cx).is_focused(window) {
             self.focus_tab(window, cx);
         }
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -980,6 +1127,18 @@ impl Workspace {
     }
 }
 
+/// A word in the status bar that shows whether a panel is open and, when
+/// clicked, opens or closes it.
+fn panel_switch(id: &'static str, label: &'static str, is_open: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .cursor_pointer()
+        .text_color(rgb(if is_open { ACTIVE_TAB_TEXT } else { TAB_TEXT }))
+        .hover(|style| style.text_color(rgb(0x61afef)))
+        .child(label)
+}
+
 /// The name a tab goes by.
 fn tab_title(buffer: &Buffer) -> String {
     match buffer.path() {
@@ -1096,6 +1255,7 @@ impl Render for Workspace {
                 .into_any_element(),
         };
         let tabs = self.render_tabs(cx);
+        let side_bar_shown = has_folder && self.side_bar_visible;
         let find_bar = self
             .find_bar
             .read(cx)
@@ -1138,15 +1298,23 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::rename_symbol))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::quit))
+            .on_mouse_move(cx.listener(Self::drag_panel_edge))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.release_panel_edge(window, cx)),
+            )
             .child(
                 div()
                     .flex_1()
                     .overflow_hidden()
                     .flex()
                     .flex_row()
-                    .when(has_folder && self.side_bar_visible, |this| match self.side_bar {
-                        SideBar::Files => this.child(self.file_tree.clone()),
-                        SideBar::Search => this.child(self.search_panel.clone()),
+                    .when(side_bar_shown, |this| {
+                        let side_bar = div().w(self.side_bar_width).h_full().flex_none();
+                        this.child(match self.side_bar {
+                            SideBar::Files => side_bar.child(self.file_tree.clone()),
+                            SideBar::Search => side_bar.child(self.search_panel.clone()),
+                        })
                     })
                     .child(
                         div()
@@ -1160,11 +1328,19 @@ impl Render for Workspace {
                             .children(inline_edit)
                             .child(center),
                     )
-                    .when(self.ai_panel_visible, |this| this.child(self.ai_panel.clone())),
+                    .when(self.ai_panel_visible, |this| {
+                        this.child(
+                            div()
+                                .w(self.ai_panel_width)
+                                .h_full()
+                                .flex_none()
+                                .child(self.ai_panel.clone()),
+                        )
+                    }),
             )
             .child(
                 div()
-                    .h(px(24.))
+                    .h(px(STATUS_BAR_HEIGHT))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -1179,6 +1355,13 @@ impl Render for Workspace {
                             .flex()
                             .gap_4()
                             .overflow_hidden()
+                            .children(has_folder.then(|| {
+                                panel_switch("toggle-side-bar", "Files", self.side_bar_visible).on_click(
+                                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.toggle_panel(Panel::SideBar, window, cx)
+                                    }),
+                                )
+                            }))
                             .children(branch.map(|branch| div().flex_none().child(branch)))
                             .child(match (self.error.clone(), problem) {
                                 (Some(error), _) => div().text_color(rgb(STATUS_ERROR)).child(error),
@@ -1188,8 +1371,21 @@ impl Render for Workspace {
                                 (None, None) => div().truncate().child(status.0),
                             }),
                     )
-                    .child(div().flex_none().child(status.1)),
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .gap_4()
+                            .child(status.1)
+                            .child(panel_switch("toggle-ai-panel", "AI", self.ai_panel_visible).on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.toggle_panel(Panel::Ai, window, cx)
+                                }),
+                            )),
+                    ),
             )
+            .children(side_bar_shown.then(|| self.panel_edge(Panel::SideBar, cx)))
+            .children(self.ai_panel_visible.then(|| self.panel_edge(Panel::Ai, cx)))
             .children(completion)
             .children(hover.map(|(origin, text)| {
                 div()
@@ -1215,7 +1411,7 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{TestAppContext, VisualTestContext, WindowHandle};
+    use gpui::{TestAppContext, VisualTestContext, WindowHandle, point};
 
     use super::*;
     use crate::project::testing::TempProject;
@@ -1654,6 +1850,83 @@ mod tests {
         let prompt = body["messages"][0]["content"].as_str().unwrap();
         assert!(prompt.contains("let total = 1;\n    pr</before>"), "{prompt}");
         assert!(prompt.contains("<after>\n\n}\n"), "{prompt}");
+    }
+
+    #[gpui::test]
+    fn the_panels_are_dragged_wider_narrower_and_shut(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.rs", "fn a() {}\n")]);
+        let state = TempProject::new(&[]);
+        let session_file = state.path("session.json");
+        cx.update(|cx| {
+            crate::editor::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let launch = |cx: &mut TestAppContext| {
+            let (path, session_file) = (folder.root.clone(), Some(session_file.clone()));
+            let window = cx.add_window(|window, cx| Workspace::with_session(Some(path), session_file, window, cx));
+            cx.run_until_parked();
+            window
+        };
+        let window = launch(cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let none = gpui::Modifiers::default();
+        let panels = |cx: &mut VisualTestContext| {
+            window
+                .update(cx, |workspace, _, _| {
+                    let side = workspace.side_bar_visible.then_some(f32::from(workspace.side_bar_width));
+                    let ai = workspace.ai_panel_visible.then_some(f32::from(workspace.ai_panel_width));
+                    (side, ai)
+                })
+                .unwrap()
+        };
+        let width = f32::from(window.update(&mut cx, |_, window, _| window.viewport_size().width).unwrap());
+        assert_eq!(panels(&mut cx), (Some(SIDE_BAR_WIDTH), Some(AI_PANEL_WIDTH)));
+
+        // The edge of the side bar follows the pointer.
+        cx.simulate_mouse_down(point(px(SIDE_BAR_WIDTH), px(200.)), MouseButton::Left, none);
+        cx.simulate_mouse_move(point(px(340.), px(210.)), MouseButton::Left, none);
+        assert_eq!(panels(&mut cx).0, Some(340.));
+        // It stops at a width that is still of use, then folds away, and
+        // comes back if the pointer does.
+        cx.simulate_mouse_move(point(px(120.), px(210.)), MouseButton::Left, none);
+        assert_eq!(panels(&mut cx).0, Some(MIN_PANEL_WIDTH));
+        cx.simulate_mouse_move(point(px(30.), px(210.)), MouseButton::Left, none);
+        assert_eq!(panels(&mut cx).0, None);
+        cx.simulate_mouse_move(point(px(300.), px(210.)), MouseButton::Left, none);
+        cx.simulate_mouse_up(point(px(300.), px(210.)), MouseButton::Left, none);
+        assert_eq!(panels(&mut cx).0, Some(300.));
+        // Letting go ends it: the pointer moves freely again.
+        cx.simulate_mouse_move(point(px(500.), px(210.)), None, none);
+        assert_eq!(panels(&mut cx).0, Some(300.));
+
+        // The AI panel is measured from the right, and leaves the editor room.
+        cx.simulate_mouse_down(point(px(width - AI_PANEL_WIDTH), px(200.)), MouseButton::Left, none);
+        cx.simulate_mouse_move(point(px(width - 500.), px(200.)), MouseButton::Left, none);
+        assert_eq!(panels(&mut cx).1, Some(500.));
+        cx.simulate_mouse_move(point(px(10.), px(200.)), MouseButton::Left, none);
+        assert_eq!(panels(&mut cx).1, Some(width - 300. - MIN_EDITOR_WIDTH));
+        cx.simulate_mouse_move(point(px(width - 20.), px(200.)), MouseButton::Left, none);
+        cx.simulate_mouse_up(point(px(width - 20.), px(200.)), MouseButton::Left, none);
+        assert_eq!(panels(&mut cx), (Some(300.), None));
+
+        // The switches in the status bar bring a panel back; the next launch
+        // finds the panels as they were left.
+        window
+            .update(&mut cx, |workspace, window, cx| {
+                workspace.toggle_panel(Panel::Ai, window, cx);
+                workspace.toggle_panel(Panel::SideBar, window, cx);
+            })
+            .unwrap();
+        let folded = panels(&mut cx);
+        assert_eq!(folded.0, None);
+        assert!(folded.1.is_some());
+        let again = launch(&mut cx);
+        let restored = again
+            .update(&mut cx, |workspace, _, _| {
+                (workspace.side_bar_visible, f32::from(workspace.side_bar_width), workspace.ai_panel_visible)
+            })
+            .unwrap();
+        assert_eq!(restored, (false, 300., true));
     }
 
     #[gpui::test]

@@ -168,6 +168,7 @@ impl Picker {
             .unwrap_or_default();
         div()
             .id(row)
+            .w_full()
             .h(px(ROW_HEIGHT))
             .flex()
             .items_center()

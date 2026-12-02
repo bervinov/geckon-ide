@@ -1375,9 +1375,7 @@ impl Render for AiPanel {
             .collect();
 
         div()
-            .w(px(420.))
-            .h_full()
-            .flex_none()
+            .size_full()
             .flex()
             .flex_col()
             .border_l_1()

@@ -13,6 +13,18 @@ pub struct Session {
     pub tabs: Vec<PathBuf>,
     /// The file that was on screen.
     pub active: Option<PathBuf>,
+    /// How the panels beside the editor were arranged.
+    pub panels: Option<Panels>,
+}
+
+/// The widths of the two panels beside the editor, in points, and whether
+/// each is shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Panels {
+    pub side_bar_width: f32,
+    pub side_bar_visible: bool,
+    pub ai_panel_width: f32,
+    pub ai_panel_visible: bool,
 }
 
 /// Where the session is kept: in the user's application support folder.
@@ -38,6 +50,15 @@ impl Session {
             folder: path(&saved["folder"]),
             tabs: saved["tabs"].as_array()?.iter().filter_map(path).collect(),
             active: path(&saved["active"]),
+            panels: (|| {
+                let panels = &saved["panels"];
+                Some(Panels {
+                    side_bar_width: panels["side_bar_width"].as_f64()? as f32,
+                    side_bar_visible: panels["side_bar_visible"].as_bool()?,
+                    ai_panel_width: panels["ai_panel_width"].as_f64()? as f32,
+                    ai_panel_visible: panels["ai_panel_visible"].as_bool()?,
+                })
+            })(),
         })
     }
 
@@ -49,6 +70,12 @@ impl Session {
             "folder": self.folder,
             "tabs": self.tabs,
             "active": self.active,
+            "panels": self.panels.map(|panels| json!({
+                "side_bar_width": panels.side_bar_width,
+                "side_bar_visible": panels.side_bar_visible,
+                "ai_panel_width": panels.ai_panel_width,
+                "ai_panel_visible": panels.ai_panel_visible,
+            })),
         });
         fs::write(file, format!("{saved:#}\n"))
     }
@@ -69,6 +96,12 @@ mod tests {
             folder: Some("/work/app".into()),
             tabs: vec!["/work/app/src/main.rs".into(), "/work/notes.txt".into()],
             active: Some("/work/notes.txt".into()),
+            panels: Some(Panels {
+                side_bar_width: 300.,
+                side_bar_visible: false,
+                ai_panel_width: 512.5,
+                ai_panel_visible: true,
+            }),
         };
         session.save(&file).unwrap();
         assert_eq!(Session::load(&file), Some(session));
