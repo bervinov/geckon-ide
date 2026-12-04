@@ -47,10 +47,12 @@ const SLOT_COST: usize = size_of::<Slot>();
 /// writes. Git guards against the same with its "racily clean" entries.
 pub(crate) const SETTLE: Duration = Duration::from_secs(2);
 /// The files whose stamps are asked for at once start at this many, and
-/// each batch is this many times the one before, until one takes all the
-/// rest: a search that stops early asks for few, and a long one asks for
-/// most at once, which spreads best over the threads (100,000 files: 113
-/// ms in batches of at most 8,192, 55-65 ms this way).
+/// each batch is this many times the one before, up to the last size: a
+/// search that stops early asks for few, and a long one asks for many at
+/// once, which spreads well over the threads. A batch holds about 70 bytes
+/// a file while it is checked. With 100,000 files, batches of at most
+/// 16,384 took 43 ms (40-47), and a last one taking all the rest 53 ms
+/// (42-59) while holding five times as much.
 const FIRST_BATCH: usize = 256;
 const BATCH_GROWTH: usize = 4;
 const LAST_BATCH: usize = 16_384;
@@ -221,8 +223,9 @@ impl Deref for Text {
 /// files, which is the very list the project holds, not a copy.
 struct Folder {
     files: Arc<Vec<PathBuf>>,
-    /// Whether `files` is in the order the listing gives, so that a file is
-    /// found in it by halving. It always is in the editor.
+    /// Whether `files` is in the order the listing gives and written as it
+    /// writes paths, so that a file is found in it by halving. It always is
+    /// in the editor.
     sorted: bool,
     /// One for each of `files`, or none while nothing is kept.
     slots: Vec<Slot>,
@@ -331,7 +334,19 @@ impl Folder {
         };
         match exact {
             Some(at) => self.remove(at),
-            // A folder, or a file not on the list: whatever is under it goes.
+            // A folder, or a file not on the list: whatever is under it
+            // goes. In a sorted list that is all in one run, which starts
+            // where the path itself would be; a change of many new files
+            // would otherwise look through the whole list for each.
+            None if self.sorted && is_plain(path) => {
+                let first = files.partition_point(|file| compare_paths(file, path).is_lt());
+                for (at, file) in files.iter().enumerate().skip(first) {
+                    if !file.starts_with(path) {
+                        break;
+                    }
+                    self.remove(at);
+                }
+            }
             None => {
                 for (at, file) in files.iter().enumerate() {
                     if self.slots[at].is_kept() && file.starts_with(path) {
@@ -360,9 +375,20 @@ impl Folder {
     }
 }
 
-/// Whether `files` are in the order the listing gives, each once.
+/// Whether `files` are in the order the listing gives, each once, and
+/// written as it writes them. Then the files under a folder come one after
+/// another, right after where the folder itself would be.
 fn is_sorted(files: &[PathBuf]) -> bool {
-    files.windows(2).all(|pair| compare_paths(&pair[0], &pair[1]).is_lt())
+    files.windows(2).all(|pair| compare_paths(&pair[0], &pair[1]).is_lt()) && files.iter().all(|file| is_plain(file))
+}
+
+/// Whether `path` is written the one way a listing writes a path: relative,
+/// its names apart by single slashes and none of them `.` or `..`. Then a
+/// path is under a folder exactly when it starts with the folder's name and
+/// a slash.
+fn is_plain(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.is_empty() || bytes.split(|byte| *byte == b'/').all(|name| !name.is_empty() && name != b"." && name != b"..")
 }
 
 /// A file read from disk, waiting to be kept with others in one piece.
@@ -765,7 +791,7 @@ impl Reader<'_> {
         self.keep_pending();
         let end = start.saturating_add(self.batch_size).min(self.files.len());
         self.batch_size = match self.batch_size {
-            LAST_BATCH.. => usize::MAX,
+            LAST_BATCH.. => LAST_BATCH,
             size => size * BATCH_GROWTH,
         };
         self.batch = start..end;
@@ -1241,6 +1267,27 @@ mod tests {
         // The folder itself takes everything, as when a watcher lost track.
         cache.forget(std::slice::from_ref(&folder.root));
         assert_eq!(cache.held(), Held::default());
+    }
+
+    #[test]
+    fn forgetting_a_folder_in_a_sorted_list_lets_go_of_just_what_is_under_it() {
+        let names = [
+            "a", "a.rs", "a-b/c.rs", "a/b.rs", "a/b/c.rs", "a/b/c/d.rs", "a/bc.rs", "a/b.d/e.rs", "a/c.rs", "ab/c.rs", "b.rs",
+        ];
+        let contents: Vec<(&str, &str)> = names.iter().map(|name| (*name, "x")).collect();
+        let folder = TempProject::new(&contents.iter().filter(|(name, _)| *name != "a").copied().collect::<Vec<_>>());
+        let files = Arc::new(crate::project::walk(&folder.root));
+        assert!(is_sorted(&files));
+        let candidates = ["", "a", "a/b", "a/b/c", "a/b.d", "a-b", "ab", "b.rs", "a/b/c/d.rs", "z", "a/z", "a/b/"];
+        for path in candidates {
+            let cache = TextCache::new(DEFAULT_CAP_BYTES, Duration::ZERO);
+            cache.fill(&folder.root, &files, || false);
+            cache.forget(&[folder.root.join(path)]);
+            let state = cache.state();
+            let kept: Vec<&Path> = files.iter().zip(&state.folders[&folder.root].slots).filter(|(_, slot)| slot.is_kept()).map(|(file, _)| file.as_path()).collect();
+            let expected: Vec<&Path> = files.iter().filter(|file| !file.starts_with(path)).map(PathBuf::as_path).collect();
+            assert_eq!(kept, expected, "forgetting {path:?}");
+        }
     }
 
     #[test]

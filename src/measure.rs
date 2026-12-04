@@ -293,17 +293,36 @@ impl MemorySteps {
     }
 }
 
+/// Processor time this process has used, and how often its threads were
+/// woken, so far.
+fn processor_and_wakeups() -> (Duration, u64) {
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    }
+    // SAFETY: `getrusage` fills the value it is given.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    let time = |time: libc::timeval| Duration::from_micros(time.tv_sec as u64 * 1_000_000 + time.tv_usec as u64);
+    // `rusage_info_v2`: after the 16-byte identifier and the two times come
+    // the wake-ups from idle and those from interrupts.
+    let mut info = [0u64; 32];
+    // SAFETY: the buffer is larger than `rusage_info_v2`.
+    unsafe { proc_pid_rusage(std::process::id() as i32, 2, info.as_mut_ptr()) };
+    (time(usage.ru_utime) + time(usage.ru_stime), info[4] + info[5])
+}
+
 /// Where the memory goes with a folder of 100,000 small text files open,
 /// the folder `scripts/versus.sh` opens in geckon and in Zed: the list of
-/// files, what the window works out from it, and the text kept for find in
-/// files.
+/// files, the watcher, and the text kept for find in files, in the order
+/// the window comes to them, then what going to a file and searching
+/// leave behind. And whether anything wakes up once the text is kept.
 #[test]
 #[ignore]
 fn measure_memory_of_a_large_folder() {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use crate::search::cache::{DEFAULT_CAP_BYTES, SETTLE, TextCache};
+    use crate::search::cache::SETTLE;
 
     let folder = TempProject::new(&[]);
     for dir in 0..1000 {
@@ -325,6 +344,32 @@ fn measure_memory_of_a_large_folder() {
     let (sender, _batches) = futures::channel::mpsc::unbounded();
     let watcher = crate::watcher::Watcher::start(&folder.root, sender).unwrap();
     memory.step("the watcher");
+    // As the window does: the background thread reads every file in.
+    let cache = crate::search::text_cache();
+    crate::search::warm(folder.root.clone(), files.clone());
+    let started = Instant::now();
+    while cache.held().files < files.len() {
+        assert!(started.elapsed() < Duration::from_secs(120), "the text was never all kept");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let held = cache.held();
+    memory.step(&format!("the text kept ({} files, counted {:.1} MB)", held.files, held.bytes as f64 / 1_048_576.));
+
+    // Nothing is to run once it is all kept: the background thread waits
+    // for the next folder without looking.
+    std::thread::sleep(Duration::from_millis(500));
+    let (time, wakeups) = processor_and_wakeups();
+    let idle = Duration::from_secs(5);
+    std::thread::sleep(idle);
+    let (time_after, wakeups_after) = processor_and_wakeups();
+    println!(
+        "{:<52} {:>8} {:>10}",
+        format!("idle for {} s: processor time, wake-ups", idle.as_secs()),
+        shown(time_after - time),
+        wakeups_after - wakeups
+    );
+    memory.step("  (idle)");
+
     {
         let mut previous = crate::picker::FileMatches::find(&files, "", None);
         let typed = "f12/3.txt";
@@ -333,20 +378,18 @@ fn measure_memory_of_a_large_folder() {
         }
     }
     memory.step("go to file, typed and closed");
-    let cache = TextCache::new(DEFAULT_CAP_BYTES, SETTLE);
-    cache.fill(&folder.root, &files, || false);
-    let held = cache.held();
-    memory.step(&format!("the text kept ({} files, counted {:.1} MB)", held.files, held.bytes as f64 / 1_048_576.));
     let unsaved = std::collections::HashMap::new();
     let matcher = crate::search::Matcher::new("needle", false).unwrap();
-    crate::search::search_files_in(&cache, &folder.root, &files, &unsaved, &matcher, 2_000, &AtomicBool::new(false));
+    crate::search::search_files_in(cache, &folder.root, &files, &unsaved, &matcher, 2_000, &AtomicBool::new(false));
     memory.step("searched, each file's stamp checked");
     cache.set_watched(&folder.root, true);
     for _ in 0..2 {
-        crate::search::search_files_in(&cache, &folder.root, &files, &unsaved, &matcher, 2_000, &AtomicBool::new(false));
+        crate::search::search_files_in(cache, &folder.root, &files, &unsaved, &matcher, 2_000, &AtomicBool::new(false));
     }
     memory.step("searched, watched");
-    drop((cache, places, watcher, files));
+    cache.set_watched(&folder.root, false);
+    cache.forget(std::slice::from_ref(&folder.root));
+    drop((places, watcher, files));
     memory.step("all of it let go");
     println!("{:<52} {:>8} {:>10.1}", "footprint of the whole process", "", footprint_megabytes());
 }
