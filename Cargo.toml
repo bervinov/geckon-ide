@@ -3,7 +3,7 @@ name = "geckon"
 version = "0.1.0"
 edition = "2024"
 description = "A fast, AI-first code editor built on GPUI"
-license = "Apache-2.0"
+license = "MIT"
 
 [dependencies]
 alacritty_terminal = "0.26"
