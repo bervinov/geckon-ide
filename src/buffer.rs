@@ -212,6 +212,9 @@ impl Buffer {
         self.rope.write_to(&mut writer)?;
         writer.flush()?;
         drop(writer);
+        // A search started at once must find the new text: what the search
+        // keeps of the file goes now, not when the watcher gets to it.
+        crate::search::text_cache().forget(&[path.to_path_buf()]);
         self.set_path(path);
         self.on_disk = OnDisk::of(path);
         self.saved_at = Some(self.undo_stack.len());

@@ -218,7 +218,7 @@ fn measure_kept_text(root: &std::path::Path, files: &[std::path::PathBuf], queri
         });
         typical("  searched again, each file's stamp checked", 7, |_| search(&cache, matcher));
     }
-    cache.set_watched(true);
+    cache.set_watched(root, true);
     search(&cache, &matchers[0].1);
     for (query, matcher) in &matchers {
         typical(&format!("{query:?}: searched again, a watcher keeping it current"), 7, |_| search(&cache, matcher));

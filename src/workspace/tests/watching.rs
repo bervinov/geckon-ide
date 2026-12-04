@@ -187,6 +187,23 @@ fn what_git_says_follows_commits_and_checkouts_made_outside(cx: &mut TestAppCont
     wait_until("the checkout to be seen", cx, |cx| project.read_with(cx, |project, _| project.branch() == Some("other")));
 }
 
+#[gpui::test]
+fn the_search_trusts_what_it_keeps_only_while_the_folder_is_watched(cx: &mut TestAppContext) {
+    let folder = TempProject::new(&[("a.rs", "")]);
+    let other = TempProject::new(&[("b.rs", "")]);
+    let window = open_watched(&folder.root, cx);
+    let cache = crate::search::text_cache();
+    assert!(cache.is_watched(&folder.root));
+
+    // Another folder is opened: nobody tells of the first one's changes
+    // any more, and the second is trusted once its own watcher runs.
+    let project = window.update(cx, |workspace, _, _| workspace.project.clone()).unwrap();
+    project.update(cx, |project, cx| project.set_root(&other.root, cx).unwrap());
+    assert!(!cache.is_watched(&folder.root));
+    wait_until("the other folder to be watched", cx, |cx| project.read_with(cx, |project, _| project.is_watched()));
+    assert!(cache.is_watched(&other.root));
+}
+
 /// Not a test: how soon a file written by another program shows in its
 /// tab. Run with `cargo test --release --offline -- --ignored
 /// measure_a_write_reaching_its_tab --nocapture`.

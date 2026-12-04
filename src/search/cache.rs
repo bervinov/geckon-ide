@@ -167,10 +167,12 @@ pub struct TextCache {
     /// Goes up whenever files are forgotten. A text read while it went up
     /// may be older than what the watcher said, so it is not kept.
     forgotten: AtomicU64,
-    /// The round of watching under way, or 0 if no watcher keeps the cache
-    /// current. A text found or read in this round needs no stamp.
-    watching: AtomicU64,
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the folder watcher, which is not wired yet"))]
+    /// The round of watching under way for each folder a watcher keeps
+    /// current. A text of that folder found or read in its round needs no
+    /// stamp; a folder not here is not watched, and every text is checked.
+    /// Kept by folder, since two windows may have two folders open and only
+    /// one of them watched.
+    watched: Mutex<HashMap<PathBuf, u64>>,
     rounds: AtomicU64,
     /// How many searches are reading files; the background thread waits
     /// for them rather than read the same files at the same time.
@@ -192,7 +194,7 @@ impl TextCache {
             settle,
             state: Mutex::default(),
             forgotten: AtomicU64::new(0),
-            watching: AtomicU64::new(0),
+            watched: Mutex::default(),
             rounds: AtomicU64::new(0),
             searching: AtomicUsize::new(0),
         }
@@ -245,24 +247,30 @@ impl TextCache {
         }
     }
 
-    /// Lets go of everything, as when a watcher has lost track.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the folder watcher, which is not wired yet"))]
-    pub fn forget_all(&self) {
-        let mut state = self.state();
-        self.forgotten.fetch_add(1, Ordering::SeqCst);
-        state.folders.clear();
+    /// Says whether a watcher keeps what is kept of `root` current: calls
+    /// `forget` for every change, soon enough that no search could see the
+    /// file first. While one does, kept texts are used without asking the
+    /// disk. Turn it on once the watcher is running: what was kept before
+    /// that is still checked once, as a change made before the watcher
+    /// started was never reported.
+    pub fn set_watched(&self, root: &Path, watched: bool) {
+        let mut rounds = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
+        if watched {
+            rounds.insert(root.to_path_buf(), self.rounds.fetch_add(1, Ordering::SeqCst) + 1);
+        } else {
+            rounds.remove(root);
+        }
     }
 
-    /// Says whether a watcher keeps the cache current: calls `forget` for
-    /// every change, soon enough that no search could see the file first.
-    /// While one does, kept texts are used without asking the disk. Turn it
-    /// on once the watcher is running: what was kept before that is still
-    /// checked once, as a change made before the watcher started was never
-    /// reported.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the folder watcher, which is not wired yet"))]
-    pub fn set_watched(&self, watched: bool) {
-        let round = if watched { self.rounds.fetch_add(1, Ordering::SeqCst) + 1 } else { 0 };
-        self.watching.store(round, Ordering::SeqCst);
+    /// Whether a watcher keeps what is kept of `root` current.
+    #[cfg(test)]
+    pub fn is_watched(&self, root: &Path) -> bool {
+        self.round(root) != 0
+    }
+
+    /// The round of watching under way for `root`, or 0 if it is not watched.
+    fn round(&self, root: &Path) -> u64 {
+        self.watched.lock().unwrap_or_else(PoisonError::into_inner).get(root).copied().unwrap_or(0)
     }
 
     /// Reads the files of one search, in their order. See `Reader`.
@@ -283,7 +291,7 @@ impl TextCache {
     /// there is room. `None` if the file is not searched.
     fn read(&self, root: &Path, path: &Path) -> Option<Arc<String>> {
         let forgotten = self.forgotten.load(Ordering::SeqCst);
-        let round = self.watching.load(Ordering::SeqCst);
+        let round = self.round(root);
         match read_file(&root.join(path)) {
             Some((stamp, text)) if stamp.settled(self.settle) => {
                 let text = text.map(Arc::new);
@@ -359,7 +367,7 @@ impl TextCache {
             };
             for path in missing {
                 let forgotten = self.forgotten.load(Ordering::SeqCst);
-                let round = self.watching.load(Ordering::SeqCst);
+                let round = self.round(root);
                 let Some((stamp, text)) = read_file(&root.join(path)) else {
                     continue;
                 };
@@ -447,7 +455,7 @@ impl Reader<'_> {
         };
         self.batch = start..end;
         let paths = &self.files[start..end];
-        let round = self.cache.watching.load(Ordering::SeqCst);
+        let round = self.cache.round(self.root);
         let kept: Vec<Option<Kept>> = {
             let mut state = self.cache.state();
             match state.folders.get_mut(self.root) {
@@ -888,7 +896,8 @@ mod tests {
         // with its name.
         cache.forget(&[folder.path("src")]);
         assert_eq!(cache.held().files, 1);
-        cache.forget_all();
+        // The folder itself takes everything, as when a watcher lost track.
+        cache.forget(&[folder.root.clone()]);
         assert_eq!(cache.held(), Held::default());
     }
 
@@ -901,7 +910,7 @@ mod tests {
         assert_eq!(text(&cache).as_deref(), Some("one"));
 
         // Kept before the watcher started: checked once more all the same.
-        cache.set_watched(true);
+        cache.set_watched(&folder.root, true);
         folder.write("a.rs", "two");
         assert_eq!(text(&cache).as_deref(), Some("two"));
         // From now on the watcher is trusted, so a change it has not told
@@ -913,7 +922,7 @@ mod tests {
         assert_eq!(text(&cache).as_deref(), Some("three"));
 
         // Without a watcher every file is checked again.
-        cache.set_watched(false);
+        cache.set_watched(&folder.root, false);
         folder.write("a.rs", "four!");
         assert_eq!(text(&cache).as_deref(), Some("four!"));
     }

@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use futures::channel::mpsc::UnboundedSender;
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
@@ -356,10 +355,21 @@ pub struct Watcher {
 }
 
 impl Watcher {
+    /// Starts watching as `start_with` does, sending each batch on.
+    #[cfg(test)]
+    pub fn start(root: &Path, sender: futures::channel::mpsc::UnboundedSender<Batch>) -> io::Result<Self> {
+        Self::start_with(root, move |batch| {
+            sender.unbounded_send(batch).ok();
+        })
+    }
+
     /// Starts watching `root`, an absolute path with symbolic links
     /// resolved, and the git folders that belong to it elsewhere. Takes a
-    /// few milliseconds: run it off the main thread.
-    pub fn start(root: &Path, sender: UnboundedSender<Batch>) -> io::Result<Self> {
+    /// few milliseconds: run it off the main thread. Each batch that is not
+    /// empty goes to `handle`, on the watcher's own thread: what must know
+    /// of a change at once, before the main thread gets to it, learns of
+    /// it there.
+    pub fn start_with(root: &Path, mut handle: impl FnMut(Batch) + Send + 'static) -> io::Result<Self> {
         #[cfg(target_os = "macos")]
         {
             let git = git_folders(root);
@@ -370,14 +380,14 @@ impl Watcher {
             let stream = mac::Stream::start(&watched, &left_out, LATENCY_SECONDS, move |events| {
                 let batch = sorter.sort(events.iter().map(|(path, flags)| (path.as_path(), *flags)));
                 if !batch.is_empty() {
-                    sender.unbounded_send(batch).ok();
+                    handle(batch);
                 }
             })?;
             Ok(Self { _stream: stream })
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (root, sender);
+            let _ = (root, &mut handle);
             Err(io::Error::new(io::ErrorKind::Unsupported, "no file watcher on this system"))
         }
     }

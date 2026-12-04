@@ -38,6 +38,8 @@ pub struct DiskChanges {
 
 /// The watcher of the open folder, and the work that follows what it tells.
 pub(super) struct Watching {
+    /// The folder watched, as the search's cache of text knows it.
+    root: PathBuf,
     /// Absent until the watcher has started, off the main thread.
     watcher: Option<Watcher>,
     _receiving: Task<()>,
@@ -51,6 +53,16 @@ pub(super) struct Watching {
     /// done: it may have missed what changed meanwhile.
     relist: bool,
     _relisting: gpui::Subscription,
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        // Nobody tells the cache of changes any more: its texts of the
+        // folder are checked against the disk again before they are used.
+        if self.watcher.is_some() {
+            crate::search::text_cache().set_watched(&self.root, false);
+        }
+    }
 }
 
 /// Lets tests have a watcher: elsewhere in them the folder is left alone,
@@ -88,7 +100,17 @@ impl Project {
             return;
         };
         let (sender, mut batches) = futures::channel::mpsc::unbounded();
-        let started = cx.background_spawn(async move { Watcher::start(&root, sender) });
+        let watched = root.clone();
+        let started = cx.background_spawn(async move {
+            Watcher::start_with(&watched.clone(), move |batch: Batch| {
+                // The search's cache of text lets go of what changed here,
+                // on the watcher's thread, so that a search started a
+                // moment later never gets the old text, however busy the
+                // main thread is.
+                forget_kept_text(crate::search::text_cache(), &watched, &batch);
+                sender.unbounded_send(batch).ok();
+            })
+        });
         let receiving = cx.spawn(async move |this, cx| {
             let Ok(watcher) = started.await else {
                 // Without a watcher the window keeps looking, as before.
@@ -97,6 +119,10 @@ impl Project {
             let kept = this.update(cx, |this, _| {
                 if let Some(watching) = &mut this.watching {
                     watching.watcher = Some(watcher);
+                    // From now on every change is told, so what the cache
+                    // keeps of the folder can be used without asking the
+                    // disk, once each text has been checked one more time.
+                    crate::search::text_cache().set_watched(&watching.root, true);
                 }
             });
             if kept.is_err() {
@@ -119,6 +145,7 @@ impl Project {
             }
         });
         self.watching = Some(Watching {
+            root: self.root.clone().unwrap_or_default(),
             watcher: None,
             _receiving: receiving,
             asking_git: None,
@@ -130,6 +157,9 @@ impl Project {
     }
 
     /// Follows one batch of changes the watcher told of.
+    ///
+    /// The search's cache of text has already been told, on the watcher's
+    /// thread; see `forget_kept_text`.
     fn outside_changes(&mut self, batch: Batch, cx: &mut Context<Self>) {
         crate::frame_log::count("on.outside-changes");
         let Some(root) = self.root.clone() else {
@@ -393,6 +423,17 @@ fn follow(files: &mut Arc<Vec<PathBuf>>, changes: &[Change]) -> Followed {
     followed
 }
 
+/// Lets the search's cache of text go of whatever `batch` says changed
+/// under `root`; of all of the folder if the system lost track.
+fn forget_kept_text(cache: &crate::search::TextCache, root: &Path, batch: &Batch) {
+    if batch.rescan {
+        cache.forget(&[root.to_path_buf()]);
+    } else if !batch.changes.is_empty() {
+        let paths: Vec<PathBuf> = batch.changes.iter().map(|change| root.join(&change.path)).collect();
+        cache.forget(&paths);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +482,41 @@ mod tests {
         files.sort();
         assert_eq!(&files[under(&files, Path::new("a/b"))], [PathBuf::from("a/b/c"), PathBuf::from("a/b/d")]);
         assert!(under(&files, Path::new("z")).is_empty());
+    }
+
+    #[test]
+    fn the_watcher_lets_the_search_cache_go_of_what_changed() {
+        use crate::project::testing::TempProject;
+        use crate::search::TextCache;
+        use crate::search::cache::DEFAULT_CAP_BYTES;
+        use std::time::{Duration, Instant};
+
+        let folder = TempProject::new(&[("a.rs", "one"), ("sub/b.rs", "two")]);
+        let files = vec![PathBuf::from("a.rs"), PathBuf::from("sub/b.rs")];
+        let cache = Arc::new(TextCache::new(DEFAULT_CAP_BYTES, Duration::ZERO));
+        let watcher = Watcher::start_with(&folder.root, {
+            let (cache, root) = (cache.clone(), folder.root.clone());
+            move |batch: Batch| forget_kept_text(&cache, &root, &batch)
+        })
+        .unwrap();
+        cache.set_watched(&folder.root, true);
+        cache.fill(&folder.root, &files, || false);
+        assert_eq!(cache.held().files, 2);
+
+        // Written by another program: the watcher's own thread lets go of
+        // the file, and the next search reads what is on disk now.
+        folder.write("a.rs", "three");
+        let start = Instant::now();
+        while cache.held().files != 1 {
+            watcher.flush();
+            assert!(start.elapsed() < Duration::from_secs(5), "the cache was never told");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(cache.reader(&folder.root, &files).text(0).as_deref().map(String::as_str), Some("three"));
+
+        // When the system has lost track, the whole folder goes.
+        cache.fill(&folder.root, &files, || false);
+        forget_kept_text(&cache, &folder.root, &Batch { rescan: true, ..Batch::default() });
+        assert_eq!(cache.held().files, 0);
     }
 }
