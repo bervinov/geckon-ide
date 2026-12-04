@@ -1,0 +1,294 @@
+# geckon roadmap
+
+Written 2026-12-04, after the git, debugger, problems and keys work. It covers
+roughly the next six working sessions. It is a plan, not a promise: each stage
+ends with a check, and what the check finds may reorder what follows.
+
+Status, 2026-12-04, end of day: stages 1 to 4 are done, in code and under
+test; of stages 5 and 6, what needs neither the screen nor an Apple account is
+done. What is left is yours: stage 0 (commits, a remote, a look at the
+screen), the on-screen benchmark and a day of use (stage 5), and signing and
+updates (stage 6). Everything since commit `a2ee743` is still uncommitted.
+
+## Where geckon stands
+
+About 44,000 lines of Rust on GPUI, 285 tests, and 14 more that are run by
+hand: the ones that need a real language server or debugger, and the
+measurements.
+
+| Area | Has | Does not have |
+|---|---|---|
+| Editing | multi-cursor, folds, find/replace, search in files, soft wrap, sticky scroll, two panes | vim mode, snippets of its own |
+| Languages | tree-sitter colours for 14 languages; LSP for Rust, Go, C/C++, Python, TypeScript: completion, hover, rename, format, quick fixes, references, problems list | language extensions |
+| Git | changes, side-by-side diff, commit of files or single changes, discard or revert one change, branches, push/pull/fetch and fetch in the background, blame, history of the branch and of a file, merge conflicts, stash | rebase, a graph of branches |
+| Debugging | DAP with LLDB: breakpoints with conditions and hit counts, stepping, variables, run to cursor, stdin | other adapters tested for real |
+| AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching | the agent using the debugger, checks against a real model |
+| App | settings file and screen, start screen, own keys, themes, session, terminal, benchmark harness, headless measurements, recovery of unsaved text, crash log, optional auto-save | updates, signing |
+
+## What the survey found
+
+Four things matter more than any missing feature.
+
+1. **Most of the work is not committed.** The repository has 6 commits. On top
+   of them sit, at the end of 2026-12-04, about 14,000 changed lines in
+   tracked files and 28 files, some 11,700 lines, git has never seen, with no
+   remote. One wrong command loses weeks.
+2. **Nobody has looked at it.** Every check so far reads state: what a panel
+   would say, where the cursor is. No check looks at pixels, and screen access
+   was declined, so layout, colour and clipping defects are unknown, not absent.
+3. **Losing text was possible.** There was no recovery of unsaved buffers
+   after a crash or a forced quit, no crash log, and files were re-read only
+   when the window became active. Stage 1 dealt with this; see there.
+4. **Speed has not been measured since the last 20,000 lines.** The benchmark
+   harness exists (`scripts/bench.sh`), the numbers are old.
+
+## The direction
+
+Cursor is moving to agents that work away from the editor: subagents, plugins,
+cloud and mobile. Zed is filling in the editor around its agent: a git graph,
+agent threads, external agents, local models. (From their public changelogs as
+of late 2026; I read summaries, not every entry.)
+
+A one-person editor cannot match either list. It can be the place where the
+agent and the tools of the editor are one thing. geckon already has, built in
+and under test, what an agent needs to check its own work: the problems list,
+the debugger, the terminal, the diff with single changes. None of that is wired
+to the agent yet. That wiring is cheap now and is what neither a plugin nor a
+cloud agent gets for free.
+
+So the order is: make the ground safe, then make the agent use what is here,
+then fill the gaps that hurt in daily use, then measure.
+
+## Stages
+
+### 0. Safe ground (half a session, partly yours)
+
+- Commit what exists, in a handful of commits by area. Yours to say.
+- A remote, if you want one. Yours to set up.
+- A 30-minute walk through the app with a checklist I write, so the visual
+  defects become a list.
+
+Done when: `git status` is clean, and there is a list of what looked wrong.
+
+### 1. Never lose text (done 2026-12-04)
+
+Why first: an editor is trusted with text before anything else.
+
+What there is now:
+
+- The text of every tab with unsaved changes is written to a record beside
+  the session two seconds after it changes, and before its file is written
+  over by a save. A record goes when its text is saved or given up. Records
+  found at start were left by a run that did not end properly: their text
+  comes back, each in its tab, still unsaved, and one undo gives the file as
+  it is on disk. (`src/recovery.rs`)
+- A panic is written to `crash.log` beside the session, with where it
+  happened and how the program got there. "Open Crash Log" in the command
+  palette shows it. (`src/crash.rs`)
+- While the window is in front, every two seconds: open files that something
+  else wrote to are read again; folders that something was made, removed or
+  renamed in cause the list of files to be read again; so do a commit or a
+  checkout made outside. A file with unsaved changes is never replaced:
+  the status bar says so once, and saving asks "Overwrite", "Reload from
+  Disk" or "Cancel".
+- `"auto_save": true` in the settings saves a file two to four seconds after
+  the last change, and at once when the window stops being the one in front,
+  as it is, without tidying or formatting. The settings, keys and MCP files
+  are left for a save by hand.
+
+What the check found:
+
+- A test starts a second process that keeps a record, kills it with SIGKILL
+  and finds the text. Another ends a window without a question, opens the
+  next and finds three tabs back, one of them of a file deleted meanwhile.
+  That is the layer below the window and the layer of the window, each for
+  real; the two together in the built app, killed while someone types, has
+  not been done, because that needs the screen.
+- The cost is what is typed in the last two seconds before a crash, and for
+  a text over 1 MB, what is typed since the last pause of two seconds. A
+  text over 32 MB is not kept aside at all.
+- A record is given to the system, not forced to the disk, and a save still
+  writes the file in place. The editor being killed loses nothing; a power
+  cut in the seconds after a save still can. Closing that needs a forced
+  flush on every save, which costs tens of milliseconds each time. Not done.
+- Polling, not a watcher. Not noticed until the window is left and come back
+  to: a file written in place that is not open (its git mark goes stale), and
+  a file made in a folder that had none. At most 4,000 folders are looked at.
+- Whether two seconds of polling can be felt in the idle numbers is for the
+  benchmark of stage 5. By design it is a timer, one `stat` per open file on
+  the main thread and one per folder off it, and no frame.
+
+### 2. The agent sees what the editor sees (done 2026-12-04)
+
+Why: this is the direction above, and the parts exist.
+
+What there is now:
+
+- Tools `problems`, `find_definition` and `find_references`, answered by the
+  language server; a file that is not open is opened for the question and
+  closed after it. (`src/tools.rs`, `src/language_servers.rs`)
+- After a batch of edits, the problems the language server reports that were
+  not there before the turn are added to the last edit's result, and the chat
+  says how many new errors and warnings the edits left.
+- A conversation past `ai_summarise_at_tokens` (150,000 by default) is
+  summarised by the model with the same prompt and tools, so the request is
+  read from the cache; the summary and anything after it go on.
+- The tokens of the last request and of the whole chat are in the panel's
+  header; checkpoints are written with the chat, with the text of the files
+  they can restore, up to 8 MB.
+- A turn that reaches 40 requests is told to stop and report instead of
+  failing.
+
+What the check found:
+
+- The "done when" test runs against a fake language server and a scripted
+  model over a local HTTP server: the edit breaks a caller, the model gets
+  the new error in the edit's result, asks for the references and fixes the
+  caller. Nothing was run against a real model or a real language server.
+- A language server checks open files as they are typed; a caller in a file
+  that is not open may only show its error after a save or a build.
+- An edit batch can wait up to about two seconds for a server that follows
+  the file and has nothing to say.
+- The summary threshold is a setting because the context size of each model
+  was not looked up. A single turn that outgrows the context still fails.
+  Going back to a checkpoint from before a summary starts the conversation
+  afresh.
+
+### 3. Review what the agent changed (done 2026-12-04)
+
+Why: it is what makes handing an agent a large task safe, and it is the
+gesture people know Cursor by.
+
+What there is now:
+
+- Cmd-Shift-R, "Review Assistant's Changes", or the link under the turn's
+  "Changed …" note goes through the files of the last turn that changed
+  files, one by one, in the diff view, against the file as it was before the
+  turn. Y keeps a change, U undoes it, Shift-Y and Shift-U do all of the
+  file, `]` and `[` go to the next and previous file. Undoing is an edit in
+  the tab, unsaved, that Cmd-Z takes back; a file the assistant made and
+  nobody saved is closed when all of it is undone. The chat says how it
+  went: "Review done: 2 changes kept, 2 changes undone."
+- In the diff of your own changes, U reverts the change at hand to the last
+  commit, in the tab, unsaved. (The gutter's "Revert Change" did this before
+  for the change at the cursor.)
+
+What the check found:
+
+- The "done when" test: a scripted turn edits two files and creates a third;
+  from the keyboard one change is kept, one undone, a file passed over and
+  come back to, the created file undone, the rest kept. Nothing reaches the
+  disk until saved.
+- Only the last turn that changed files is reviewed. A review left half way
+  is taken up where it was; one finished is not shown again.
+- Starting a review marks that turn's edit cards kept: from then on the
+  review is where they are undone.
+
+### 4. Git for every day (done 2026-12-04)
+
+Why: these are the reasons one still leaves for a terminal.
+
+What there is now:
+
+- "Git: Branch History" and "Git: File History" list the last 500 commits
+  (of a file, through renames); a commit opens what it did to a file in the
+  diff view, read-only.
+- A file a merge left conflicts in has both sides tinted. With the cursor in
+  one, the status bar offers "Take ours", "Take theirs", "Take both", also
+  in the palette, with "Git: Next Conflict" and "Git: Abort Merge".
+- A pull that stops at conflicts says so and what to do. While merging, the
+  changes panel says how many files still have conflicts, its button is
+  "Commit merge", it refuses while a file still has markers or is unsaved,
+  and with no message of its own it uses git's ("Merge branch …").
+- "Git: Stash Changes" and "Git: Unstash" (new files included; refused while
+  a tab has unsaved changes, because a stash takes what is on disk).
+- Every `git_fetch_minutes` (5 by default, 0 for never) the other side is
+  asked what is new, quietly; the branch's ↑↓ counts show it. Not in a
+  benchmark run.
+
+What the check found:
+
+- The "done when" test runs against a bare repository in a temporary folder:
+  the background fetch shows ↓1, the pull stops at a conflict, a commit is
+  refused, both sides are taken, the file saved, the merge committed with two
+  parents, its diff seen in the history, a stash made and brought back.
+- A rebase that stops (`pull.rebase = true` in the user's git settings) is
+  not recognised as a merge: the conflicts are still tinted and resolvable,
+  but continuing the rebase needs the terminal.
+- A file's history, following renames, leaves merge commits out.
+- No keys of their own for these yet: the palette and the status bar.
+
+### 5. Measure and use it (half done 2026-12-04; the rest needs the screen and you)
+
+Why: speed is half of what geckon is for, and use finds what tests do not.
+
+Done: the measurements that need no screen, in `src/measure.rs` and two
+ignored tests in `src/workspace.rs`. They print tables and check nothing:
+`cargo test --release --offline -- --ignored measure_ frame_times --nocapture
+--test-threads 1`. On this Mac, release build, 2026-12-04:
+
+| What | Time |
+|---|---|
+| Open a 100 MB file (2.26 million lines), plain text or Rust | 34–37 ms |
+| Memory for it | 100–214 MB (the higher figure counts the read buffer the allocator keeps) |
+| Type a character in its middle; undo | under 50 µs |
+| Find every "fn " in it (up to 10,000) | 14 ms |
+| Save it | 66–76 ms |
+| List a folder of 100,000 files in 1,000 folders | 120–130 ms |
+| Go to file: match a query against them | 13–15 ms per keystroke |
+| Find in files, a word in one file in 1,000 (all files read) | 1.9–2.5 s |
+| Find in files, a common word (stops at 2,000 matches) | 13 ms |
+| Git: what changed, in that folder | 200 ms (off the main thread, after every save) |
+| Git: the last 500 commits | 7 ms |
+| From the end of the pause in typing to a suggestion on show, with a model on this machine that answers at once | 0.5 ms, after the 350 ms pause |
+| The whole window laid out and painted, without a screen | 0.44–0.48 ms |
+
+What the check found:
+
+- A 100 MB file is not where geckon is slow; a large repository is. Find in
+  files reads one file at a time, about 40,000 files a second. Reading them
+  on all 12 cores at once, in batches, was tried and measured: 4.0–4.3 s
+  against 2.5 s, three runs each, nothing else running. It was taken out
+  again; why parallel reads are slower here (the file system's locks, the
+  slower cores holding up each batch) is not known, and a work-stealing
+  version is the next thing to try.
+- Git's status of that folder takes 200 ms. It runs off the main thread
+  after every save, so it delays the marks in the file list, not typing.
+- How long a real model takes to suggest is not measured: that is a paid
+  request, and tests make none.
+
+Left: the on-screen benchmark against the old numbers and Zed, and time to
+the first frame, need an unlocked screen and nobody at the machine for four
+minutes (`scripts/bench.sh`); and your day of using geckon on geckon, with a
+list of stumbles in order of annoyance.
+
+### 6. Out of the workshop (partly done 2026-12-04; the rest needs you)
+
+Done:
+
+- A settings screen (Cmd-,): every setting with what it does, changed with a
+  click or from the keyboard, checked by the same rules as the file and
+  written to it at once; what the file has that the screen does not show is
+  kept. "Open Settings File" opens the JSON.
+- A start screen in an empty window: what there is to do, each with its keys
+  as they are bound now, the recent folders, and, on a first run, where the
+  API key goes.
+
+Left, and why: signing and notarisation need an Apple developer account, and
+updates need a signed app and somewhere to publish it. Both are yours.
+
+## Left out on purpose
+
+Vim mode, extensions, collaboration, remote development, cloud agents, a model
+of our own. Each is weeks of work and none is why someone would pick geckon.
+Vim mode is the first to reconsider if daily use asks for it.
+
+## Questions the plan depends on
+
+| Question | How it is answered | Stage |
+|---|---|---|
+| What looks wrong on screen? | your walk through the checklist | 0 |
+| Do outside changes to files show up? | answered: within two seconds while the window is in front, under test; not yet watched on screen | 1 |
+| How long can an agent session run? | the panel now counts tokens and summarises; a real task still has to be run | 2 |
+| Is Tab fast enough to be on by default? | geckon's own share is 0.5 ms after a 350 ms pause; the model's time needs a real (paid) request | 5 |
+| Did the new features cost speed? | `scripts/bench.sh` against the old numbers | 5 |
