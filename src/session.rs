@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::editor::Terms;
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Session {
     pub folder: Option<PathBuf>,
@@ -13,10 +15,23 @@ pub struct Session {
     pub tabs: Vec<PathBuf>,
     /// The file that was on screen.
     pub active: Option<PathBuf>,
+    /// The files that were in the second pane, if the tabs were in two.
+    pub beside: Vec<PathBuf>,
+    /// The file on show in the pane that did not have the keyboard.
+    pub resting: Option<PathBuf>,
+    /// The share of the width the first of two panes had.
+    pub split: Option<f32>,
     /// How the panels beside the editor were arranged.
     pub panels: Option<Panels>,
     /// The folders opened lately, the latest first.
     pub recent: Vec<PathBuf>,
+    /// The lines with breakpoints in each file, counted from nought.
+    pub breakpoints: Vec<(PathBuf, Vec<usize>)>,
+    /// What must hold for some of them to stop the program: the file and
+    /// line of each such breakpoint, and its terms.
+    pub conditions: Vec<(PathBuf, usize, Terms)>,
+    /// Whether a program being debugged is let run on when it panics.
+    pub pass_errors: bool,
 }
 
 /// The widths of the two panels beside the editor, in points, and whether
@@ -52,7 +67,30 @@ impl Session {
             folder: path(&saved["folder"]),
             tabs: saved["tabs"].as_array()?.iter().filter_map(path).collect(),
             active: path(&saved["active"]),
+            beside: saved["beside"].as_array().into_iter().flatten().filter_map(path).collect(),
+            resting: path(&saved["resting"]),
+            split: saved["split"].as_f64().map(|share| share as f32),
             recent: saved["recent"].as_array().into_iter().flatten().filter_map(path).collect(),
+            breakpoints: saved["breakpoints"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|file| {
+                    let lines = file["lines"].as_array()?.iter().filter_map(|line| Some(line.as_u64()? as usize)).collect();
+                    Some((path(&file["file"])?, lines))
+                })
+                .collect(),
+            conditions: saved["conditions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|kept| {
+                    let said = |key: &str| kept[key].as_str().map(str::to_string);
+                    let terms = Terms { condition: said("when"), hits: said("hits") };
+                    Some((path(&kept["file"])?, kept["line"].as_u64()? as usize, terms))
+                })
+                .collect(),
+            pass_errors: saved["pass_errors"] == true,
             panels: (|| {
                 let panels = &saved["panels"];
                 Some(Panels {
@@ -73,7 +111,17 @@ impl Session {
             "folder": self.folder,
             "tabs": self.tabs,
             "active": self.active,
+            "beside": self.beside,
+            "resting": self.resting,
+            "split": self.split,
             "recent": self.recent,
+            "breakpoints": self.breakpoints.iter().map(|(file, lines)| json!({"file": file, "lines": lines})).collect::<Vec<_>>(),
+            "conditions": self
+                .conditions
+                .iter()
+                .map(|(file, line, terms)| json!({"file": file, "line": line, "when": terms.condition, "hits": terms.hits}))
+                .collect::<Vec<_>>(),
+            "pass_errors": self.pass_errors,
             "panels": self.panels.map(|panels| json!({
                 "side_bar_width": panels.side_bar_width,
                 "side_bar_visible": panels.side_bar_visible,
@@ -100,7 +148,16 @@ mod tests {
             folder: Some("/work/app".into()),
             tabs: vec!["/work/app/src/main.rs".into(), "/work/notes.txt".into()],
             active: Some("/work/notes.txt".into()),
+            beside: vec!["/work/notes.txt".into()],
+            resting: Some("/work/app/src/main.rs".into()),
+            split: Some(0.25),
             recent: vec!["/work/app".into(), "/work/old".into()],
+            breakpoints: vec![("/work/app/src/main.rs".into(), vec![3, 41]), ("/work/app/src/lib.rs".into(), vec![0])],
+            conditions: vec![
+                ("/work/app/src/main.rs".into(), 41, Terms { condition: Some("count > 3".to_string()), hits: None }),
+                ("/work/app/src/lib.rs".into(), 0, Terms { condition: None, hits: Some("5".to_string()) }),
+            ],
+            pass_errors: true,
             panels: Some(Panels {
                 side_bar_width: 300.,
                 side_bar_visible: false,

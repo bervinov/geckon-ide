@@ -10,6 +10,8 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use crate::theme::Role;
+
 use ropey::Rope;
 use tree_sitter::{InputEdit, Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
 
@@ -41,18 +43,18 @@ pub enum Token {
 
 impl Token {
     /// The colour of the token, or `None` for the surrounding text colour.
-    pub fn color(self) -> Option<u32> {
+    pub fn color(self) -> Option<Role> {
         Some(match self {
             Token::Plain => return None,
-            Token::Attribute | Token::Constant => 0xd19a66,
-            Token::Comment => 0x7f848e,
-            Token::Function | Token::Link => 0x61afef,
-            Token::Keyword => 0xc678dd,
-            Token::Operator => 0x56b6c2,
-            Token::Property | Token::Tag | Token::Title => 0xe06c75,
-            Token::Punctuation => 0xabb2bf,
-            Token::String => 0x98c379,
-            Token::Type => 0xe5c07b,
+            Token::Attribute | Token::Constant => Role::TokenConstant,
+            Token::Comment => Role::TokenComment,
+            Token::Function | Token::Link => Role::TokenFunction,
+            Token::Keyword => Role::TokenKeyword,
+            Token::Operator => Role::TokenOperator,
+            Token::Property | Token::Tag | Token::Title => Role::TokenProperty,
+            Token::Punctuation => Role::TokenPunctuation,
+            Token::String => Role::TokenString,
+            Token::Type => Role::TokenType,
         })
     }
 
@@ -382,6 +384,13 @@ impl Syntax {
     /// bytes, giving `after`. Only the part of the tree the edit touched is
     /// parsed again.
     pub fn edit(&mut self, before: &Rope, after: &Rope, range: Range<usize>, new_len: usize) {
+        self.note_edit(before, after, range, new_len);
+        self.parse(after);
+    }
+
+    /// Tells the tree of an edit without parsing yet, for when more edits
+    /// follow at once. [`Self::parse`] is to be called after the last.
+    pub fn note_edit(&mut self, before: &Rope, after: &Rope, range: Range<usize>, new_len: usize) {
         if let Some(tree) = &mut self.tree {
             let new_end = range.start + new_len;
             tree.edit(&InputEdit {
@@ -393,10 +402,9 @@ impl Syntax {
                 new_end_position: point(after, new_end),
             });
         }
-        self.parse(after);
     }
 
-    fn parse(&mut self, rope: &Rope) {
+    pub fn parse(&mut self, rope: &Rope) {
         let mut read = |offset: usize, _: Point| {
             let (chunk, chunk_start, _, _) = rope.chunk_at_byte(offset);
             &chunk.as_bytes()[offset - chunk_start..]
@@ -405,6 +413,33 @@ impl Syntax {
             .parser
             .parse_with_options(&mut read, self.tree.as_ref(), None);
         self.tree = tree;
+    }
+
+    /// Where the bracket that pairs with the one at `offset` is, if the
+    /// tree has that bracket as a piece of syntax with a partner beside it.
+    /// Costs in proportion to the depth of the tree, not to the text.
+    pub fn bracket_partner(&self, offset: usize) -> Option<usize> {
+        let bracket = self.tree.as_ref()?.root_node().descendant_for_byte_range(offset, offset + 1)?;
+        if bracket.is_named() || bracket.byte_range() != (offset..offset + 1) {
+            return None;
+        }
+        let (partner, forward) = match bracket.kind() {
+            "(" => (")", true),
+            "[" => ("]", true),
+            "{" => ("}", true),
+            ")" => ("(", false),
+            "]" => ("[", false),
+            "}" => ("{", false),
+            _ => return None,
+        };
+        // The partner is the nearest sibling of the other kind on that side.
+        let mut sibling = bracket;
+        loop {
+            sibling = if forward { sibling.next_sibling()? } else { sibling.prev_sibling()? };
+            if !sibling.is_named() && sibling.kind() == partner {
+                return Some(sibling.start_byte());
+            }
+        }
     }
 
     /// The token of every byte in `range`. Costs in proportion to the range,

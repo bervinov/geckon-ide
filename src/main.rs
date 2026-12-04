@@ -5,26 +5,45 @@
 mod ai;
 mod ai_completion;
 mod ai_panel;
+mod bench;
 mod buffer;
+mod changes_panel;
 mod command;
+mod crash;
+mod debug_panel;
+mod debugger;
+mod diff_view;
 mod display;
 mod editor;
 mod edits;
 mod file_tree;
 mod find_bar;
+mod frame_log;
 mod git;
 mod inline_edit;
 mod keychain;
+mod keys;
 mod language_servers;
 mod lsp;
+mod mcp;
+#[cfg(test)]
+mod measure;
+mod palette;
 mod picker;
+mod problems_panel;
+mod pictures;
 mod project;
+mod recovery;
+mod rules;
 mod search;
 mod search_panel;
 mod session;
 mod settings;
+mod settings_view;
 mod syntax;
 mod terminal;
+mod theme;
+mod tidy;
 mod tools;
 mod workspace;
 
@@ -40,6 +59,11 @@ use gpui::{
 use workspace::Workspace;
 
 fn main() {
+    frame_log::start();
+    // Before anything that could go wrong: a crash is worth a line in the log.
+    if let Some(session) = session::default_file() {
+        crash::install(crash::log_beside(&session));
+    }
     let path = std::env::args_os().nth(1).map(PathBuf::from);
 
     // Files and folders opened from the Finder, or dropped on the Dock icon,
@@ -52,9 +76,7 @@ fn main() {
     });
 
     app.run(move |cx: &mut App| {
-        editor::bind_keys(cx);
-        terminal::bind_keys(cx);
-        workspace::bind_keys(cx);
+        keys::bind_usual(cx);
         // The workspace handles Quit first so it can ask about unsaved changes;
         // this handler is the fallback when no window is open.
         cx.on_action(|_: &workspace::Quit, cx| cx.quit());
@@ -70,10 +92,15 @@ fn main() {
             // opening it from the menu shows what is wrong with it.
             let (settings, _) = settings::Settings::load(&file);
             settings.apply(cx);
-            cx.set_global(settings::SettingsFile(file));
+            // The user's own keys are beside the settings. What is wrong
+            // with them shows when the file is opened and saved.
+            let file = settings::SettingsFile(file);
+            keys::load(&file.keys(), cx);
+            cx.set_global(file);
         }
 
-        let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
+        let window_size = bench::window_size().unwrap_or(size(px(1100.), px(720.)));
+        let bounds = Bounds::centered(None, window_size, cx);
         let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -84,7 +111,11 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
-                cx.new(|cx| Workspace::with_session(path, session::default_file(), window, cx))
+                cx.new(|cx| {
+                    let mut workspace = Workspace::with_session(path, session::default_file(), window, cx);
+                    bench::start(&mut workspace, window, cx);
+                    workspace
+                })
             },
         )
         .expect("failed to open the main window");
@@ -113,6 +144,8 @@ fn menus() -> Vec<Menu> {
             name: "geckon".into(),
             items: vec![
                 MenuItem::action("Settings…", workspace::OpenSettings),
+                MenuItem::action("Keyboard Shortcuts…", workspace::OpenKeys),
+                MenuItem::action("MCP Servers…", workspace::OpenMcpServers),
                 MenuItem::separator(),
                 MenuItem::action("Quit geckon", workspace::Quit),
             ],
@@ -142,6 +175,15 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Copy", editor::Copy),
                 MenuItem::action("Paste", editor::Paste),
                 MenuItem::action("Select All", editor::SelectAll),
+                MenuItem::action("Select Next Occurrence", editor::SelectNextOccurrence),
+                MenuItem::action("Select All Occurrences", editor::SelectAllOccurrences),
+                MenuItem::action("Add Cursor Above", editor::AddCursorAbove),
+                MenuItem::action("Add Cursor Below", editor::AddCursorBelow),
+                MenuItem::separator(),
+                MenuItem::action("Fold", editor::Fold),
+                MenuItem::action("Unfold", editor::Unfold),
+                MenuItem::action("Fold All", editor::FoldAll),
+                MenuItem::action("Unfold All", editor::UnfoldAll),
                 MenuItem::separator(),
                 MenuItem::action("Edit with AI…", workspace::InlineEdit),
                 MenuItem::action("Quick Fix…", workspace::QuickFix),
@@ -165,12 +207,29 @@ fn menus() -> Vec<Menu> {
         Menu {
             name: "View".into(),
             items: vec![
+                MenuItem::action("Bigger Text", workspace::ZoomIn),
+                MenuItem::action("Smaller Text", workspace::ZoomOut),
+                MenuItem::action("Usual Text Size", workspace::ZoomReset),
+                MenuItem::action("Wrap Long Lines", workspace::ToggleSoftWrap),
+                MenuItem::action("Show or Hide Inlay Hints", workspace::ToggleInlayHints),
+                MenuItem::action("Switch Theme", workspace::SwitchTheme),
+                MenuItem::separator(),
+                MenuItem::action("Command Palette…", workspace::CommandPalette),
+                MenuItem::separator(),
                 MenuItem::action("File Tree", workspace::ToggleFileTree),
                 MenuItem::action("AI Panel", workspace::ToggleAiPanel),
                 MenuItem::action("Terminal", workspace::ToggleTerminal),
+                MenuItem::action("Source Control", workspace::ShowChanges),
+                MenuItem::action("Problems", workspace::ShowProblems),
+                MenuItem::separator(),
+                MenuItem::action("Move Tab to Other Pane", workspace::MoveTabToOtherPane),
+                MenuItem::action("Focus Other Pane", workspace::FocusOtherPane),
+                MenuItem::action("Join Panes", workspace::JoinPanes),
                 MenuItem::separator(),
                 MenuItem::action("Go to File…", workspace::QuickOpen),
                 MenuItem::action("Go to Line…", workspace::GoToLine),
+                MenuItem::action("Go to Symbol in File…", workspace::GoToSymbol),
+                MenuItem::action("Go to Symbol in Project…", workspace::FindSymbol),
                 MenuItem::action("Go to Definition", editor::GoToDefinition),
                 MenuItem::action("Find References", workspace::FindReferences),
                 MenuItem::action("Go Back", workspace::GoBack),
@@ -179,6 +238,43 @@ fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", workspace::NextTab),
                 MenuItem::action("Previous Tab", workspace::PreviousTab),
+            ],
+        },
+        Menu {
+            name: "Git".into(),
+            items: vec![
+                MenuItem::action("Show Source Control", workspace::ShowChanges),
+                MenuItem::action("Show Changes in File", workspace::ShowFileChanges),
+                MenuItem::separator(),
+                MenuItem::action("Switch Branch…", workspace::SwitchBranch),
+                MenuItem::action("New Branch…", workspace::NewBranch),
+                MenuItem::separator(),
+                MenuItem::action("Pull", workspace::GitPull),
+                MenuItem::action("Push", workspace::GitPush),
+                MenuItem::action("Fetch", workspace::GitFetch),
+            ],
+        },
+        Menu {
+            name: "Debug".into(),
+            items: vec![
+                MenuItem::action("Start or Continue", workspace::StartDebugging),
+                MenuItem::action("Pause", workspace::PauseDebugging),
+                MenuItem::action("Restart", workspace::RestartDebugging),
+                MenuItem::action("Stop", workspace::StopDebugging),
+                MenuItem::separator(),
+                MenuItem::action("Step Over", workspace::StepOver),
+                MenuItem::action("Step Into", workspace::StepInto),
+                MenuItem::action("Step Out", workspace::StepOut),
+                MenuItem::action("Run to Cursor", workspace::RunToCursor),
+                MenuItem::separator(),
+                MenuItem::action("Toggle Breakpoint", workspace::ToggleBreakpoint),
+                MenuItem::action("Breakpoint Condition…", workspace::EditBreakpointCondition),
+                MenuItem::action("Breakpoint Hit Count…", workspace::EditBreakpointHits),
+                MenuItem::action("Stop on Panics and Errors", workspace::ToggleStopOnErrors),
+                MenuItem::separator(),
+                MenuItem::action("Choose What to Debug…", workspace::ChooseDebugTarget),
+                MenuItem::action("Configurations…", workspace::OpenDebugConfigurations),
+                MenuItem::action("Show Debugger", workspace::ShowDebug),
             ],
         },
     ]

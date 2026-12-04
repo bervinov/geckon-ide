@@ -7,21 +7,21 @@ use std::ops::Range;
 
 use gpui::{
     ClickEvent, Context, Entity, EventEmitter, Focusable, SharedString, WeakEntity, Window, div,
-    prelude::*, px, rgb,
-};
+    prelude::*, px, };
+use crate::theme::{Role, rgb};
 
 use crate::editor::{Editor, EditorEvent};
 use crate::project::Project;
 use crate::search::Matcher;
 
-const BACKGROUND: u32 = 0x1a1b1e;
-const BORDER: u32 = 0x2c2e33;
-const INPUT: u32 = 0x26282d;
-const TEXT: u32 = 0xd7dae0;
-const DIM: u32 = 0x7f848e;
-const HOVER: u32 = 0x2c313a;
-const ACCENT: u32 = 0x61afef;
-const ERROR: u32 = 0xe06c75;
+const BACKGROUND: Role = Role::Panel;
+const BORDER: Role = Role::Border;
+const INPUT: Role = Role::Input;
+const TEXT: Role = Role::Text;
+const DIM: Role = Role::Dim;
+const HOVER: Role = Role::Selected;
+const ACCENT: Role = Role::Accent;
+const ERROR: Role = Role::Error;
 
 /// Matches beyond this many are not tinted or counted one by one.
 const MAX_MATCHES: usize = 10_000;
@@ -267,19 +267,9 @@ impl FindBar {
             return;
         };
         let matches = matcher.find_all(&text, usize::MAX);
-        let (Some(first), Some(last)) = (matches.first(), matches.last()) else {
+        let Some((span, replaced)) = crate::search::replacing(&text, &matches, &replacement) else {
             return;
         };
-        // One edit from the first match to the last, with the text between
-        // the matches carried over.
-        let mut replaced = String::new();
-        let mut copied_to = first.start;
-        for range in &matches {
-            replaced.push_str(&text[copied_to..range.start]);
-            replaced.push_str(&replacement);
-            copied_to = range.end;
-        }
-        let span = first.start..last.end;
         editor.update(cx, |editor, cx| editor.replace(span, &replaced, cx));
         self.refresh(cx);
     }

@@ -10,6 +10,52 @@ use std::borrow::Cow;
 
 pub const TAB_SIZE: usize = 4;
 
+/// How many indent guides each of `lines` gets: one for every step of
+/// [`TAB_SIZE`] cells its text is indented by, so that code indented once
+/// has one, at the left edge. A blank line carries on the guides that the
+/// code above and below it share, and so does not break them.
+pub fn indent_guides<T: AsRef<str>>(lines: &[T]) -> Vec<usize> {
+    // The indent of each line in cells, or nothing for a blank line.
+    let indents: Vec<Option<usize>> = lines
+        .iter()
+        .map(|line| {
+            let mut cells = 0;
+            for ch in line.as_ref().chars() {
+                match ch {
+                    ' ' => cells += 1,
+                    '\t' => cells += TAB_SIZE - cells % TAB_SIZE,
+                    '\n' | '\r' => break,
+                    _ => return Some(cells),
+                }
+            }
+            None
+        })
+        .collect();
+    // For blank lines: the indent of the nearest code below.
+    let mut below = vec![None; indents.len()];
+    let mut next = None;
+    for (index, indent) in indents.iter().enumerate().rev() {
+        next = indent.or(next);
+        below[index] = next;
+    }
+    let mut above = None;
+    let mut guides = Vec::with_capacity(indents.len());
+    for (index, indent) in indents.iter().enumerate() {
+        let cells = match indent {
+            Some(cells) => {
+                above = Some(*cells);
+                *cells
+            }
+            None => match (above, below[index]) {
+                (Some(above), Some(below)) => above.min(below),
+                (one, other) => one.or(other).unwrap_or(0),
+            },
+        };
+        guides.push(cells.div_ceil(TAB_SIZE));
+    }
+    guides
+}
+
 struct Segment {
     /// Byte offset of the char in the buffer text.
     column: usize,
@@ -126,6 +172,29 @@ pub fn from_visual_column(line: &str, visual_column: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indent_guides_follow_the_code_and_run_through_blank_lines() {
+        let code = [
+            "fn main() {",
+            "    if on {",
+            "        go();",
+            "",
+            "        stop();",
+            "    }",
+            "   ",
+            "\twith_a_tab();",
+            "  \t  odd();",
+            "}",
+            "",
+        ];
+        // One guide for each step of four cells the text goes past; the
+        // blank lines take what the code around them has in common.
+        assert_eq!(indent_guides(&code), [0, 1, 2, 2, 2, 1, 1, 1, 2, 0, 0]);
+        assert_eq!(indent_guides(&["", "    a", ""]), [1, 1, 1]);
+        assert_eq!(indent_guides(&["", "  "]), [0, 0]);
+        assert_eq!(indent_guides::<&str>(&[]), Vec::<usize>::new());
+    }
 
     #[test]
     fn tabs_expand_to_the_next_stop() {

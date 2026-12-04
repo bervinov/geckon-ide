@@ -14,10 +14,7 @@ impl Editor {
     /// The first and last line the selection touches. A selection that ends
     /// at the very start of a line does not take that line in.
     fn selected_lines(&self) -> (usize, usize) {
-        let first = self.buffer.offset_to_position(self.selected_range.start).line;
-        let end = self.buffer.offset_to_position(self.selected_range.end);
-        let last = if end.column == 0 && end.line > first { end.line - 1 } else { end.line };
-        (first, last)
+        self.lines_of(&self.selected_range)
     }
 
     /// Replaces `range` with `text` as one undo step, leaving the selection
@@ -157,7 +154,7 @@ impl Editor {
         };
     }
 
-    /// Cmd-Shift-D: repeats the selected lines below themselves.
+    /// Option-Shift-Down: repeats the selected lines below themselves.
     pub(super) fn duplicate_lines(&mut self, cx: &mut Context<Self>) {
         let (first, last) = self.selected_lines();
         let end = self.buffer.line_end(last);
@@ -188,24 +185,26 @@ impl Editor {
         self.selected_range = start..start;
     }
 
-    /// Page Up and Page Down: moves the cursor by a screenful.
+    /// Page Up and Page Down: moves the cursor by a screenful of rows.
     pub(super) fn page(&mut self, down: bool, select: bool, cx: &mut Context<Self>) {
-        let rows = self
+        let screenful = self
             .layout
             .as_ref()
             .map_or(20, |layout| layout.lines.len().saturating_sub(2))
             .max(1);
-        let position = self.buffer.offset_to_position(self.cursor());
+        let rows = self.rows();
+        let row_text = |row: usize| self.buffer.slice(rows.range(&self.buffer, row));
+        let position = self.row_position(self.cursor());
         let goal = self.goal_column.unwrap_or_else(|| {
-            display::to_visual_column(&self.buffer.line(position.line), position.column)
+            rows.indent(position.line) + display::to_visual_column(&row_text(position.line), position.column)
         });
-        let line = if down {
-            (position.line + rows).min(self.buffer.line_count() - 1)
+        let row = if down {
+            (position.line + screenful).min(rows.count(&self.buffer) - 1)
         } else {
-            position.line.saturating_sub(rows)
+            position.line.saturating_sub(screenful)
         };
-        let column = display::from_visual_column(&self.buffer.line(line), goal);
-        let target = self.buffer.line_start(line) + column;
+        let column = display::from_visual_column(&row_text(row), goal.saturating_sub(rows.indent(row)));
+        let target = rows.range(&self.buffer, row).start + column;
         if select {
             self.select_to(target, cx);
         } else {
@@ -382,6 +381,7 @@ impl Editor {
         };
         self.selected_range = range;
         self.selection_reversed = false;
+        self.extra.clear();
         self.goal_column = None;
         self.buffer.break_undo_group();
         cx.notify();
@@ -572,7 +572,7 @@ mod tests {
         editor.keys("alt-up alt-up alt-up");
         assert_eq!(editor.text(), "o|ne\ntwo\nthree");
 
-        editor.keys("cmd-shift-d");
+        editor.keys("alt-shift-down");
         assert_eq!(editor.text(), "one\no|ne\ntwo\nthree");
         editor.keys("cmd-shift-k");
         assert_eq!(editor.text(), "one\n|two\nthree");

@@ -1,0 +1,140 @@
+//! Not tests: timings of the work that grows with what is opened, taken
+//! without a screen. Each prints a table and checks nothing. Run them with
+//! `cargo test --release --offline -- --ignored measure_ --nocapture
+//! --test-threads 1`; the numbers are what `ROADMAP.md` quotes.
+
+use std::time::{Duration, Instant};
+
+use crate::buffer::Buffer;
+use crate::project::testing::TempProject;
+
+/// Runs `work` and says how long it took.
+fn timed<T>(what: &str, work: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let done = work();
+    println!("{what:<58} {:>10}", shown(start.elapsed()));
+    done
+}
+
+/// The middle of `runs` timings of `work`, which is told which run it is.
+fn typical(what: &str, runs: usize, mut work: impl FnMut(usize)) {
+    let mut times: Vec<Duration> = (0..runs)
+        .map(|run| {
+            let start = Instant::now();
+            work(run);
+            start.elapsed()
+        })
+        .collect();
+    times.sort();
+    println!("{what:<58} {:>10}  (median of {runs}, slowest {})", shown(times[runs / 2]), shown(times[runs - 1]));
+}
+
+fn shown(time: Duration) -> String {
+    match time.as_micros() {
+        micros if micros < 1_000 => format!("{micros} µs"),
+        micros if micros < 1_000_000 => format!("{:.1} ms", micros as f64 / 1_000.),
+        micros => format!("{:.2} s", micros as f64 / 1_000_000.),
+    }
+}
+
+/// What this process has in memory, in megabytes, as the system counts it.
+fn resident_megabytes() -> f64 {
+    let said = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().unwrap();
+    String::from_utf8_lossy(&said.stdout).trim().parse::<f64>().unwrap_or(0.) / 1024.
+}
+
+/// About `megabytes` of text that reads like code, made of geckon's own.
+fn code_text(megabytes: usize) -> String {
+    let piece = concat!(include_str!("workspace.rs"), include_str!("editor.rs"));
+    let mut text = String::with_capacity(megabytes << 20);
+    while text.len() < megabytes << 20 {
+        text.push_str(piece);
+    }
+    text
+}
+
+#[test]
+#[ignore]
+fn measure_a_hundred_megabyte_file() {
+    let folder = TempProject::new(&[]);
+    let text = code_text(100);
+    println!("\nA file of {:.0} MB, {} lines", text.len() as f64 / 1_048_576., text.lines().count());
+    for name in ["big.txt", "big.rs"] {
+        let path = folder.path(name);
+        std::fs::write(&path, &text).unwrap();
+        let before = resident_megabytes();
+        let mut buffer = timed(&format!("open {name}"), || Buffer::open(&path).unwrap());
+        println!("{:<58} {:>7.0} MB", "  memory taken by it", resident_megabytes() - before);
+        timed("  count its lines", || buffer.line_count());
+        let middle = buffer.len() / 2;
+        let middle = (middle..).find(|at| text.is_char_boundary(*at)).unwrap();
+        typical("  type a character in the middle", 50, |_| buffer.replace(middle..middle, "x"));
+        typical("  undo one step", 20, |_| {
+            buffer.undo();
+        });
+        timed("  the whole text as one string", || buffer.text().len());
+        timed("  find every \"fn \" (up to 10,000)", || crate::search::find_all(&buffer.text(), "fn ", 10_000).len());
+        timed("  save", || buffer.save().unwrap());
+        drop(buffer);
+    }
+}
+
+/// Makes `count` files in folders of a hundred, each a few hundred bytes
+/// of code, of which one in a thousand says `needle_of_hay`.
+fn make_repository(folder: &TempProject, count: usize) {
+    for file in 0..count {
+        let dir = folder.root.join(format!("module_{:04}", file / 100));
+        if file % 100 == 0 {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        let rare = if file % 1000 == 0 { "    needle_of_hay();\n" } else { "" };
+        let body = format!("//! Part {file} of a large program.\n\npub fn work_{file}(input: usize) -> usize {{\n    let total = input * {file};\n{rare}    total + 1\n}}\n");
+        std::fs::write(dir.join(format!("file_{file}.rs")), body).unwrap();
+    }
+}
+
+#[test]
+#[ignore]
+fn measure_a_very_large_repository() {
+    use std::sync::atomic::AtomicBool;
+
+    const FILES: usize = 100_000;
+    let folder = TempProject::new(&[]);
+    timed(&format!("make {FILES} files"), || make_repository(&folder, FILES));
+    println!("\nA folder of {FILES} files in {} folders", FILES / 100);
+    let files = timed("list the files, as opening the folder does", || crate::project::walk(&folder.root));
+    assert_eq!(files.len(), FILES);
+    typical("list them again, the disk's cache warm", 5, |_| {
+        crate::project::walk(&folder.root);
+    });
+    for query in ["f", "work", "mod12file", "module_0999/file_99999.rs"] {
+        typical(&format!("go to file: match {query:?}"), 9, |_| {
+            crate::picker::match_files(&files, query);
+        });
+    }
+    let unsaved = std::collections::HashMap::new();
+    for (query, is_regex) in [("needle_of_hay", false), ("input", false), (r"work_\d+7\(", true)] {
+        let matcher = crate::search::Matcher::new(query, is_regex).unwrap();
+        typical(&format!("find in files: {query:?}"), 3, |_| {
+            crate::search::search_files(&folder.root, &files, &unsaved, &matcher, 2_000, &AtomicBool::new(false));
+        });
+    }
+
+    // Git is asked what changed every time a file is saved or the folder changes.
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&folder.root).args(args).output().unwrap().status.success());
+    timed("git: make it a repository and commit everything", || {
+        git(&["init", "-q", "-b", "trunk"]);
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=m", "-c", "user.email=m@example.com", "commit", "-q", "-m", "all"]);
+    });
+    typical("git: what changed, with nothing changed", 5, |_| {
+        crate::git::snapshot(&folder.root);
+    });
+    folder.write("module_0500/file_50000.rs", "changed\n");
+    typical("git: what changed, with one file changed", 5, |_| {
+        crate::git::snapshot(&folder.root);
+    });
+    typical("git: the last 500 commits", 5, |_| {
+        crate::git::history(&folder.root, None, 500);
+    });
+}

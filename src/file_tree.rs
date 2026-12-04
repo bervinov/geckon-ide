@@ -10,20 +10,21 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     ClickEvent, ClipboardItem, Context, Entity, EventEmitter, MouseButton, MouseDownEvent, Pixels,
-    Point, SharedString, Window, anchored, deferred, div, prelude::*, px, rgb, uniform_list,
+    Point, SharedString, Window, anchored, deferred, div, prelude::*, px, uniform_list,
 };
+use crate::theme::{Role, rgb};
 
 use crate::git::FileStatus;
 use crate::project::Project;
 
-const BACKGROUND: u32 = 0x1a1b1e;
-const BORDER: u32 = 0x2c2e33;
-const TEXT: u32 = 0xabb2bf;
-const DIM: u32 = 0x7f848e;
-const HOVER: u32 = 0x26282d;
-const ACTIVE: u32 = 0x2c313a;
-const MODIFIED: u32 = 0xe5c07b;
-const ADDED: u32 = 0x98c379;
+const BACKGROUND: Role = Role::Panel;
+const BORDER: Role = Role::Border;
+const TEXT: Role = Role::SoftText;
+const DIM: Role = Role::Dim;
+const HOVER: Role = Role::Hover;
+const ACTIVE: Role = Role::Selected;
+const MODIFIED: Role = Role::Modified;
+const ADDED: Role = Role::Added;
 
 const ROW_HEIGHT: f32 = 22.;
 const INDENT: f32 = 12.;
@@ -116,10 +117,21 @@ pub struct FileTree {
 
 impl FileTree {
     pub fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
-        // The project changes on every keystroke in a tab; only another
-        // folder means the tree has to be read again.
-        cx.observe(&project, |this, project, cx| {
-            if project.read(cx).root() != this.root.as_deref() {
+        // The project changes on every keystroke in a tab. Only another
+        // folder means the tree has to be read again, and only a change to
+        // the files, or another file in front, that it has to be drawn again.
+        let mut seen = None;
+        cx.observe(&project, move |this, project, cx| {
+            let project = project.read(cx);
+            let in_front = project.active_editor().and_then(|editor| editor.read(cx).buffer().path());
+            let revision = project.revision();
+            if seen.as_ref().is_some_and(|(seen, path): &(u64, Option<PathBuf>)| {
+                *seen == revision && path.as_deref() == in_front
+            }) {
+                return;
+            }
+            seen = Some((revision, in_front.map(Path::to_path_buf)));
+            if project.root() != this.root.as_deref() {
                 this.expanded.clear();
                 this.refresh(cx);
             }
@@ -286,11 +298,11 @@ impl Render for FileTree {
                         .py_1()
                         .rounded_md()
                         .border_1()
-                        .border_color(rgb(0x3a3d44))
-                        .bg(rgb(0x232428))
+                        .border_color(rgb(Role::PopupBorder))
+                        .bg(rgb(Role::Popup))
                         .shadow_lg()
                         .text_size(px(12.))
-                        .text_color(rgb(0xd7dae0))
+                        .text_color(rgb(Role::Text))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             this.menu = None;
                             cx.notify();
@@ -342,8 +354,9 @@ impl Render for FileTree {
                             };
                             let is_active = active.as_deref() == Some(row.path.as_path());
                             let color = match this.project.read(cx).git_status(&row.path) {
-                                Some(FileStatus::Modified) => MODIFIED,
+                                Some(FileStatus::Modified | FileStatus::Deleted) => MODIFIED,
                                 Some(FileStatus::Added) => ADDED,
+                                Some(FileStatus::Conflicted) => Role::Error,
                                 None => TEXT,
                             };
                             items.push(

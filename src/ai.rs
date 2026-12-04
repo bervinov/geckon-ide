@@ -82,6 +82,41 @@ pub enum StreamEvent {
     Failed(String),
 }
 
+/// The tokens one request was charged for, as the API counted them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Usage {
+    /// Tokens of the request that were neither read from the cache nor
+    /// written to it.
+    pub input: u64,
+    /// Tokens of the request read from the cache, at a fraction of the price.
+    pub cache_read: u64,
+    /// Tokens of the request written to the cache for later requests.
+    pub cache_write: u64,
+    pub output: u64,
+}
+
+impl Usage {
+    /// How much the model had before it when it answered: the whole
+    /// request, however it was charged.
+    pub fn context(&self) -> u64 {
+        self.input + self.cache_read + self.cache_write
+    }
+
+    /// Takes in the counts an event of the stream carries. Each count
+    /// there is a running total, so the latest one stands.
+    fn take(&mut self, usage: &Value) {
+        let count = |key: &str, into: &mut u64| {
+            if let Some(count) = usage[key].as_u64() {
+                *into = count;
+            }
+        };
+        count("input_tokens", &mut self.input);
+        count("cache_read_input_tokens", &mut self.cache_read);
+        count("cache_creation_input_tokens", &mut self.cache_write);
+        count("output_tokens", &mut self.output);
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Response {
     /// The content blocks exactly as the API produced them.
@@ -90,6 +125,8 @@ pub struct Response {
     /// Raw input of tool calls whose JSON did not parse, by tool call id.
     /// Their blocks in `content` carry an empty input.
     pub invalid_inputs: Vec<(String, String)>,
+    /// What the request cost in tokens; all zero if the API did not say.
+    pub usage: Usage,
 }
 
 /// One tool call the model made.
@@ -442,12 +479,17 @@ struct ResponseBuilder {
     tool_inputs: Vec<String>,
     invalid_inputs: Vec<(String, String)>,
     stop_reason: String,
+    usage: Usage,
 }
 
 impl ResponseBuilder {
     /// Applies one event and returns what the UI should hear about it, if anything.
     fn apply(&mut self, event: &Value) -> Option<StreamEvent> {
         match event["type"].as_str()? {
+            "message_start" => {
+                self.usage.take(&event["message"]["usage"]);
+                None
+            }
             "content_block_start" => {
                 let index = event["index"].as_u64()? as usize;
                 let block = event["content_block"].clone();
@@ -512,12 +554,14 @@ impl ResponseBuilder {
                 if let Some(stop_reason) = event["delta"]["stop_reason"].as_str() {
                     self.stop_reason = stop_reason.to_string();
                 }
+                self.usage.take(&event["usage"]);
                 None
             }
             "message_stop" => Some(StreamEvent::Done(Response {
                 content: std::mem::take(&mut self.content),
                 stop_reason: std::mem::take(&mut self.stop_reason),
                 invalid_inputs: std::mem::take(&mut self.invalid_inputs),
+                usage: std::mem::take(&mut self.usage),
             })),
             "error" => {
                 let error = &event["error"];
@@ -607,6 +651,21 @@ pub mod testing {
         http_response("200 OK", "text/event-stream", &body)
     }
 
+    /// A streamed response in which the model calls the tool `name` once.
+    pub fn tool_response(id: &str, name: &str, input: serde_json::Value) -> String {
+        let events = [
+            serde_json::json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+            serde_json::json!({"type": "content_block_delta", "index": 0, "delta":
+                {"type": "input_json_delta", "partial_json": input.to_string()}}),
+            serde_json::json!({"type": "content_block_stop", "index": 0}),
+            serde_json::json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+            serde_json::json!({"type": "message_stop"}),
+        ];
+        let body: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+        http_response("200 OK", "text/event-stream", &body)
+    }
+
     pub fn test_client(base_url: String) -> Client {
         Client {
             base_url,
@@ -625,7 +684,7 @@ mod tests {
 
     const ANSWER: &str = concat!(
         "event: message_start\n",
-        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-5-5\"}}\n\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":3000,\"cache_creation_input_tokens\":400,\"output_tokens\":1}}}\n\n",
         "event: content_block_start\n",
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
         "event: ping\n",
@@ -665,6 +724,9 @@ mod tests {
             ],
             stop_reason: "end_turn".into(),
             invalid_inputs: Vec::new(),
+            // The request's counts come with its first event, the answer's
+            // with the last but one.
+            usage: Usage { input: 12, cache_read: 3000, cache_write: 400, output: 5 },
         }
     }
 
@@ -770,6 +832,7 @@ mod tests {
             content: Vec::new(),
             stop_reason: "refusal".into(),
             invalid_inputs: Vec::new(),
+            usage: Usage::default(),
         };
         assert!(!response.is_complete());
     }
@@ -787,6 +850,7 @@ mod tests {
             ],
             stop_reason: "end_turn".into(),
             invalid_inputs: Vec::new(),
+            usage: Usage::default(),
         };
         let kept: Vec<String> = response
             .replay_content()

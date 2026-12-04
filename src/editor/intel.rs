@@ -12,11 +12,11 @@ pub enum Severity {
 }
 
 impl Severity {
-    pub fn color(self) -> u32 {
+    pub fn color(self) -> Role {
         match self {
-            Severity::Error => 0xe06c75,
-            Severity::Warning => 0xe5c07b,
-            Severity::Info => 0x61afef,
+            Severity::Error => Role::Error,
+            Severity::Warning => Role::Warning,
+            Severity::Info => Role::Accent,
         }
     }
 }
@@ -27,6 +27,29 @@ pub struct Diagnostic {
     pub range: Range<usize>,
     pub severity: Severity,
     pub message: String,
+}
+
+/// What a language server would have read with the text though it is not
+/// in it: the type of a name, the name of a parameter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlayHint {
+    /// Where in the text it is shown.
+    pub offset: usize,
+    pub text: String,
+    /// Whether it belongs with what follows it, as the name of a parameter
+    /// does with its argument, rather than with what is before it, as a
+    /// type does with its name. The cursor at its place is on the far side.
+    pub leads: bool,
+}
+
+/// The signature of a function being called, for showing while its
+/// arguments are typed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Signature {
+    /// The signature as the language writes it, on one line.
+    pub label: String,
+    /// The part of it that is the parameter the cursor is at.
+    pub parameter: Option<Range<usize>>,
 }
 
 /// One way to complete the word at the cursor.
@@ -55,6 +78,9 @@ pub(super) struct CompletionMenu {
     /// Indices of the items that fit what has been typed, best first.
     fitting: Vec<usize>,
     selected: usize,
+    /// The items are what whoever offered them found for the text as it is,
+    /// in their order: an edit ends the menu instead of narrowing it.
+    as_found: bool,
 }
 
 /// The completion menu as the window should draw it.
@@ -66,6 +92,9 @@ pub struct CompletionView {
     pub rows: Vec<(SharedString, SharedString)>,
     /// Which of `rows` is selected.
     pub selected: usize,
+    /// The height of the line the menu hangs under, for putting the menu
+    /// over the line where there is no room below.
+    pub line_height: Pixels,
 }
 
 /// Rows the completion menu shows at once.
@@ -92,6 +121,60 @@ impl Editor {
         diagnostics.sort_by_key(|diagnostic| (diagnostic.range.start, diagnostic.severity));
         self.diagnostics = diagnostics;
         cx.notify();
+    }
+
+    /// Replaces the hints shown in the text.
+    pub fn set_inlay_hints(&mut self, mut hints: Vec<InlayHint>, cx: &mut Context<Self>) {
+        if hints.is_empty() && self.inlay_hints.is_empty() {
+            return;
+        }
+        hints.retain(|hint| hint.offset <= self.buffer.len() && !hint.text.is_empty());
+        hints.sort_by_key(|hint| hint.offset);
+        self.inlay_hints = hints;
+        cx.notify();
+    }
+
+    /// Moves the hints along with an edit, until the server sends them
+    /// afresh. One in what was replaced goes; what is typed where one
+    /// stands goes on the side of it the cursor was on.
+    pub(super) fn rebase_inlay_hints(&mut self, edited: &Range<usize>, new_len: usize) {
+        if self.inlay_hints.is_empty() {
+            return;
+        }
+        self.inlay_hints.retain_mut(|hint| {
+            if hint.offset > edited.start && hint.offset < edited.end {
+                return false;
+            }
+            let typed_after = hint.leads && edited.is_empty() && hint.offset == edited.start;
+            let stays = hint.offset < edited.end || typed_after;
+            if !stays {
+                hint.offset = hint.offset - edited.len() + new_len;
+            }
+            true
+        });
+        self.inlay_hints.sort_by_key(|hint| hint.offset);
+    }
+
+    /// The lines of the file in view, by the last frame; those around the
+    /// cursor before there has been one.
+    pub fn lines_in_view(&self) -> Range<usize> {
+        let rows = self.rows();
+        let count = rows.count(&self.buffer);
+        match self.layout.as_ref().filter(|layout| layout.first_line < count) {
+            Some(layout) => {
+                let last = (layout.first_line + layout.lines.len()).clamp(layout.first_line + 1, count) - 1;
+                rows.line(layout.first_line)..rows.line(last) + 1
+            }
+            None => {
+                let line = self.buffer.offset_to_position(self.cursor()).line;
+                line.saturating_sub(50)..(line + 50).min(self.buffer.line_count())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn inlay_hints(&self) -> &[InlayHint] {
+        &self.inlay_hints
     }
 
     /// The most serious problem at the cursor, if it stands on one.
@@ -147,13 +230,32 @@ impl Editor {
     /// Offers `items` for the word that starts at `anchor`. The offer is
     /// dropped if the cursor has left that word in the meantime.
     pub fn show_completions(&mut self, anchor: usize, items: Vec<Completion>, cx: &mut Context<Self>) {
+        // A menu belongs to one cursor.
+        if !self.extra.is_empty() {
+            return;
+        }
         self.completions = Some(CompletionMenu {
             anchor,
             items,
             fitting: Vec::new(),
             selected: 0,
+            as_found: false,
         });
         self.refit_completions();
+        cx.notify();
+    }
+
+    /// Offers `items` as they are, in their order, for the text from
+    /// `anchor` to the cursor; the one taken replaces that text. Whoever
+    /// offers them looks again after every edit, which ends this menu.
+    pub fn offer(&mut self, anchor: usize, items: Vec<Completion>, cx: &mut Context<Self>) {
+        self.completions = (!items.is_empty() && anchor <= self.cursor()).then(|| CompletionMenu {
+            anchor,
+            fitting: (0..items.len()).collect(),
+            items,
+            selected: 0,
+            as_found: true,
+        });
         cx.notify();
     }
 
@@ -164,7 +266,11 @@ impl Editor {
             return;
         };
         let cursor = self.cursor();
-        if !self.selected_range.is_empty() || menu.anchor > cursor || self.completion_anchor() != menu.anchor {
+        if menu.as_found
+            || !self.selected_range.is_empty()
+            || menu.anchor > cursor
+            || self.completion_anchor() != menu.anchor
+        {
             return;
         }
         let typed = self.buffer.slice(menu.anchor..cursor).to_lowercase();
@@ -263,8 +369,12 @@ impl Editor {
         self.buffer.replace(span.clone(), &text);
         self.buffer.break_undo_group();
         self.rebase_highlights(&span, text.len());
+        // The edits are made as one, which says too little about where
+        // text went for other cursors to follow it.
+        self.extra.clear();
         self.completions = None;
         self.hover = None;
+        self.hover_value = None;
         self.marked_range = None;
         self.goal_column = None;
         // Where the cursor was inside replaced text, the arithmetic above can
@@ -281,13 +391,110 @@ impl Editor {
         cx.notify();
     }
 
+    /// The bracket next to the cursor and the one that pairs with it, as
+    /// offsets. Brackets inside strings and comments are not counted.
+    pub(super) fn matching_brackets(&mut self) -> Option<(usize, usize)> {
+        let key = (self.buffer.version(), self.cursor());
+        if let Some((cached, found)) = &self.bracket_match {
+            if *cached == key {
+                return *found;
+            }
+        }
+        let found = (self.mode == Mode::Code && self.selected_range.is_empty())
+            .then(|| self.find_bracket_pair(key.1))
+            .flatten();
+        self.bracket_match = Some((key, found));
+        found
+    }
+
+    fn find_bracket_pair(&self, cursor: usize) -> Option<(usize, usize)> {
+        // The bracket after the cursor, or failing that the one before it.
+        // Nearly always there is none, and that is all the work there is.
+        let len = self.buffer.len();
+        let is_bracket = |offset: &usize| *offset < len && b"([{)]}".contains(&self.buffer.byte(*offset));
+        let in_code = |offset: usize| {
+            let token = self.buffer.tokens(offset..offset + 1);
+            token.is_none_or(|token| !matches!(token[0], Token::String | Token::Comment))
+        };
+        let start = [Some(cursor), cursor.checked_sub(1)]
+            .into_iter()
+            .flatten()
+            .find(|offset| is_bracket(offset) && in_code(*offset))?;
+        // The syntax tree knows the partner at once; the text is searched
+        // only where there is no tree, or the tree does not pair the bracket.
+        match self.buffer.bracket_partner(start) {
+            Some(partner) => Some((start, partner)),
+            None => self.search_for_bracket_partner(start),
+        }
+    }
+
+    /// Finds the partner of the bracket at `start` by counting brackets in
+    /// the text around it.
+    fn search_for_bracket_partner(&self, start: usize) -> Option<(usize, usize)> {
+        /// How far the partner is looked for; a pair further apart than
+        /// this is not on screen together anyway.
+        const REACH: usize = 20_000;
+        const OPEN: &[u8] = b"([{";
+        const CLOSE: &[u8] = b")]}";
+        let cursor = start;
+        // The stretch that is searched begins and ends at the start of a
+        // line, so that it never cuts a character in half.
+        let len = self.buffer.len();
+        let line_start_at = |offset: usize| self.buffer.line_start(self.buffer.offset_to_position(offset).line);
+        let from = line_start_at(cursor.saturating_sub(REACH));
+        let to = match cursor + REACH {
+            end if end >= len => len,
+            end => line_start_at(end).max(cursor),
+        };
+        let text = self.buffer.slice(from..to);
+        let bytes = text.as_bytes();
+        let tokens = self.buffer.tokens(from..to);
+        let is_code = |index: usize| {
+            tokens
+                .as_ref()
+                .is_none_or(|tokens| !matches!(tokens[index], Token::String | Token::Comment))
+        };
+        let start = cursor - from;
+        let bracket = bytes[start];
+        let (forward, partner) = match OPEN.iter().position(|open| *open == bracket) {
+            Some(kind) => (true, CLOSE[kind]),
+            None => (false, OPEN[CLOSE.iter().position(|close| *close == bracket)?]),
+        };
+        let mut depth = 0usize;
+        let mut index = start;
+        loop {
+            if forward {
+                index += 1;
+                if index >= bytes.len() {
+                    return None;
+                }
+            } else {
+                index = index.checked_sub(1)?;
+            }
+            if !is_code(index) {
+                continue;
+            }
+            if bytes[index] == bracket {
+                depth += 1;
+            } else if bytes[index] == partner {
+                if depth == 0 {
+                    return Some((from + start, from + index));
+                }
+                depth -= 1;
+            }
+        }
+    }
+
     /// Where a suggestion for the rest of the line could go: the cursor, if
     /// it stands alone at the end of a line of a file.
     pub fn suggestion_point(&self) -> Option<usize> {
         let cursor = self.cursor();
         let position = self.buffer.offset_to_position(cursor);
         let at_line_end = self.buffer.line(position.line)[position.column..].trim().is_empty();
-        let free = self.selected_range.is_empty() && self.completions.is_none() && self.marked_range.is_none();
+        let free = self.selected_range.is_empty()
+            && self.extra.is_empty()
+            && self.completions.is_none()
+            && self.marked_range.is_none();
         (self.mode == Mode::Code && at_line_end && free).then_some(cursor)
     }
 
@@ -335,7 +542,7 @@ impl Editor {
         if self.mode != Mode::Code || self.buffer.language_name().is_none() {
             return;
         }
-        if self.hover.take().is_some() {
+        if self.hover.take().is_some() | self.hover_value.take().is_some() {
             cx.notify();
         }
         self.hover_timer = None;
@@ -349,6 +556,7 @@ impl Editor {
         self.hover_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(HOVER_DELAY).await;
             this.update(cx, |this, cx| {
+                crate::frame_log::count("on.pointer-rest");
                 this.hover_timer = None;
                 let offset = this.offset_for_point(position);
                 let on_name = this
@@ -382,7 +590,7 @@ impl Editor {
 
     pub(super) fn close_hover(&mut self, cx: &mut Context<Self>) -> bool {
         self.hover_timer = None;
-        let was_open = self.hover.take().is_some();
+        let was_open = self.hover.take().is_some() | self.hover_value.take().is_some();
         if was_open {
             cx.notify();
         }
@@ -392,8 +600,53 @@ impl Editor {
     /// The documentation pop-up: its text, and the window position just
     /// under the name it is about.
     pub fn hover_view(&self) -> Option<(Point<Pixels>, SharedString)> {
-        let (offset, text) = self.hover.as_ref()?;
-        Some((self.point_below(*offset)?, text.clone()))
+        // What the name holds comes first: it is what a program stopped
+        // in the debugger is being looked at for.
+        let (offset, text) = match (&self.hover_value, &self.hover) {
+            (Some((offset, value)), Some((_, text))) => (*offset, format!("{value}\n\n{text}").into()),
+            (Some((offset, value)), None) => (*offset, value.clone()),
+            (None, Some((offset, text))) => (*offset, text.clone()),
+            (None, None) => return None,
+        };
+        Some((self.point_below(offset)?, text))
+    }
+
+    /// Shows what the name at `offset` holds in the program being debugged.
+    pub fn show_value(&mut self, offset: usize, value: &str, cx: &mut Context<Self>) {
+        let value = value.trim().replace('\t', "    ");
+        if value.is_empty() {
+            return;
+        }
+        self.hover_value = Some((offset.min(self.buffer.len()), value.into()));
+        cx.notify();
+    }
+
+    /// What is shown of the value of a name, for tests to read.
+    #[cfg(test)]
+    pub fn shown_value(&self) -> Option<String> {
+        self.hover_value.as_ref().map(|(_, value)| value.to_string())
+    }
+
+    /// The name at `offset` as a debugger would be asked about it: the
+    /// name itself, and before it what it is a part of, as in `self.total`.
+    /// `None` where there is no name.
+    pub fn expression_at(&self, offset: usize) -> Option<String> {
+        let line = self.buffer.offset_to_position(offset.min(self.buffer.len())).line;
+        let start = self.buffer.line_start(line);
+        let text = self.buffer.slice(start..self.buffer.line_end(line));
+        let at = offset.checked_sub(start).filter(|at| text.is_char_boundary(*at))?;
+        let name_start = |end: usize| text[..end].char_indices().rev().take_while(|(_, ch)| is_identifier_char(*ch)).last().map_or(end, |(index, _)| index);
+        let end = at + text[at..].find(|ch| !is_identifier_char(ch)).unwrap_or(text.len() - at);
+        let mut begin = name_start(at);
+        if begin == end {
+            return None;
+        }
+        // What the name is a part of belongs to the question.
+        while text[..begin].ends_with('.') && name_start(begin - 1) < begin - 1 {
+            begin = name_start(begin - 1);
+        }
+        let expression = &text[begin..end];
+        (!expression.starts_with(|ch: char| ch.is_ascii_digit())).then(|| expression.to_string())
     }
 
     /// The window position just under the character at `offset`, by where
@@ -401,13 +654,62 @@ impl Editor {
     fn point_below(&self, offset: usize) -> Option<Point<Pixels>> {
         let layout = self.layout.as_ref()?;
         let position = self.row_position(offset);
-        let shaped = layout.lines.get(position.line.checked_sub(layout.first_line)?)?;
+        let drawn = layout.lines.get(position.line.checked_sub(layout.first_line)?)?;
         let row = self.buffer.slice(self.rows().range(&self.buffer, position.line));
-        let column = display::to_display_column(&row, position.column);
         Some(point(
-            layout.text_origin.x + shaped.x_for_index(column),
+            layout.text_origin.x + drawn.x_for(&row, position.column),
             layout.text_origin.y + layout.line_height * (position.line + 1) as f32,
         ))
+    }
+
+    /// A character was typed: one that opens the arguments of a call, or
+    /// goes on to the next, is the moment to ask for the signature.
+    pub(super) fn signature_after_typing(&mut self, typed: &str, cx: &mut Context<Self>) {
+        if self.mode != Mode::Code || self.buffer.language_name().is_none() || self.acting_at_many {
+            return;
+        }
+        if typed == "(" || typed == "," {
+            cx.emit(EditorEvent::SignatureRequested);
+        }
+    }
+
+    /// The text or the cursor moved while a signature was on show: it may
+    /// be at another parameter now, or out of the call.
+    pub(super) fn signature_may_have_changed(&mut self, cx: &mut Context<Self>) {
+        if self.signature.is_some() {
+            cx.emit(EditorEvent::SignatureRequested);
+        }
+    }
+
+    /// Shows the signature of the call the cursor is in, or takes it away.
+    /// `cursor` is where the cursor was when it was asked for: an answer
+    /// for another place is not shown.
+    pub fn set_signature(&mut self, cursor: usize, signature: Option<Signature>, cx: &mut Context<Self>) {
+        // The cursor has moved on: what it is at now has been asked about.
+        if cursor != self.cursor() {
+            return;
+        }
+        if signature != self.signature {
+            self.signature = signature;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_signature(&mut self, cx: &mut Context<Self>) -> bool {
+        let was_open = self.signature.take().is_some();
+        if was_open {
+            cx.notify();
+        }
+        was_open
+    }
+
+    /// The signature on show, and the window position of the top of the
+    /// cursor, which it is shown above.
+    pub fn signature_view(&self) -> Option<(Point<Pixels>, &Signature)> {
+        let signature = self.signature.as_ref()?;
+        let below = self.point_below(self.cursor())?;
+        let line_height = self.layout.as_ref()?.line_height;
+        Some((point(below.x, below.y - line_height), signature))
     }
 
     /// Keeps the menu in step with a character that was just typed, or asks
@@ -434,14 +736,13 @@ impl Editor {
         }
     }
 
-    #[cfg(test)]
     pub fn has_completion_menu(&self) -> bool {
         self.completions.is_some()
     }
 
     #[cfg(test)]
     pub fn has_hover(&self) -> bool {
-        self.hover.is_some()
+        self.hover.is_some() || self.hover_value.is_some()
     }
 
     /// The labels on offer, best first.
@@ -476,8 +777,78 @@ impl Editor {
             origin,
             rows,
             selected: menu.selected - first,
+            line_height: self.layout.as_ref()?.line_height,
         })
     }
+}
+
+/// Text whose other places on screen are tinted: what is selected, or the
+/// name the cursor is in.
+#[derive(Debug, PartialEq)]
+pub(super) struct Needle {
+    pub(super) text: String,
+    /// Only whole words count, as for a name that was not selected: `a`
+    /// under the cursor does not light up every `a` in the file.
+    pub(super) whole_words: bool,
+}
+
+/// A selection longer than this is not looked for elsewhere.
+const LONGEST_NEEDLE: usize = 200;
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+impl Editor {
+    /// What to tint the other occurrences of, if anything: the selection,
+    /// when it is some text within one line, or else the name the cursor is
+    /// in or right after. Only in code; a prompt has nothing to compare.
+    pub(super) fn occurrence_needle(&self) -> Option<Needle> {
+        if self.mode != Mode::Code || self.masked {
+            return None;
+        }
+        let selection = &self.selected_range;
+        if !selection.is_empty() {
+            if selection.len() > LONGEST_NEEDLE {
+                return None;
+            }
+            let text = self.buffer.slice(selection.clone());
+            let worth_it = !text.contains('\n') && text.trim().chars().count() >= 2;
+            return worth_it.then_some(Needle { text, whole_words: false });
+        }
+        let cursor = self.cursor();
+        // The word the cursor is in, or the one it stands right after.
+        let around = [Some(cursor), cursor.checked_sub(1)];
+        around.into_iter().flatten().find_map(|at| {
+            let range = self.buffer.word_range(at);
+            if range.is_empty() || range.end < cursor {
+                return None;
+            }
+            let text = self.buffer.slice(range);
+            let is_name = text.chars().all(is_word_char) && text.chars().any(|ch| !ch.is_numeric());
+            is_name.then_some(Needle { text, whole_words: true })
+        })
+    }
+}
+
+/// Where `needle` is in `line`, left to right and without overlap.
+pub(super) fn occurrences(line: &str, needle: &Needle) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = line[from..].find(&needle.text) {
+        let range = from + at..from + at + needle.text.len();
+        let before = line[..range.start].chars().next_back();
+        let after = line[range.end..].chars().next();
+        let stands_alone = !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char);
+        if stands_alone || !needle.whole_words {
+            found.push(range.clone());
+            from = range.end;
+        } else {
+            // Not a word of its own; look on from the next character.
+            from = range.start + line[range.start..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -502,6 +873,77 @@ mod tests {
             return Vec::new();
         };
         menu.fitting.iter().map(|index| menu.items[*index].label.clone()).collect()
+    }
+
+    #[gpui::test]
+    fn hints_are_drawn_among_the_text_without_being_in_it(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let text = "let total = add(1, 2);";
+        let mut buffer = Buffer::new_file(Path::new("a.rs"));
+        buffer.replace(0..0, text);
+        let window = cx.add_window(|window, cx| {
+            let editor = Editor::new(buffer, cx);
+            window.focus(&editor.focus_handle);
+            editor
+        });
+        let editor = window.root(cx).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let hint = |offset: usize, text: &str, leads: bool| InlayHint { offset, text: text.to_string(), leads };
+        editor.update(&mut cx, |editor, cx| {
+            // Given out of order, and one of them beyond the text.
+            let hints = vec![hint(16, "left: ", true), hint(9, ": i32", false), hint(400, "lost", false)];
+            editor.set_inlay_hints(hints, cx);
+        });
+        cx.simulate_resize(size(px(600.), px(200.)));
+        cx.run_until_parked();
+
+        editor.read_with(&cx, |editor, _| {
+            assert_eq!(editor.inlay_hints, [hint(9, ": i32", false), hint(16, "left: ", true)]);
+            assert_eq!(editor.buffer.text(), text);
+            let row = &editor.layout.as_ref().unwrap().lines[0];
+            // The row drawn is the text with the hints in it.
+            assert_eq!(row.shaped.len, text.len() + 5 + 6);
+            let drawn_at = |index: usize| row.shaped.x_for_index(index);
+            // A type is read after its name, with the cursor between the
+            // two; the name of a parameter before its argument, with the
+            // cursor at the argument.
+            assert_eq!(row.x_for(text, 9), drawn_at(9));
+            assert_eq!(row.x_for(text, 10), drawn_at(15));
+            assert_eq!(row.x_for(text, 15), drawn_at(20));
+            assert_eq!(row.x_for(text, 16), drawn_at(27));
+            assert_eq!(row.x_for(text, text.len()), drawn_at(text.len() + 11));
+            // A place in a hint is the place the hint is at.
+            let nudge = px(1.);
+            assert_eq!(row.column_at(text, drawn_at(4) + nudge), 4);
+            assert_eq!(row.column_at(text, drawn_at(11) + nudge), 9);
+            assert_eq!(row.column_at(text, drawn_at(15) + nudge), 10);
+            assert_eq!(row.column_at(text, drawn_at(23) + nudge), 16);
+            assert_eq!(row.column_at(text, drawn_at(28) + nudge), 17);
+            assert_eq!(row.column_at(text, drawn_at(33) + px(50.)), text.len());
+        });
+
+        // Typing where a hint stands goes on the side the cursor is on:
+        // after the name of a parameter, before a type.
+        editor.update(&mut cx, |editor, cx| editor.move_to(16, cx));
+        cx.simulate_input("x");
+        editor.update(&mut cx, |editor, cx| editor.move_to(9, cx));
+        cx.simulate_input("s");
+        editor.read_with(&cx, |editor, _| {
+            assert_eq!(editor.buffer.text(), "let totals = add(x1, 2);");
+            assert_eq!(editor.inlay_hints, [hint(10, ": i32", false), hint(17, "left: ", true)]);
+        });
+        // A hint in what is replaced goes with it; those after move along.
+        editor.update(&mut cx, |editor, cx| editor.replace(4..12, "n", cx));
+        editor.read_with(&cx, |editor, _| assert_eq!(editor.inlay_hints, [hint(10, "left: ", true)]));
+
+        // With the setting off the row is the text alone.
+        cx.update(|_, cx| cx.set_global(Settings { inlay_hints: false, ..Default::default() }));
+        editor.update(&mut cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        editor.read_with(&cx, |editor, _| {
+            let row = &editor.layout.as_ref().unwrap().lines[0];
+            assert_eq!((row.shaped.len, row.inlays.len()), (editor.buffer.len(), 0));
+        });
     }
 
     #[gpui::test]
@@ -601,6 +1043,40 @@ mod tests {
     }
 
     #[gpui::test]
+    fn what_a_name_holds_is_shown_with_its_documentation(cx: &mut TestAppContext) {
+        let text = "let sum = self.totals.first + other.len() + 12;\nlet ключ = 1;\n";
+        let editor = cx.new(|cx| Editor::new(Buffer::from_text(text), cx));
+        editor.update(cx, |editor, cx| {
+            // The name the pointer is on is asked about with what it is a
+            // part of, and what follows it is left out.
+            let at = |word: &str| text.find(word).unwrap() + 1;
+            assert_eq!(editor.expression_at(at("sum")).as_deref(), Some("sum"));
+            assert_eq!(editor.expression_at(at("self")).as_deref(), Some("self"));
+            assert_eq!(editor.expression_at(at("totals")).as_deref(), Some("self.totals"));
+            assert_eq!(editor.expression_at(at("first")).as_deref(), Some("self.totals.first"));
+            assert_eq!(editor.expression_at(at("len")).as_deref(), Some("other.len"));
+            assert_eq!(editor.expression_at(text.find("люч").unwrap()).as_deref(), Some("ключ"));
+            // The end of a name is still the name; a number is not one,
+            // nor is what lies between names.
+            assert_eq!(editor.expression_at(text.find(" = self").unwrap()).as_deref(), Some("sum"));
+            assert_eq!(editor.expression_at(at("12")), None);
+            assert_eq!(editor.expression_at(text.find("= self").unwrap()), None);
+            assert_eq!(editor.expression_at(text.len() + 50), None);
+
+            // The value is shown alone, or above the documentation.
+            assert!(!editor.has_hover());
+            editor.show_value(4, "sum = 7\n", cx);
+            assert_eq!(editor.shown_value().as_deref(), Some("sum = 7"));
+            assert!(editor.has_hover());
+            editor.show_hover(4, "let sum: i32", cx);
+            assert!(editor.close_hover(cx));
+            assert!(!editor.has_hover() && editor.shown_value().is_none());
+            editor.show_value(4, "  ", cx);
+            assert!(!editor.has_hover());
+        });
+    }
+
+    #[gpui::test]
     fn documentation_shows_under_the_name_and_goes_when_the_cursor_moves(cx: &mut TestAppContext) {
         cx.update(bind_keys);
         let mut buffer = Buffer::new_file(Path::new("a.rs"));
@@ -656,6 +1132,74 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(asked.borrow().len(), 1);
         assert!((16..22).contains(&asked.borrow()[0]), "{:?}", asked.borrow());
+    }
+
+    #[gpui::test]
+    fn the_name_at_the_cursor_or_the_selection_is_looked_for_elsewhere(cx: &mut TestAppContext) {
+        let mut buffer = Buffer::new_file(Path::new("a.rs"));
+        buffer.replace(0..0, "let total = a + total_a; // total, 42\n\nnext");
+        let window = cx.add_window(|_, cx| Editor::new(buffer, cx));
+        let editor = window.root(cx).unwrap();
+        editor.update(cx, |editor, cx| {
+            let mut needle_at = |range: Range<usize>, editor: &mut Editor| {
+                editor.select_range(range, cx);
+                editor.occurrence_needle().map(|needle| (needle.text, needle.whole_words))
+            };
+            // Inside a name, at its start and right after it.
+            let total = Some(("total".to_string(), true));
+            assert_eq!(needle_at(6..6, editor), total);
+            assert_eq!(needle_at(4..4, editor), total);
+            assert_eq!(needle_at(9..9, editor), total);
+            // A one-letter name counts; a number, a sign and a blank do not.
+            assert_eq!(needle_at(12..12, editor), Some(("a".to_string(), true)));
+            assert_eq!(needle_at(35..35, editor), None);
+            assert_eq!(needle_at(11..11, editor), None);
+            assert_eq!(needle_at(38..38, editor), None);
+            // What is selected is looked for as it is, word or not, unless
+            // it is a single character or runs over the end of a line.
+            assert_eq!(needle_at(4..7, editor), Some(("tot".to_string(), false)));
+            assert_eq!(needle_at(12..13, editor), None);
+            assert_eq!(needle_at(30..42, editor), None);
+        });
+
+        let line = "let total = a + total_a; // total, a";
+        let whole = |text: &str| Needle { text: text.to_string(), whole_words: true };
+        let part = |text: &str| Needle { text: text.to_string(), whole_words: false };
+        assert_eq!(occurrences(line, &whole("total")), [4..9, 28..33]);
+        assert_eq!(occurrences(line, &part("total")), [4..9, 16..21, 28..33]);
+        assert_eq!(occurrences(line, &whole("a")), [12..13, 35..36]);
+        assert_eq!(occurrences("aaaa", &part("aa")), [0..2, 2..4]);
+        assert_eq!(occurrences("éé é", &whole("é")), [5..7]);
+        assert!(occurrences(line, &whole("missing")).is_empty());
+    }
+
+    #[gpui::test]
+    fn the_bracket_at_the_cursor_finds_its_partner(cx: &mut TestAppContext) {
+        let mut buffer = Buffer::new_file(Path::new("a.rs"));
+        let text = "fn f(a: [u8; 2]) { g(\")\"); } // )";
+        buffer.replace(0..0, text);
+        let window = cx.add_window(|_, cx| Editor::new(buffer, cx));
+        let editor = window.root(cx).unwrap();
+        editor.update(cx, |editor, cx| {
+            let mut pair_at = |offset: usize, editor: &mut Editor| {
+                editor.select_range(offset..offset, cx);
+                editor.matching_brackets()
+            };
+            // Before an opener, and after a closer.
+            assert_eq!(pair_at(4, editor), Some((4, 15)));
+            assert_eq!(pair_at(16, editor), Some((15, 4)));
+            assert_eq!(pair_at(8, editor), Some((8, 14)));
+            // Brackets in strings and comments do not pair with code.
+            assert_eq!(pair_at(17, editor), Some((17, text.find(" //").unwrap() - 1)));
+            assert_eq!(pair_at(20, editor), Some((20, 24)));
+            assert_eq!(pair_at(22, editor), None);
+            assert_eq!(pair_at(text.len(), editor), None);
+            assert_eq!(pair_at(1, editor), None);
+            // A selection has no single place to match from.
+            editor.select_range(4..9, cx);
+            assert_eq!(editor.matching_brackets(), None);
+        });
+        cx.run_until_parked();
     }
 
     #[gpui::test]

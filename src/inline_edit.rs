@@ -6,21 +6,22 @@
 use futures::StreamExt;
 use gpui::{
     ClickEvent, Context, Entity, EventEmitter, Focusable, SharedString, Task, WeakEntity, Window,
-    div, prelude::*, px, rgb,
-};
+    div, prelude::*, px, };
+use crate::theme::{Role, rgb};
 use serde_json::json;
 
 use crate::ai::{Client, StreamEvent};
 use crate::editor::{Editor, EditorEvent};
 use crate::project::Project;
+use crate::rules;
 
-const BACKGROUND: u32 = 0x1a1b1e;
-const BORDER: u32 = 0x2c2e33;
-const ACCENT: u32 = 0x61afef;
-const INPUT: u32 = 0x26282d;
-const TEXT: u32 = 0xd7dae0;
-const DIM: u32 = 0x7f848e;
-const ERROR: u32 = 0xe06c75;
+const BACKGROUND: Role = Role::Panel;
+const BORDER: Role = Role::Border;
+const ACCENT: Role = Role::Accent;
+const INPUT: Role = Role::Input;
+const TEXT: Role = Role::Text;
+const DIM: Role = Role::Dim;
+const ERROR: Role = Role::Error;
 
 /// Files larger than this are not sent along as context; the selection is.
 const MAX_CONTEXT_BYTES: usize = 300_000;
@@ -33,7 +34,10 @@ Your whole reply is put into the file in place of the passage, character for cha
 reply with the new text of the passage and nothing else: no explanation before or after, and \
 no Markdown code fence around it. Keep the indentation the passage has now, and keep the lines \
 of it that the instruction does not ask you to change. If the passage is empty, write what \
-should be inserted at that place.";
+should be inserted at that place.
+
+A <project_instructions> block, when there is one, holds what the project asks of assistants; \
+write the passage the way it says.";
 
 pub enum InlineEditEvent {
     /// The bar was closed and the keyboard should go back to the file.
@@ -217,6 +221,9 @@ impl InlineEdit {
             let last_line = buffer.offset_to_position(range.end).line + 1;
             let passage = buffer.slice(range);
             let mut blocks = Vec::new();
+            if let Some(rules) = project.root().and_then(rules::read) {
+                blocks.push(rules.block());
+            }
             if buffer.len() <= MAX_CONTEXT_BYTES {
                 blocks.push(format!("<file path=\"{name}\">\n{}\n</file>", buffer.text()));
             }

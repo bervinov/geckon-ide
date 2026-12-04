@@ -4,6 +4,8 @@
 //! sits on a char boundary. The view layer works in bytes too, because GPUI's
 //! shaped lines index glyphs by byte.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::fs;
 use std::io::{self, Write};
 use std::ops::Range;
@@ -27,23 +29,96 @@ struct Edit {
     start: usize,
     removed: String,
     inserted: String,
+    /// Edits made together, as at several cursors, share a number and are
+    /// undone together; an edit made alone has zero.
+    group: u64,
+    /// What was selected before the first edit of a group and after its
+    /// last, to be put back when the group is undone or redone.
+    before: Option<Vec<Range<usize>>>,
+    after: Option<Vec<Range<usize>>>,
+}
+
+/// A group of edits that is being made.
+struct OpenGroup {
+    id: u64,
+    /// The selections to keep with its first edit, until there is one.
+    before: Option<Vec<Range<usize>>>,
+    /// Whether every edit so far only put text in within a line, as typing
+    /// does. More typing may then join the group.
+    typed: bool,
+}
+
+/// What undoing or redoing a step asks of the view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Undone {
+    /// Where the cursor goes.
+    pub cursor: usize,
+    /// What was selected at that point in the history, the main selection
+    /// first, if the step was made at several cursors.
+    pub selections: Option<Vec<Range<usize>>>,
+    /// The replacements the step made, in the order it made them: what was
+    /// replaced, and how long the text is that took its place.
+    pub changes: Vec<(Range<usize>, usize)>,
+}
+
+/// What a file was on disk when its text was last read or written: enough
+/// to tell later that something else has written to it since.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OnDisk {
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+impl OnDisk {
+    pub fn of(path: &Path) -> Option<Self> {
+        let file = fs::metadata(path).ok()?;
+        Some(Self { modified: file.modified().ok()?, len: file.len() })
+    }
 }
 
 pub struct Buffer {
     rope: Rope,
     path: Option<PathBuf>,
+    /// The file as it was when the text was last in step with it.
+    on_disk: Option<OnDisk>,
     undo_stack: Vec<Edit>,
     redo_stack: Vec<Edit>,
     /// Length of the undo stack at the last save; `None` once that state is unreachable.
     saved_at: Option<usize>,
     /// Blocks merging the next edit into the previous undo entry.
     coalesce_barrier: bool,
+    /// The group of edits being made, if one is.
+    group: Option<OpenGroup>,
+    last_group: u64,
+    /// The last group, if it was typing that more typing may join.
+    typed_group: Option<u64>,
+    /// Edits the syntax tree has been told of but not parsed for: a group
+    /// is parsed once, when all of it is made.
+    unparsed: bool,
+    /// A group is being undone or redone, edit by edit.
+    group_is_being_replayed: bool,
     /// The syntax tree, for a file in a language geckon can highlight.
     syntax: Option<Syntax>,
     /// Counts the changes to the text, so that work derived from it, such as
     /// search results, can tell when it is out of date.
     version: u64,
+    /// The syntax colours last looked up, kept for the next frame.
+    token_cache: RefCell<Option<TokenCache>>,
 }
+
+/// Syntax colours for a stretch of the text as it was at one version.
+struct TokenCache {
+    version: u64,
+    range: Range<usize>,
+    tokens: Vec<Token>,
+}
+
+/// A stretch shorter than this is looked up on its own and not kept: it is
+/// a question about one place, not the text on screen.
+const SHORTEST_KEPT_TOKENS: usize = 512;
+/// How far past the stretch asked for the colours are looked up when the
+/// same text is asked about in another place, which is what scrolling does.
+const TOKEN_MARGIN: usize = 8 * 1024;
 
 impl Buffer {
     pub fn new() -> Self {
@@ -54,11 +129,18 @@ impl Buffer {
         Self {
             rope: Rope::from_str(text),
             path: None,
+            on_disk: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             saved_at: Some(0),
             coalesce_barrier: false,
+            group: None,
+            last_group: 0,
+            typed_group: None,
+            unparsed: false,
+            group_is_being_replayed: false,
             syntax: None,
+            token_cache: RefCell::new(None),
             version: 0,
         }
     }
@@ -71,10 +153,28 @@ impl Buffer {
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
+        // Looked at before it is read: a write that falls between the two
+        // is then taken for a change, which costs a second read and no text.
+        let on_disk = OnDisk::of(path);
         let text = fs::read_to_string(path)?;
         let mut buffer = Self::from_text(&text);
         buffer.set_path(path);
+        buffer.on_disk = on_disk;
         Ok(buffer)
+    }
+
+    /// Whether the file has been written to by something else since the
+    /// text was read from it or saved to it. A file that is gone has not:
+    /// saving just makes it again.
+    pub fn changed_on_disk(&self) -> bool {
+        let now = self.path.as_deref().and_then(OnDisk::of);
+        now.is_some() && now != self.on_disk
+    }
+
+    /// Takes the file as it was `seen` for the one the text is in step
+    /// with: it was read and found to say what the text says.
+    pub fn seen_on_disk(&mut self, seen: Option<OnDisk>) {
+        self.on_disk = seen;
     }
 
     /// Follows the file to a new name on disk. The text and whether it has
@@ -88,6 +188,7 @@ impl Buffer {
         let language = Language::for_path(path).map(|language| language.name);
         if language != self.language_name() {
             self.syntax = Syntax::for_path(path, &self.rope);
+            *self.token_cache.get_mut() = None;
         }
         self.path = Some(path.to_path_buf());
     }
@@ -105,7 +206,9 @@ impl Buffer {
         let mut writer = io::BufWriter::new(fs::File::create(path)?);
         self.rope.write_to(&mut writer)?;
         writer.flush()?;
+        drop(writer);
         self.set_path(path);
+        self.on_disk = OnDisk::of(path);
         self.saved_at = Some(self.undo_stack.len());
         self.coalesce_barrier = true;
         Ok(())
@@ -169,14 +272,69 @@ impl Buffer {
 
     /// The token of every byte in `range`, or `None` for text that is not
     /// highlighted.
+    ///
+    /// What was looked up is kept until the text changes. A frame that shows
+    /// the same text as the last one looks nothing up; and once the same
+    /// text is asked about in a second place, which means it is being
+    /// scrolled, the colours are looked up for some way beyond what was
+    /// asked, so that the frames that follow find theirs ready. Text that
+    /// has just changed is looked up for the stretch asked and no further:
+    /// a key pressed costs what it did.
     pub fn tokens(&self, range: Range<usize>) -> Option<Vec<Token>> {
-        self.syntax
-            .as_ref()
-            .map(|syntax| syntax.tokens(&self.rope, range))
+        let syntax = self.syntax.as_ref()?;
+        let mut cache = self.token_cache.borrow_mut();
+        let known = cache.as_ref().filter(|known| known.version == self.version);
+        if let Some(known) = known
+            && known.range.start <= range.start
+            && range.end <= known.range.end
+        {
+            let from = range.start - known.range.start;
+            return Some(known.tokens[from..from + range.len()].to_vec());
+        }
+        if range.len() < SHORTEST_KEPT_TOKENS {
+            return Some(syntax.tokens(&self.rope, range));
+        }
+        let wide = match known {
+            Some(_) => {
+                let end = (range.end + TOKEN_MARGIN).min(self.len()).max(range.end);
+                range.start.saturating_sub(TOKEN_MARGIN)..end
+            }
+            None => range.clone(),
+        };
+        let tokens = syntax.tokens(&self.rope, wide.clone());
+        let from = range.start - wide.start;
+        let wanted = tokens[from..from + range.len()].to_vec();
+        *cache = Some(TokenCache { version: self.version, range: wide, tokens });
+        Some(wanted)
+    }
+
+    /// Where the bracket pairing with the one at `offset` is, when the
+    /// syntax tree knows.
+    pub fn bracket_partner(&self, offset: usize) -> Option<usize> {
+        self.syntax.as_ref()?.bracket_partner(offset)
     }
 
     pub fn len(&self) -> usize {
         self.rope.len_bytes()
+    }
+
+    /// The byte at `offset`, which must be inside the text.
+    pub fn byte(&self, offset: usize) -> u8 {
+        self.rope.byte(offset)
+    }
+
+    /// The text as it is now, to be read on another thread. Costs nothing
+    /// to take: the text is shared until one of the two changes.
+    pub fn snapshot(&self) -> Rope {
+        self.rope.clone()
+    }
+
+    /// The number of lines as `str::lines` counts them: a newline at the
+    /// very end does not begin another line.
+    pub fn text_line_count(&self) -> usize {
+        let len = self.rope.len_bytes();
+        let open_last_line = len > 0 && self.rope.byte(len - 1) != b'\n';
+        self.rope.len_lines() - 1 + usize::from(open_last_line)
     }
 
     /// Number of lines; a trailing newline yields a final empty line.
@@ -190,6 +348,35 @@ impl Buffer {
         let trimmed = text.trim_end_matches(['\n', '\r']).len();
         text.truncate(trimmed);
         text
+    }
+
+    /// The lines from `first` on, each with its line ending. A line is
+    /// copied only where the text is kept in pieces across it.
+    pub fn lines_from(&self, first: usize) -> impl Iterator<Item = Cow<'_, str>> {
+        self.rope.lines_at(first.min(self.rope.len_lines())).map(Cow::from)
+    }
+
+    /// The lines above `line` that have text on them, nearest first: each
+    /// with how far its text is indented, in cells, a tab reaching the next
+    /// multiple of `tab`. Walks the text once, however far it is followed.
+    pub fn indents_above(&self, line: usize, tab: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let mut lines = self.rope.lines_at(line.min(self.rope.len_lines()));
+        let mut at = line.min(self.rope.len_lines());
+        std::iter::from_fn(move || {
+            loop {
+                let text = lines.prev()?;
+                at -= 1;
+                let mut cells = 0;
+                for ch in text.chars() {
+                    match ch {
+                        ' ' => cells += 1,
+                        '\t' => cells += tab - cells % tab,
+                        '\n' | '\r' => break,
+                        _ => return Some((at, cells)),
+                    }
+                }
+            }
+        })
     }
 
     pub fn line_start(&self, line: usize) -> usize {
@@ -313,7 +500,8 @@ impl Buffer {
             self.saved_at = None;
         }
 
-        let coalesced = !self.coalesce_barrier
+        let coalesced = self.group.is_none()
+            && !self.coalesce_barrier
             && removed.is_empty()
             && !text.contains('\n')
             && self.saved_at != Some(self.undo_stack.len())
@@ -327,13 +515,66 @@ impl Buffer {
                 adjacent
             });
         if !coalesced {
+            let (group, before) = match &mut self.group {
+                Some(group) => {
+                    group.typed &= removed.is_empty() && !text.contains('\n');
+                    (group.id, group.before.take())
+                }
+                None => (0, None),
+            };
             self.undo_stack.push(Edit {
                 start: range.start,
                 removed,
                 inserted: text.to_string(),
+                group,
+                before,
+                after: None,
             });
         }
         self.coalesce_barrier = false;
+    }
+
+    /// Starts a group of edits that are undone together, as the edits one
+    /// key makes at several cursors. `selections` are what is selected now,
+    /// the main selection first. A group of `typing` joins the typing right
+    /// before it, so that a word typed at several cursors is one step.
+    pub fn begin_group(&mut self, selections: Vec<Range<usize>>, typing: bool) {
+        let joined = self.undo_stack.last().map(|last| last.group).filter(|last| {
+            typing
+                && !self.coalesce_barrier
+                && *last != 0
+                && self.typed_group == Some(*last)
+                && self.saved_at != Some(self.undo_stack.len())
+        });
+        let id = joined.unwrap_or_else(|| {
+            self.last_group += 1;
+            self.last_group
+        });
+        self.group = Some(OpenGroup {
+            id,
+            before: joined.is_none().then_some(selections),
+            typed: typing,
+        });
+    }
+
+    /// Ends the group; `selections` are what is selected after it.
+    pub fn end_group(&mut self, selections: Vec<Range<usize>>) {
+        let Some(group) = self.group.take() else {
+            return;
+        };
+        if let Some(last) = self.undo_stack.last_mut().filter(|last| last.group == group.id) {
+            last.after = Some(selections);
+            self.typed_group = group.typed.then_some(group.id);
+        }
+        self.parse_what_was_put_off();
+    }
+
+    fn parse_what_was_put_off(&mut self) {
+        if std::mem::take(&mut self.unparsed) {
+            if let Some(syntax) = &mut self.syntax {
+                syntax.parse(&self.rope);
+            }
+        }
     }
 
     /// Stops the next edit from merging into the previous undo entry,
@@ -342,24 +583,55 @@ impl Buffer {
         self.coalesce_barrier = true;
     }
 
-    /// Reverts the last edit and returns the cursor offset to restore.
-    pub fn undo(&mut self) -> Option<usize> {
-        let edit = self.undo_stack.pop()?;
-        self.apply(edit.start..edit.start + edit.inserted.len(), &edit.removed);
-        let cursor = edit.start + edit.removed.len();
-        self.redo_stack.push(edit);
+    /// Takes back the last edit, or the last group of them.
+    pub fn undo(&mut self) -> Option<Undone> {
+        let group = self.undo_stack.last()?.group;
+        let mut undone = Undone { cursor: 0, selections: None, changes: Vec::new() };
+        // The tree is parsed once for the whole group.
+        let alone = group == 0;
+        self.group_is_being_replayed = !alone;
+        while let Some(edit) = self.undo_stack.pop_if(|edit| edit.group == group) {
+            let replaced = edit.start..edit.start + edit.inserted.len();
+            undone.changes.push((replaced.clone(), edit.removed.len()));
+            self.apply(replaced, &edit.removed);
+            undone.cursor = edit.start + edit.removed.len();
+            if edit.before.is_some() {
+                undone.selections = edit.before.clone();
+            }
+            self.redo_stack.push(edit);
+            if alone {
+                break;
+            }
+        }
+        self.group_is_being_replayed = false;
+        self.parse_what_was_put_off();
         self.coalesce_barrier = true;
-        Some(cursor)
+        Some(undone)
     }
 
-    /// Reapplies the last undone edit and returns the cursor offset to restore.
-    pub fn redo(&mut self) -> Option<usize> {
-        let edit = self.redo_stack.pop()?;
-        self.apply(edit.start..edit.start + edit.removed.len(), &edit.inserted);
-        let cursor = edit.start + edit.inserted.len();
-        self.undo_stack.push(edit);
+    /// Makes the last undone edit again, or the last undone group of them.
+    pub fn redo(&mut self) -> Option<Undone> {
+        let group = self.redo_stack.last()?.group;
+        let mut redone = Undone { cursor: 0, selections: None, changes: Vec::new() };
+        let alone = group == 0;
+        self.group_is_being_replayed = !alone;
+        while let Some(edit) = self.redo_stack.pop_if(|edit| edit.group == group) {
+            let replaced = edit.start..edit.start + edit.removed.len();
+            redone.changes.push((replaced.clone(), edit.inserted.len()));
+            self.apply(replaced, &edit.inserted);
+            redone.cursor = edit.start + edit.inserted.len();
+            if edit.after.is_some() {
+                redone.selections = edit.after.clone();
+            }
+            self.undo_stack.push(edit);
+            if alone {
+                break;
+            }
+        }
+        self.group_is_being_replayed = false;
+        self.parse_what_was_put_off();
         self.coalesce_barrier = true;
-        Some(cursor)
+        Some(redone)
     }
 
     fn apply(&mut self, range: Range<usize>, text: &str) {
@@ -371,7 +643,12 @@ impl Buffer {
         self.rope.remove(start..end);
         self.rope.insert(start, text);
         if let (Some(syntax), Some(before)) = (&mut self.syntax, before) {
-            syntax.edit(&before, &self.rope, range, text.len());
+            if self.group.is_some() || self.group_is_being_replayed {
+                syntax.note_edit(&before, &self.rope, range, text.len());
+                self.unparsed = true;
+            } else {
+                syntax.edit(&before, &self.rope, range, text.len());
+            }
         }
     }
 }
@@ -389,6 +666,60 @@ fn is_word_char(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_made_together_are_undone_together() {
+        let mut buffer = Buffer::from_text("a b");
+        // One key at two cursors, twice: typing that is one step to undo.
+        for (first, second) in [(0, 2), (1, 4)] {
+            buffer.begin_group(vec![first..first, second..second], true);
+            buffer.replace(first..first, "x");
+            buffer.replace(second + 1..second + 1, "x");
+            buffer.end_group(vec![first + 1..first + 1, second + 2..second + 2]);
+        }
+        assert_eq!(buffer.text(), "xxa xxb");
+        // A group that is not typing stands alone.
+        buffer.begin_group(vec![2..2, 6..6], false);
+        buffer.replace(2..3, "");
+        buffer.replace(5..6, "");
+        buffer.end_group(vec![2..2, 5..5]);
+        assert_eq!(buffer.text(), "xx xx");
+
+        let undone = buffer.undo().unwrap();
+        assert_eq!((buffer.text().as_str(), undone.selections), ("xxa xxb", Some(vec![2..2, 6..6])));
+        let undone = buffer.undo().unwrap();
+        assert_eq!((buffer.text().as_str(), undone.selections), ("a b", Some(vec![0..0, 2..2])));
+        assert!(!buffer.is_dirty());
+        let redone = buffer.redo().unwrap();
+        assert_eq!((buffer.text().as_str(), redone.selections), ("xxa xxb", Some(vec![2..2, 6..6])));
+        let redone = buffer.redo().unwrap();
+        assert_eq!((buffer.text().as_str(), redone.selections), ("xx xx", Some(vec![2..2, 5..5])));
+        assert!(buffer.redo().is_none());
+        // An edit made alone is still taken back alone.
+        buffer.replace(0..0, "y");
+        assert_eq!(buffer.undo(), Some(Undone { cursor: 0, selections: None, changes: vec![(0..1, 0)] }));
+        assert_eq!(buffer.text(), "xx xx");
+    }
+
+    #[test]
+    fn a_highlighted_file_follows_edits_made_together() {
+        let mut buffer = Buffer::new_file(Path::new("a.rs"));
+        buffer.replace(0..0, "fn a() {}\nfn b() {}\n");
+        buffer.begin_group(vec![3..3, 13..13], false);
+        buffer.replace(3..4, "first");
+        buffer.replace(17..18, "second");
+        buffer.end_group(vec![8..8, 23..23]);
+        assert_eq!(buffer.text(), "fn first() {}\nfn second() {}\n");
+        // The tree was parsed once, after both: its colours are those of
+        // the same text read fresh.
+        let mut fresh = Buffer::new_file(Path::new("a.rs"));
+        fresh.replace(0..0, &buffer.text());
+        assert_eq!(buffer.tokens(0..buffer.len()), fresh.tokens(0..fresh.len()));
+        buffer.undo();
+        let mut fresh = Buffer::new_file(Path::new("a.rs"));
+        fresh.replace(0..0, &buffer.text());
+        assert_eq!(buffer.tokens(0..buffer.len()), fresh.tokens(0..fresh.len()));
+    }
 
     #[test]
     fn lines_exclude_line_endings() {
@@ -446,11 +777,11 @@ mod tests {
         let mut buffer = Buffer::from_text("hello world");
         buffer.replace(0..5, "goodbye");
         assert_eq!(buffer.slice(0..buffer.len()), "goodbye world");
-        assert_eq!(buffer.undo(), Some(5));
+        assert_eq!(buffer.undo().map(|undone| undone.cursor), Some(5));
         assert_eq!(buffer.slice(0..buffer.len()), "hello world");
-        assert_eq!(buffer.redo(), Some(7));
+        assert_eq!(buffer.redo().map(|redone| redone.cursor), Some(7));
         assert_eq!(buffer.slice(0..buffer.len()), "goodbye world");
-        assert_eq!(buffer.redo(), None);
+        assert!(buffer.redo().is_none());
     }
 
     #[test]
@@ -461,9 +792,9 @@ mod tests {
         }
         buffer.break_undo_group();
         buffer.replace(3..3, "d");
-        assert_eq!(buffer.undo(), Some(3));
+        assert_eq!(buffer.undo().map(|undone| undone.cursor), Some(3));
         assert_eq!(buffer.slice(0..buffer.len()), "abc");
-        assert_eq!(buffer.undo(), Some(0));
+        assert_eq!(buffer.undo().map(|undone| undone.cursor), Some(0));
         assert_eq!(buffer.len(), 0);
     }
 
@@ -499,6 +830,50 @@ mod tests {
         let language = Language::for_path(buffer.path().unwrap()).unwrap();
         let syntax = Syntax::new(language, &rope).unwrap();
         syntax.tokens(&rope, 0..buffer.len())
+    }
+
+    #[test]
+    fn colours_kept_from_an_earlier_frame_are_the_ones_a_fresh_look_gives() {
+        let mut buffer = Buffer::new_file(Path::new("main.rs"));
+        let text = "/// Adds.\nfn add(a: u32, b: u32) -> u32 {\n    a + b // sum\n}\n\n".repeat(900);
+        buffer.replace(0..0, &text);
+        let fresh = fresh_tokens(&buffer);
+        let kept = |buffer: &Buffer| {
+            let cache = buffer.token_cache.borrow();
+            cache.as_ref().map(|cache| cache.range.clone())
+        };
+
+        // A screenful, as a frame asks for it, and the same again.
+        let screen = 20_000..23_000;
+        assert_eq!(buffer.tokens(screen.clone()).unwrap(), fresh[screen.clone()]);
+        assert_eq!(kept(&buffer), Some(screen.clone()));
+        assert_eq!(buffer.tokens(screen.clone()).unwrap(), fresh[screen.clone()]);
+
+        // Scrolled a little: looked up well past what is on screen, so that
+        // the next frames, and a question about one place, are answered
+        // from what is kept.
+        let scrolled = 20_100..23_100;
+        assert_eq!(buffer.tokens(scrolled.clone()).unwrap(), fresh[scrolled.clone()]);
+        let wide = kept(&buffer).unwrap();
+        assert_eq!(wide, scrolled.start - TOKEN_MARGIN..scrolled.end + TOKEN_MARGIN);
+        for range in [24_000..27_000, 15_000..18_000, 22_222..22_223] {
+            assert_eq!(buffer.tokens(range.clone()).unwrap(), fresh[range]);
+            assert_eq!(kept(&buffer), Some(wide.clone()));
+        }
+        // One place far away is answered on its own, and what is kept stays.
+        assert_eq!(buffer.tokens(50_000..50_010).unwrap(), fresh[50_000..50_010]);
+        assert_eq!(kept(&buffer), Some(wide.clone()));
+        // The ends of the text are as far as it goes.
+        let last = buffer.len() - 3_000..buffer.len();
+        assert_eq!(buffer.tokens(0..3_000).unwrap(), fresh[0..3_000]);
+        assert_eq!(buffer.tokens(last.clone()).unwrap(), fresh[last.clone()]);
+        assert_eq!(kept(&buffer).unwrap().end, buffer.len());
+
+        // Changed text is looked up afresh, for what was asked and no more.
+        buffer.replace(20_500..20_500, "/* ");
+        let fresh = fresh_tokens(&buffer);
+        assert_eq!(buffer.tokens(screen.clone()).unwrap(), fresh[screen.clone()]);
+        assert_eq!(kept(&buffer), Some(screen));
     }
 
     #[test]

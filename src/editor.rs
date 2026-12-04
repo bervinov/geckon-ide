@@ -4,9 +4,11 @@
 //! `EditorElement` draws only the lines inside the viewport, so a frame costs
 //! the same for a ten-line file and a million-line file.
 
+use std::collections::HashMap;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -16,14 +18,21 @@ use gpui::{
     KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     Rgba, ScrollWheelEvent, ShapedLine, SharedString, Style, TextRun, TouchPhase, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, size,
 };
+use crate::theme::{Role, rgb, rgba};
 
+mod breakpoints;
 mod commands;
+mod conflicts;
+mod cursors;
+mod folds;
 mod intel;
+mod pinned;
 mod rows;
 
-pub use intel::{Completion, Diagnostic, Severity};
+pub use breakpoints::Terms;
+pub use intel::{Completion, CompletionView, Diagnostic, InlayHint, Severity, Signature};
 
 use rows::Rows;
 
@@ -32,23 +41,39 @@ use crate::display;
 use crate::edits::rebase;
 use crate::git::{self, LineChange};
 use crate::settings::Settings;
+use crate::tidy;
+use cursors::{Each, Selection};
 use crate::syntax::Token;
 
-const BACKGROUND: u32 = 0x1e1f22;
-const TEXT: u32 = 0xd7dae0;
-const CURRENT_LINE: u32 = 0x26282d;
-const LINE_NUMBER: u32 = 0x5c6370;
-const ACTIVE_LINE_NUMBER: u32 = 0xabb2bf;
-const SELECTION: u32 = 0x3d6fb480;
-const CURSOR: u32 = 0x61afef;
-const PROMPT_BACKGROUND: u32 = 0x26282d;
-const AI_EDIT: u32 = 0x3fb95030;
-const LINE_ADDED: u32 = 0x3fb950;
-const LINE_MODIFIED: u32 = 0x61afef;
-const LINE_REMOVED: u32 = 0xe06c75;
-const SEARCH_MATCH: u32 = 0xe5c07b38;
-const ACTIVE_SEARCH_MATCH: u32 = 0xe5c07b90;
-const PLACEHOLDER: u32 = 0x5c6370;
+const BACKGROUND: Role = Role::Background;
+/// The line under the lines kept at the top of a file.
+const PINNED_EDGE: Role = Role::PinnedEdge;
+const TEXT: Role = Role::Text;
+const CURRENT_LINE: Role = Role::CurrentLine;
+const LINE_NUMBER: Role = Role::LineNumber;
+const ACTIVE_LINE_NUMBER: Role = Role::ActiveLineNumber;
+const SELECTION: Role = Role::Selection;
+const CURSOR: Role = Role::Cursor;
+const PROMPT_BACKGROUND: Role = Role::Input;
+const AI_EDIT: Role = Role::AiEdit;
+const CONFLICT_OURS: Role = Role::ConflictOurs;
+const CONFLICT_THEIRS: Role = Role::ConflictTheirs;
+const LINE_ADDED: Role = Role::LineAdded;
+const LINE_MODIFIED: Role = Role::LineModified;
+const LINE_REMOVED: Role = Role::LineRemoved;
+const MATCHING_BRACKET: Role = Role::MatchingBracket;
+/// The other places on screen where the selected text, or the name at the
+/// cursor, occurs.
+const OCCURRENCE: Role = Role::Occurrence;
+/// The thin lines that show how deep code is indented.
+const INDENT_GUIDE: Role = Role::IndentGuide;
+const SEARCH_MATCH: Role = Role::SearchMatch;
+const ACTIVE_SEARCH_MATCH: Role = Role::ActiveSearchMatch;
+const PLACEHOLDER: Role = Role::Placeholder;
+const BREAKPOINT: Role = Role::Breakpoint;
+const CONDITIONAL_BREAKPOINT: Role = Role::ConditionalBreakpoint;
+const BREAKPOINT_NUMBER: Role = Role::BreakpointNumber;
+const STOPPED_LINE: Role = Role::StoppedLine;
 
 /// A pause this long between wheel events starts a new scroll gesture.
 const SCROLL_GESTURE_GAP: Duration = Duration::from_millis(100);
@@ -57,14 +82,28 @@ const SCROLL_GESTURE_GAP: Duration = Duration::from_millis(100);
 const AXIS_SWITCH_DISTANCE: f32 = 6.;
 const AXIS_SWITCH_RATIO: f32 = 2.;
 
-const SCROLLBAR_THUMB: u32 = 0xffffff2e;
-const SCROLLBAR_THUMB_DRAGGED: u32 = 0xffffff5c;
+const SCROLLBAR_THUMB: Role = Role::ScrollbarThumb;
+const SCROLLBAR_THUMB_DRAGGED: Role = Role::ScrollbarThumbDragged;
 /// Width of the strip along an edge in which a scrollbar takes clicks.
 const SCROLLBAR_TRACK: f32 = 12.;
+/// How many cells the view keeps free beside a cursor it follows sideways.
+const SIDE_MARGIN_CELLS: usize = 2;
+/// Lines are never wrapped narrower than this, however narrow the view.
+const MIN_WRAP_CELLS: usize = 20;
 /// Space between the thumb and the sides of its strip.
 const SCROLLBAR_INSET: f32 = 2.;
 /// The thumb never gets shorter than this, so it can always be grabbed.
 const SCROLLBAR_MIN_THUMB: f32 = 28.;
+
+/// Drawn after a line that has lines folded under it.
+const FOLD_MARK: &str = "…";
+/// Drawn beside the number of a line: folded, and one that could be.
+const FOLDED_ARROW: &str = "▸";
+const FOLDABLE_ARROW: &str = "▾";
+
+/// Text up to this size is compared with the last commit in the frame that
+/// shows it.
+const COMPARED_IN_FRAME: usize = 64 * 1024;
 
 /// The line height assumed before the first frame has measured the real one.
 const LINE_HEIGHT: f32 = 20.;
@@ -124,6 +163,18 @@ actions!(
         ShowCompletions,
         ShowHover,
         FormatDocument,
+        PeekChange,
+        RevertChange,
+        NextChange,
+        PreviousChange,
+        SelectNextOccurrence,
+        SelectAllOccurrences,
+        AddCursorAbove,
+        AddCursorBelow,
+        Fold,
+        Unfold,
+        FoldAll,
+        UnfoldAll,
     ]
 );
 
@@ -173,7 +224,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", Outdent, context),
         KeyBinding::new("alt-up", MoveLineUp, context),
         KeyBinding::new("alt-down", MoveLineDown, context),
-        KeyBinding::new("cmd-shift-d", DuplicateLine, context),
+        KeyBinding::new("alt-shift-down", DuplicateLine, context),
         KeyBinding::new("cmd-shift-k", DeleteLine, context),
         KeyBinding::new("pageup", PageUp, context),
         KeyBinding::new("pagedown", PageDown, context),
@@ -187,6 +238,16 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-space", ShowCompletions, context),
         KeyBinding::new("cmd-i", ShowHover, context),
         KeyBinding::new("alt-shift-f", FormatDocument, context),
+        KeyBinding::new("cmd-alt-d", PeekChange, context),
+        KeyBinding::new("cmd-alt-z", RevertChange, context),
+        KeyBinding::new("f7", NextChange, context),
+        KeyBinding::new("shift-f7", PreviousChange, context),
+        KeyBinding::new("cmd-d", SelectNextOccurrence, context),
+        KeyBinding::new("cmd-shift-l", SelectAllOccurrences, context),
+        KeyBinding::new("cmd-alt-up", AddCursorAbove, context),
+        KeyBinding::new("cmd-alt-down", AddCursorBelow, context),
+        KeyBinding::new("cmd-alt-[", Fold, context),
+        KeyBinding::new("cmd-alt-]", Unfold, context),
     ]);
 }
 
@@ -216,12 +277,17 @@ pub enum EditorEvent {
     Next,
     /// Tab was pressed in a one-line field.
     Tab,
+    /// A picture was pasted into a message box, which holds only text.
+    PastedPicture(gpui::Image),
     /// The word at the cursor could use completions from a language server.
     CompletionRequested,
     /// The user wants to see where the name at the cursor is defined.
     DefinitionRequested,
     /// Documentation is wanted for the name at this offset.
     HoverRequested(usize),
+    /// The cursor may be among the arguments of a call, whose signature
+    /// would be worth seeing.
+    SignatureRequested,
     /// A completion was put into the file; this is the item as the language
     /// server sent it.
     CompletionAccepted(serde_json::Value),
@@ -242,6 +308,83 @@ enum Motion {
     DocEnd,
 }
 
+/// A row as it is drawn: its shaped text, and how far in from the left edge
+/// of the text it starts. The rest of a wrapped line is set in as far as
+/// the line is indented.
+#[derive(Default)]
+struct DrawnRow {
+    shaped: ShapedLine,
+    indent: Pixels,
+    /// What is drawn in the row that is not in the text, in order.
+    inlays: Vec<Inlay>,
+}
+
+/// A hint drawn in a row: other text among the row's own.
+struct Inlay {
+    /// The display column of the row's own text it is drawn before.
+    at: usize,
+    /// How many bytes of the drawn row it takes.
+    len: usize,
+    /// Whether it belongs with what follows it, so that the cursor at its
+    /// place is drawn after it.
+    leads: bool,
+}
+
+impl DrawnRow {
+    /// How far from the left edge of the text a column of the row is.
+    fn x_for(&self, text: &str, column: usize) -> Pixels {
+        let column = display::to_display_column(text, column);
+        let before = |inlay: &&Inlay| inlay.at < column || (inlay.at == column && inlay.leads);
+        let hints: usize = self.inlays.iter().take_while(before).map(|inlay| inlay.len).sum();
+        self.indent + self.shaped.x_for_index(column + hints)
+    }
+
+    /// The column of the row nearest to a place that far from the left edge.
+    /// A place in a hint is where the hint is.
+    fn column_at(&self, text: &str, x: Pixels) -> usize {
+        let mut index = self.shaped.closest_index_for_x(x - self.indent);
+        let mut hints = 0;
+        for inlay in &self.inlays {
+            let start = inlay.at + hints;
+            if index <= start {
+                break;
+            }
+            if index < start + inlay.len {
+                index = start + inlay.len;
+            }
+            hints += inlay.len;
+        }
+        display::from_display_column(text, index - hints)
+    }
+
+    /// Where the row's text ends.
+    fn right(&self) -> Pixels {
+        self.indent + self.shaped.width
+    }
+}
+
+/// Makes room in `runs` for a run of other text at byte `at` of what they style.
+fn insert_run(runs: &mut Vec<TextRun>, at: usize, inserted: TextRun) {
+    let mut start = 0;
+    for index in 0..runs.len() {
+        let end = start + runs[index].len;
+        if at <= start {
+            runs.insert(index, inserted);
+            return;
+        }
+        if at < end {
+            let mut rest = runs[index].clone();
+            rest.len = end - at;
+            runs[index].len = at - start;
+            runs.insert(index + 1, inserted);
+            runs.insert(index + 2, rest);
+            return;
+        }
+        start = end;
+    }
+    runs.push(inserted);
+}
+
 /// What the last frame drew, kept for mouse hit-testing and input-method queries.
 struct Layout {
     /// Window position of row 0, column 0, with the scroll offset applied.
@@ -253,11 +396,16 @@ struct Layout {
     version: u64,
     /// The first row drawn.
     first_line: usize,
-    /// Shaped text of the visible rows, starting at `first_line`.
-    lines: Vec<ShapedLine>,
+    /// The visible rows as drawn, starting at `first_line`.
+    lines: Vec<DrawnRow>,
     scrollbars: Vec<Scrollbar>,
     /// The part of the window the editor was drawn in.
     bounds: Bounds<Pixels>,
+    /// The width of the strip of line numbers, and of one character.
+    gutter_width: Pixels,
+    cell_width: Pixels,
+    /// The lines kept at the top of the view, over the rows there.
+    pinned: Vec<usize>,
 }
 
 /// One scrollbar as it was drawn.
@@ -398,8 +546,25 @@ pub struct Editor {
     /// Draw every character as an asterisk, as a password field does.
     masked: bool,
     buffer: Buffer,
+    /// The main selection, and whether its cursor is at its start.
     selected_range: Range<usize>,
     selection_reversed: bool,
+    /// The other cursors, when there are several, in text order.
+    extra: Vec<Selection>,
+    /// A key is being acted on at one cursor after another.
+    acting_at_many: bool,
+    /// What is folded away: for each fold the text it hides, from the end
+    /// of the line that heads it to the end of the last line under it.
+    folds: Vec<Range<usize>>,
+    /// The rows of a file with the folds as they are now, and the version
+    /// of the text they were laid out for, which matters where long lines
+    /// are wrapped: other rows do not depend on the text.
+    fold_rows: Rows,
+    rows_version: u64,
+    /// How many cells wide the rows of a file are, where long lines wrap.
+    wrap_cells: Option<usize>,
+    /// The pointer is on the line numbers.
+    gutter_hovered: bool,
     /// Text being composed by an input method.
     marked_range: Option<Range<usize>>,
     /// Visual column kept while the cursor moves vertically.
@@ -416,25 +581,55 @@ pub struct Editor {
     reveal: Option<usize>,
     highlights: Vec<Highlight>,
     next_highlight_id: u64,
+    /// Git has the file as one a merge left conflicts in.
+    conflicted: bool,
+    /// The conflicts in the text, as of a version of it.
+    conflicts: Vec<git::Conflict>,
+    conflicts_version: Option<u64>,
     /// Closing brackets and quotes the editor added itself and the user has
     /// not moved away from. Typing one of them steps over it.
     auto_closers: Vec<Range<usize>>,
     /// Problems a language server found, in text order.
     diagnostics: Vec<Diagnostic>,
+    /// What a language server would have read with the text, in text order.
+    inlay_hints: Vec<InlayHint>,
     completions: Option<intel::CompletionMenu>,
     /// Documentation on show: where the name it is about starts, and the text.
     hover: Option<(usize, SharedString)>,
+    /// What the name the pointer rests on holds in a program being
+    /// debugged, shown with the documentation or without it.
+    hover_value: Option<(usize, SharedString)>,
+    /// The signature of the call the cursor is among the arguments of.
+    signature: Option<Signature>,
     /// Counts down to asking for documentation once the pointer has come to rest.
     hover_timer: Option<gpui::Task<()>>,
     /// How the line could go on, as suggested by the AI: the offset it
     /// belongs at, which is the cursor, and the text.
     suggestion: Option<(usize, SharedString)>,
+    /// The pair of brackets at the cursor, with the text version and cursor
+    /// it was found for.
+    bracket_match: Option<((u64, usize), Option<(usize, usize)>)>,
     /// The file as of the last commit, if it is in a git repository.
-    git_base: Option<String>,
-    /// The lines that differ from `git_base`, in order, and the version of
-    /// the text they were worked out for.
+    git_base: Option<Arc<str>>,
+    /// Which commit last changed each line of `git_base`.
+    git_blame: Option<git::FileBlame>,
+    /// Counts the times `git_blame` was set, for those who show it.
+    git_blame_stamp: u64,
+    /// The comparison with `git_base` under way off the main thread, and
+    /// the version of the text it is for.
+    line_changes_task: Option<(u64, gpui::Task<()>)>,
+    /// The stretches that differ from `git_base` and the marks they give
+    /// the gutter, in order, and the version of the text they were worked
+    /// out for.
+    hunks: Vec<git::Hunk>,
     line_changes: Vec<(usize, LineChange)>,
     line_changes_version: Option<u64>,
+    /// Where the program being debugged is to stop: the start of each such
+    /// line, in order. And the start of the line it has stopped at.
+    breakpoints: Vec<usize>,
+    /// What must hold for some of them to stop the program, by where each is.
+    breakpoint_terms: HashMap<usize, breakpoints::Terms>,
+    stopped: Option<usize>,
     /// Search results to tint, in text order, and which of them is current.
     search_matches: Vec<Range<usize>>,
     active_search_match: Option<usize>,
@@ -453,6 +648,13 @@ impl Editor {
             buffer,
             selected_range: 0..0,
             selection_reversed: false,
+            extra: Vec::new(),
+            acting_at_many: false,
+            folds: Vec::new(),
+            fold_rows: Rows::Lines,
+            rows_version: 0,
+            wrap_cells: None,
+            gutter_hovered: false,
             marked_range: None,
             goal_column: None,
             scroll: point(px(0.), px(0.)),
@@ -462,15 +664,29 @@ impl Editor {
             reveal: None,
             highlights: Vec::new(),
             next_highlight_id: 0,
+            conflicted: false,
+            conflicts: Vec::new(),
+            conflicts_version: None,
             auto_closers: Vec::new(),
             diagnostics: Vec::new(),
+            inlay_hints: Vec::new(),
             completions: None,
             hover: None,
+            hover_value: None,
+            signature: None,
             hover_timer: None,
             suggestion: None,
+            bracket_match: None,
             git_base: None,
+            git_blame: None,
+            git_blame_stamp: 0,
+            line_changes_task: None,
+            hunks: Vec::new(),
             line_changes: Vec::new(),
             line_changes_version: None,
+            breakpoints: Vec::new(),
+            breakpoint_terms: HashMap::new(),
+            stopped: None,
             search_matches: Vec::new(),
             active_search_match: None,
             is_selecting: false,
@@ -495,6 +711,15 @@ impl Editor {
             mode: Mode::Line,
             placeholder: placeholder.into(),
             ..Self::new(Buffer::new(), cx)
+        }
+    }
+
+    /// Changes what an empty field says is to be typed into it.
+    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let placeholder = placeholder.into();
+        if placeholder != self.placeholder {
+            self.placeholder = placeholder;
+            cx.notify();
         }
     }
 
@@ -527,6 +752,7 @@ impl Editor {
         let end = range.end.min(self.buffer.len());
         self.selected_range = range.start.min(end)..end;
         self.selection_reversed = false;
+        self.extra.clear();
         self.marked_range = None;
         self.goal_column = None;
         self.reveal = Some(self.selected_range.start);
@@ -580,8 +806,10 @@ impl Editor {
     /// Replaces the edited text, e.g. after opening another file.
     pub fn set_buffer(&mut self, buffer: Buffer, cx: &mut Context<Self>) {
         self.buffer = buffer;
+        self.clear_folds();
         self.selected_range = 0..0;
         self.selection_reversed = false;
+        self.extra.clear();
         self.marked_range = None;
         self.goal_column = None;
         self.scroll = point(px(0.), px(0.));
@@ -590,8 +818,12 @@ impl Editor {
         self.highlights.clear();
         self.auto_closers.clear();
         self.diagnostics.clear();
+        self.inlay_hints.clear();
         self.completions = None;
         self.git_base = None;
+        self.git_blame = None;
+        self.line_changes_task = None;
+        self.hunks.clear();
         self.line_changes.clear();
         self.line_changes_version = None;
         self.search_matches.clear();
@@ -603,22 +835,195 @@ impl Editor {
     /// Sets what the file is compared against for the change marks in the
     /// gutter: its text as of the last commit, or `None` for no marks.
     pub fn set_git_base(&mut self, base: Option<String>, cx: &mut Context<Self>) {
-        self.git_base = base;
+        self.git_base = base.map(Arc::from);
+        self.line_changes_task = None;
         self.line_changes_version = None;
         cx.notify();
+    }
+
+    /// Where in the window the editor was last drawn, for tests of what is
+    /// laid out around it.
+    #[cfg(test)]
+    pub(crate) fn drawn_in(&self) -> Option<Bounds<Pixels>> {
+        self.layout.as_ref().map(|layout| layout.bounds)
+    }
+
+    /// The commit the file's history was last looked up at, if it was.
+    pub fn git_blame_head(&self) -> Option<&str> {
+        self.git_blame.as_ref().map(|blame| blame.head.as_str())
+    }
+
+    /// Sets who last changed each line of the committed text.
+    pub fn set_git_blame(&mut self, blame: Option<git::FileBlame>, cx: &mut Context<Self>) {
+        self.git_blame = blame;
+        self.git_blame_stamp += 1;
+        cx.notify();
+    }
+
+    /// Changes whenever what is known of the file's history does.
+    pub fn git_blame_stamp(&self) -> u64 {
+        self.git_blame_stamp
+    }
+
+    /// The commit that last changed the line of the cursor. Nothing for a
+    /// line changed since the last commit, or in a file git has no history
+    /// of. No git is run for this: the line is found in the committed text
+    /// through the changes made to it since.
+    pub fn blame_at_cursor(&mut self) -> Option<git::Commit> {
+        self.git_blame.as_ref()?;
+        // A long text is compared off the main thread, and what is known of
+        // it may be a moment old.
+        if self.buffer.len() <= COMPARED_IN_FRAME {
+            self.line_changes();
+        }
+        let line = self.buffer.offset_to_position(self.cursor()).line;
+        let mut committed = line;
+        for hunk in &self.hunks {
+            if hunk.new.end <= line {
+                committed = committed + hunk.old.len() - hunk.new.len();
+            } else if hunk.new.start <= line {
+                return None;
+            } else {
+                break;
+            }
+        }
+        self.git_blame.as_ref()?.line(committed).cloned()
     }
 
     /// The lines that differ from the last commit, as of the current text.
     pub(crate) fn line_changes(&mut self) -> &[(usize, LineChange)] {
         let version = self.buffer.version();
         if self.line_changes_version != Some(version) {
-            self.line_changes = match &self.git_base {
-                Some(base) => git::changed_lines(base, &self.buffer.text()),
+            // Without a commit to compare with there is nothing to mark,
+            // and the text need not be looked at.
+            self.hunks = match &self.git_base {
+                Some(base) => git::hunks(base, &self.buffer.text()),
                 None => Vec::new(),
             };
+            self.line_changes = git::line_marks(&self.hunks, self.buffer.text_line_count());
             self.line_changes_version = Some(version);
+            self.line_changes_task = None;
         }
         &self.line_changes
+    }
+
+    /// Brings the change marks up to date for a frame. A short text is
+    /// compared with the commit there and then. A long one is compared off
+    /// the main thread, so that typing in it never waits for the comparison;
+    /// the marks of a moment ago stay until the new ones are ready.
+    fn line_changes_for_frame(&mut self, cx: &mut Context<Self>) {
+        let version = self.buffer.version();
+        let under_way = self.line_changes_task.as_ref().is_some_and(|(for_version, _)| *for_version == version);
+        if self.line_changes_version == Some(version) || under_way {
+            return;
+        }
+        let Some(base) = self.git_base.clone().filter(|_| self.buffer.len() > COMPARED_IN_FRAME) else {
+            self.line_changes();
+            return;
+        };
+        let text = self.buffer.snapshot();
+        let comparison = cx.background_spawn(async move {
+            let text = String::from(text);
+            let hunks = git::hunks(&base, &text);
+            let marks = git::line_marks(&hunks, text.lines().count());
+            (hunks, marks)
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let (hunks, marks) = comparison.await;
+            this.update(cx, |this, cx| {
+                // Text that has changed since is being compared anew.
+                if this.buffer.version() != version {
+                    return;
+                }
+                let changed = this.line_changes != marks;
+                this.hunks = hunks;
+                this.line_changes = marks;
+                this.line_changes_version = Some(version);
+                this.line_changes_task = None;
+                if changed {
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        self.line_changes_task = Some((version, task));
+    }
+
+    /// The change since the last commit that the cursor's line is part of.
+    fn hunk_at_cursor(&mut self) -> Option<git::Hunk> {
+        self.line_changes();
+        let line = self.buffer.offset_to_position(self.cursor()).line;
+        let last = self.buffer.text().lines().count().saturating_sub(1);
+        self.hunks
+            .iter()
+            // Removed lines have no line of their own; they are found on the
+            // line their mark is on.
+            .find(|hunk| hunk.new.contains(&line) || (hunk.new.is_empty() && hunk.new.start.min(last) == line))
+            .cloned()
+    }
+
+    /// The lines a change replaced, as they were at the last commit.
+    fn committed_lines(&self, hunk: &git::Hunk) -> Vec<String> {
+        let base = self.git_base.as_deref().unwrap_or_default();
+        base.lines()
+            .skip(hunk.old.start)
+            .take(hunk.old.len())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Shows what the change under the cursor replaced.
+    pub(crate) fn peek_change(&mut self, cx: &mut Context<Self>) {
+        let Some(hunk) = self.hunk_at_cursor() else {
+            return;
+        };
+        let before = self.committed_lines(&hunk);
+        let text = if before.is_empty() {
+            "These lines are new since the last commit.".to_string()
+        } else {
+            format!("At the last commit:\n{}", before.join("\n"))
+        };
+        let line = self.buffer.offset_to_position(self.cursor()).line;
+        let at = self.buffer.line_start(line);
+        self.show_hover(at, &text, cx);
+    }
+
+    /// Puts the change under the cursor back to what the last commit has.
+    pub(crate) fn revert_change(&mut self, cx: &mut Context<Self>) {
+        let Some(hunk) = self.hunk_at_cursor() else {
+            return;
+        };
+        let mut text: String = self.committed_lines(&hunk).iter().map(|line| format!("{line}\n")).collect();
+        let line_count = self.buffer.line_count();
+        let start = if hunk.new.start < line_count { self.buffer.line_start(hunk.new.start) } else { self.buffer.len() };
+        let end = if hunk.new.end < line_count { self.buffer.line_start(hunk.new.end) } else { self.buffer.len() };
+        if end == self.buffer.len() && !self.buffer.text().ends_with('\n') {
+            // The text ends without a line break and should go on doing so.
+            text.pop();
+            if start == end && !text.is_empty() && start > 0 {
+                text.insert(0, '\n');
+            }
+        }
+        self.replace(start..end, &text, cx);
+        self.select_range(start..start, cx);
+    }
+
+    /// Moves the cursor to the next change since the last commit, or the one
+    /// before, wrapping around the file.
+    pub(crate) fn go_to_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.line_changes();
+        let line = self.buffer.offset_to_position(self.cursor()).line;
+        let starts: Vec<usize> = self.hunks.iter().map(|hunk| hunk.new.start).collect();
+        let target = if forward {
+            starts.iter().find(|start| **start > line).or(starts.first())
+        } else {
+            starts.iter().rev().find(|start| **start < line).or(starts.last())
+        };
+        if let Some(target) = target {
+            let last = self.buffer.line_count() - 1;
+            let offset = self.buffer.line_start((*target).min(last));
+            self.select_range(offset..offset, cx);
+        }
     }
 
     /// The file was renamed or moved on disk; the tab goes with it.
@@ -633,6 +1038,7 @@ impl Editor {
     pub fn reload(&mut self, buffer: Buffer, cx: &mut Context<Self>) {
         let position = self.buffer.offset_to_position(self.cursor());
         self.buffer = buffer;
+        self.recheck_folds();
         let line = position.line.min(self.buffer.line_count() - 1);
         let text = self.buffer.line(line);
         let mut column = position.column.min(text.len());
@@ -642,11 +1048,13 @@ impl Editor {
         let cursor = self.buffer.line_start(line) + column;
         self.selected_range = cursor..cursor;
         self.selection_reversed = false;
+        self.extra.clear();
         self.marked_range = None;
         self.goal_column = None;
         self.highlights.clear();
         self.auto_closers.clear();
         self.diagnostics.clear();
+        self.inlay_hints.clear();
         self.completions = None;
         self.search_matches.clear();
         self.active_search_match = None;
@@ -711,6 +1119,11 @@ impl Editor {
         for highlight in &mut self.highlights {
             highlight.range = rebase(&highlight.range, edited, new_len);
         }
+        self.rebase_folds(edited, new_len);
+        // The other cursors stay on their text when it is edited elsewhere.
+        for selection in &mut self.extra {
+            selection.range = rebase(&selection.range, edited, new_len);
+        }
         // A closer that an edit reached into is no longer the editor's own.
         for closer in &mut self.auto_closers {
             *closer = rebase(closer, edited, new_len);
@@ -721,16 +1134,55 @@ impl Editor {
             diagnostic.range = rebase(&diagnostic.range, edited, new_len);
         }
         self.diagnostics.retain(|diagnostic| !diagnostic.range.is_empty());
+        self.rebase_inlay_hints(edited, new_len);
+        self.rebase_breakpoints(&[(edited.clone(), new_len)]);
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) -> io::Result<()> {
+        if let Some(path) = self.buffer.path().map(Path::to_path_buf) {
+            self.tidy(&path, cx);
+        }
         cx.notify();
         self.buffer.save()
     }
 
+    /// Writes the text to its file exactly as it is. This is the save that
+    /// happens on its own, while the text may still be in the middle of
+    /// being typed: tidying it then would take the blank just typed.
+    pub fn save_as_it_is(&mut self, cx: &mut Context<Self>) -> io::Result<()> {
+        cx.notify();
+        self.buffer.save()
+    }
+
+    /// See [`Buffer::seen_on_disk`].
+    pub fn seen_on_disk(&mut self, seen: Option<crate::buffer::OnDisk>) {
+        self.buffer.seen_on_disk(seen);
+    }
+
     pub fn save_as(&mut self, path: &Path, cx: &mut Context<Self>) -> io::Result<()> {
+        self.tidy(path, cx);
         cx.notify();
         self.buffer.save_as(path)
+    }
+
+    /// Puts right what a save puts right in a file, where the settings ask
+    /// for it: one step to undo, with the selection left on its text.
+    fn tidy(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.mode != Mode::Code || !Settings::get(cx).tidy_on_save {
+            return;
+        }
+        let edits = tidy::edits(&self.buffer.text(), tidy::keeps_line_ends(path));
+        if edits.is_empty() {
+            return;
+        }
+        let carried = |range: &Range<usize>| tidy::carried(range.start, &edits)..tidy::carried(range.end, &edits);
+        let (mut selections, main) = self.selections();
+        for selection in &mut selections {
+            selection.range = carried(&selection.range);
+            selection.reversed &= !selection.range.is_empty();
+        }
+        self.apply_edits(edits, cx);
+        self.set_selections(selections, main);
     }
 
     /// One-based line and character column of the cursor, for the status bar.
@@ -741,7 +1193,7 @@ impl Editor {
         (position.line + 1, column + 1)
     }
 
-    fn cursor(&self) -> usize {
+    pub fn cursor(&self) -> usize {
         if self.selection_reversed {
             self.selected_range.start
         } else {
@@ -752,6 +1204,7 @@ impl Editor {
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.extra.clear();
         self.after_cursor_move(cx);
     }
 
@@ -772,6 +1225,8 @@ impl Editor {
         self.auto_closers.clear();
         self.completions = None;
         self.hover = None;
+        self.hover_value = None;
+        self.signature_may_have_changed(cx);
         self.suggestion = None;
         self.goal_column = None;
         self.autoscroll = true;
@@ -820,6 +1275,14 @@ impl Editor {
     /// that do.
     fn rows(&self) -> &Rows {
         const LINES: Rows = Rows::Lines;
+        // A file shows its lines, but for those folded away, whatever was
+        // drawn last.
+        if self.mode == Mode::Code {
+            return match &self.fold_rows {
+                Rows::Wrapped(_) if self.rows_version != self.buffer.version() => &LINES,
+                rows => rows,
+            };
+        }
         match &self.layout {
             Some(layout) if layout.version == self.buffer.version() => &layout.rows,
             _ => &LINES,
@@ -841,9 +1304,9 @@ impl Editor {
         let rows = self.rows();
         let row_text = |row: usize| self.buffer.slice(rows.range(&self.buffer, row));
         let position = self.row_position(self.cursor());
-        let goal = self
-            .goal_column
-            .unwrap_or_else(|| display::to_visual_column(&row_text(position.line), position.column));
+        let goal = self.goal_column.unwrap_or_else(|| {
+            rows.indent(position.line) + display::to_visual_column(&row_text(position.line), position.column)
+        });
         let row = if down {
             if position.line + 1 >= rows.count(&self.buffer) {
                 return (self.buffer.len(), goal);
@@ -856,7 +1319,7 @@ impl Editor {
             position.line - 1
         };
         let text = row_text(row);
-        let mut column = display::from_visual_column(&text, goal);
+        let mut column = display::from_visual_column(&text, goal.saturating_sub(rows.indent(row)));
         // The end of a wrapped row is where the next one starts, and the
         // cursor would show there; stay on this row instead.
         if column == text.len() && !rows.ends_line(row) {
@@ -878,6 +1341,8 @@ impl Editor {
         // Whoever wants the completion menu to outlive an edit puts it back.
         self.completions = None;
         self.hover = None;
+        self.hover_value = None;
+        self.signature_may_have_changed(cx);
         // A suggestion survives the typing of its own first letters.
         self.suggestion = self.suggestion.take().and_then(|(offset, suggested)| {
             let rest = suggested.strip_prefix(text)?;
@@ -897,6 +1362,25 @@ impl Editor {
 
     fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
         self.edit(self.selected_range.clone(), text, cx);
+    }
+
+    /// Text from the keyboard, at the cursor.
+    fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        // A single typed character may be a bracket or quote to pair up.
+        let mut typed = text.chars();
+        if let (Some(ch), None) = (typed.next(), typed.next()) {
+            if self.type_paired(ch, cx) {
+                self.signature_after_typing(text, cx);
+                return;
+            }
+        }
+        let menu = self.completions.take();
+        self.insert(text, cx);
+        // A menu of completions belongs to one cursor.
+        if !self.acting_at_many {
+            self.completions_after_typing(text, menu, cx);
+            self.signature_after_typing(text, cx);
+        }
     }
 
     fn backspace(&mut self, cx: &mut Context<Self>) {
@@ -954,7 +1438,11 @@ impl Editor {
         if self.has_completions() {
             return self.close_completions(cx);
         }
-        if self.close_hover(cx) || self.close_suggestion(cx) {
+        if self.close_signature(cx) || self.close_hover(cx) || self.close_suggestion(cx) {
+            return;
+        }
+        // With several cursors, Escape goes back to one.
+        if self.drop_other_cursors(cx) {
             return;
         }
         match self.mode {
@@ -1017,52 +1505,87 @@ impl Editor {
     fn select_all(&mut self, cx: &mut Context<Self>) {
         self.selected_range = 0..self.buffer.len();
         self.selection_reversed = false;
+        self.extra.clear();
         self.buffer.break_undo_group();
         cx.notify();
     }
 
+    /// Copies what is selected; with several cursors, a line for each.
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() && !self.masked {
-            let text = self.buffer.slice(self.selected_range.clone());
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let texts = self.selected_texts();
+        if !texts.is_empty() && !self.masked {
+            cx.write_to_clipboard(ClipboardItem::new_string(texts.join("\n")));
         }
     }
 
     fn cut(&mut self, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            self.copy(cx);
-            self.buffer.break_undo_group();
-            self.insert("", cx);
+        if self.selected_texts().is_empty() {
+            return;
         }
+        self.copy(cx);
+        self.at_each(cx, |this, cx| {
+            if !this.selected_range.is_empty() {
+                this.buffer.break_undo_group();
+                this.insert("", cx);
+            }
+        });
     }
 
+    /// Pastes at every cursor. What was copied from as many cursors as
+    /// there are now goes back a line to each.
     fn paste(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.buffer.break_undo_group();
-            self.insert(&text, cx);
-            self.buffer.break_undo_group();
-        }
+        let copied = cx.read_from_clipboard();
+        let Some(text) = copied.as_ref().and_then(|item| item.text()) else {
+            // A picture has no place in text; whoever owns a message box
+            // may know what to do with it.
+            let picture = copied.iter().flat_map(|item| item.entries()).find_map(|entry| match entry {
+                gpui::ClipboardEntry::Image(picture) => Some(picture.clone()),
+                _ => None,
+            });
+            if let (Mode::Prompt, Some(picture)) = (&self.mode, picture) {
+                cx.emit(EditorEvent::PastedPicture(picture));
+            }
+            return;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let one_each = lines.len() > 1 && lines.len() == self.cursor_count();
+        self.each_cursor(Each::Cursor, cx, |this, index, cx| {
+            let text = match lines.get(index) {
+                Some(line) if one_each => line,
+                _ => text.as_str(),
+            };
+            this.buffer.break_undo_group();
+            this.insert(text, cx);
+            this.buffer.break_undo_group();
+        });
     }
 
     pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
-        if let Some(cursor) = self.buffer.undo() {
-            self.restore_cursor(cursor, cx);
+        if let Some(undone) = self.buffer.undo() {
+            self.restore_cursors(undone, cx);
         }
     }
 
-    fn redo(&mut self, cx: &mut Context<Self>) {
-        if let Some(cursor) = self.buffer.redo() {
-            self.restore_cursor(cursor, cx);
+    pub(crate) fn redo(&mut self, cx: &mut Context<Self>) {
+        if let Some(redone) = self.buffer.redo() {
+            self.restore_cursors(redone, cx);
         }
     }
 
-    fn restore_cursor(&mut self, cursor: usize, cx: &mut Context<Self>) {
+    fn restore_cursors(&mut self, undone: crate::buffer::Undone, cx: &mut Context<Self>) {
         // Undo and redo move text without saying where, so the highlights can no
         // longer be trusted to cover what the AI wrote.
         self.highlights.clear();
         self.auto_closers.clear();
-        self.selected_range = cursor..cursor;
+        self.extra.clear();
+        self.rebase_folds_through(&undone.changes);
+        self.rebase_breakpoints(&undone.changes);
+        self.selected_range = undone.cursor..undone.cursor;
         self.selection_reversed = false;
+        // A step made at several cursors puts them all back.
+        if let Some(ranges) = undone.selections.filter(|ranges| !ranges.is_empty()) {
+            self.select_ranges(ranges);
+        }
         self.marked_range = None;
         self.goal_column = None;
         self.autoscroll = true;
@@ -1089,7 +1612,42 @@ impl Editor {
             self.drag_scrollbar(event.position, cx);
             return;
         }
+        // A click on a line kept at the top goes to where that line is.
+        if let Some(line) = self.pinned_line_at(event.position) {
+            let start = self.buffer.line_start(line);
+            self.select_range(start..start, cx);
+            return;
+        }
         let offset = self.offset_for_point(event.position);
+        // A click on the strip of change marks shows what the change replaced.
+        let on_marks = self.mode == Mode::Code
+            && self.layout.as_ref().is_some_and(|layout| event.position.x < layout.bounds.left() + px(10.));
+        if on_marks {
+            self.move_to(offset, cx);
+            self.peek_change(cx);
+            return;
+        }
+        // A click on the arrow beside a line number folds what the line
+        // heads, or opens it.
+        let on_arrows = self.mode == Mode::Code
+            && self.layout.as_ref().is_some_and(|layout| {
+                let text_left = layout.bounds.left() + layout.gutter_width;
+                event.position.x < text_left && event.position.x >= text_left - layout.cell_width * 1.5
+            });
+        if on_arrows && self.toggle_fold(self.buffer.offset_to_position(offset).line, cx) {
+            return;
+        }
+        // A click on the number of a line puts a breakpoint there, or takes
+        // it away. Beside the number, where the arrows are, it does not: a
+        // click that missed an arrow should not leave one behind.
+        let on_numbers = self.mode == Mode::Code
+            && self.layout.as_ref().is_some_and(|layout| {
+                event.position.x < layout.bounds.left() + layout.gutter_width - layout.cell_width * 1.5
+            });
+        if on_numbers {
+            self.toggle_breakpoint(self.buffer.offset_to_position(offset).line, cx);
+            return;
+        }
         // Cmd-click goes to where the name under the pointer is defined.
         if event.modifiers.platform && self.mode == Mode::Code {
             self.move_to(offset, cx);
@@ -1098,6 +1656,11 @@ impl Editor {
         }
         if event.click_count >= 2 {
             self.select_by_click(offset, event.click_count, cx);
+            return;
+        }
+        // Alt-click puts one more cursor there, or takes away the one there.
+        if event.modifiers.alt && self.mode == Mode::Code {
+            self.is_selecting = self.toggle_cursor_at(offset, cx);
             return;
         }
         self.is_selecting = true;
@@ -1109,7 +1672,9 @@ impl Editor {
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.is_selecting = false;
+        if std::mem::take(&mut self.is_selecting) {
+            self.join_selections();
+        }
         if self.scroll_drag.take().is_some() {
             cx.notify();
         }
@@ -1118,6 +1683,17 @@ impl Editor {
     /// A mouse move anywhere in the window. A drag that began in the editor
     /// goes on when the pointer leaves it.
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        // With the pointer on the line numbers, the lines that can be folded
+        // show it.
+        let on_gutter = self.mode == Mode::Code
+            && self.layout.as_ref().is_some_and(|layout| {
+                layout.bounds.contains(&event.position)
+                    && event.position.x < layout.bounds.left() + layout.gutter_width
+            });
+        if on_gutter != self.gutter_hovered {
+            self.gutter_hovered = on_gutter;
+            cx.notify();
+        }
         if !self.is_selecting && self.scroll_drag.is_none() {
             if event.pressed_button.is_none() {
                 self.pointer_moved(event.position, cx);
@@ -1163,6 +1739,8 @@ impl Editor {
             .as_ref()
             .map_or(px(LINE_HEIGHT), |layout| layout.line_height);
         self.hover = None;
+        self.hover_value = None;
+        self.signature = None;
         let delta = self.scroll_lock.filter(
             event.delta.pixel_delta(line_height),
             matches!(event.touch_phase, TouchPhase::Started),
@@ -1192,11 +1770,7 @@ impl Editor {
         let column = line
             .checked_sub(layout.first_line)
             .and_then(|index| layout.lines.get(index))
-            .map_or(0, |shaped| {
-                let display_column =
-                    shaped.closest_index_for_x(position.x - layout.text_origin.x);
-                display::from_display_column(&self.buffer.slice(range.clone()), display_column)
-            });
+            .map_or(0, |drawn| drawn.column_at(&self.buffer.slice(range.clone()), position.x - layout.text_origin.x));
         range.start + column
     }
 
@@ -1268,26 +1842,18 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Plain typing goes in at every cursor.
+        if range_utf16.is_none() && self.marked_range.is_none() {
+            return self.each_cursor(Each::Typing, cx, |this, _, cx| this.type_text(new_text, cx));
+        }
+        // Anything else is an input method at work, which knows one cursor.
+        self.extra.clear();
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        // A single typed character may be a bracket or quote to pair up.
-        let mut typed = new_text.chars();
-        if let (None, None, Some(ch), None) =
-            (&range_utf16, &self.marked_range, typed.next(), typed.next())
-        {
-            if self.type_paired(ch, cx) {
-                return;
-            }
-        }
-        let typing = range_utf16.is_none() && self.marked_range.is_none();
-        let menu = self.completions.take();
         self.edit(range, new_text, cx);
-        if typing {
-            self.completions_after_typing(new_text, menu, cx);
-        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -1303,6 +1869,7 @@ impl EntityInputHandler for Editor {
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        self.extra.clear();
         self.edit(range.clone(), new_text, cx);
         if !new_text.is_empty() {
             self.marked_range = Some(range.start..range.start + new_text.len());
@@ -1324,15 +1891,15 @@ impl EntityInputHandler for Editor {
         let layout = self.layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
         let position = self.row_position(range.start);
-        let shaped = layout
+        let drawn = layout
             .lines
             .get(position.line.checked_sub(layout.first_line)?)?;
         let row = self.rows().range(&self.buffer, position.line);
         let text = self.buffer.slice(row.clone());
-        let start_x = shaped.x_for_index(display::to_display_column(&text, position.column));
+        let start_x = drawn.x_for(&text, position.column);
         // A range that continues on another row is reported up to this row's end.
         let end_column = (range.end - row.start).min(text.len());
-        let end_x = shaped.x_for_index(display::to_display_column(&text, end_column));
+        let end_x = drawn.x_for(&text, end_column);
         let top = layout.text_origin.y + layout.line_height * position.line as f32;
         Some(Bounds::from_corners(
             point(layout.text_origin.x + start_x, top),
@@ -1371,51 +1938,53 @@ impl Render for Editor {
             .text_size(px(settings.font_size))
             .line_height(px(settings.line_height()))
             .text_color(rgb(TEXT))
-            .on_action(cx.listener(|this, _: &Backspace, _, cx| this.backspace(cx)))
-            .on_action(cx.listener(|this, _: &Delete, _, cx| this.delete(cx)))
-            .on_action(cx.listener(|this, _: &DeleteWordLeft, _, cx| this.delete_word_left(cx)))
-            .on_action(cx.listener(|this, _: &MoveLeft, _, cx| this.motion(Motion::Left, false, cx)))
-            .on_action(cx.listener(|this, _: &MoveRight, _, cx| this.motion(Motion::Right, false, cx)))
-            .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.vertical(false, false, cx)))
-            .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.vertical(true, false, cx)))
-            .on_action(cx.listener(|this, _: &MoveWordLeft, _, cx| this.motion(Motion::WordLeft, false, cx)))
-            .on_action(cx.listener(|this, _: &MoveWordRight, _, cx| this.motion(Motion::WordRight, false, cx)))
-            .on_action(cx.listener(|this, _: &MoveLineStart, _, cx| this.motion(Motion::LineStart, false, cx)))
-            .on_action(cx.listener(|this, _: &MoveLineEnd, _, cx| this.motion(Motion::LineEnd, false, cx)))
-            .on_action(cx.listener(|this, _: &MoveDocStart, _, cx| this.motion(Motion::DocStart, false, cx)))
-            .on_action(cx.listener(|this, _: &MoveDocEnd, _, cx| this.motion(Motion::DocEnd, false, cx)))
-            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.motion(Motion::Left, true, cx)))
-            .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.motion(Motion::Right, true, cx)))
-            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.vertical(false, true, cx)))
-            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.vertical(true, true, cx)))
-            .on_action(cx.listener(|this, _: &SelectWordLeft, _, cx| this.motion(Motion::WordLeft, true, cx)))
-            .on_action(cx.listener(|this, _: &SelectWordRight, _, cx| this.motion(Motion::WordRight, true, cx)))
-            .on_action(cx.listener(|this, _: &SelectLineStart, _, cx| this.motion(Motion::LineStart, true, cx)))
-            .on_action(cx.listener(|this, _: &SelectLineEnd, _, cx| this.motion(Motion::LineEnd, true, cx)))
-            .on_action(cx.listener(|this, _: &SelectDocStart, _, cx| this.motion(Motion::DocStart, true, cx)))
-            .on_action(cx.listener(|this, _: &SelectDocEnd, _, cx| this.motion(Motion::DocEnd, true, cx)))
+            .on_action(cx.listener(|this, _: &Backspace, _, cx| this.at_each(cx, |this, cx| this.backspace(cx))))
+            .on_action(cx.listener(|this, _: &Delete, _, cx| this.at_each(cx, |this, cx| this.delete(cx))))
+            .on_action(cx.listener(|this, _: &DeleteWordLeft, _, cx| this.at_each(cx, |this, cx| this.delete_word_left(cx))))
+            .on_action(cx.listener(|this, _: &MoveLeft, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::Left, false, cx))))
+            .on_action(cx.listener(|this, _: &MoveRight, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::Right, false, cx))))
+            .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.at_each(cx, |this, cx| this.vertical(false, false, cx))))
+            .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.at_each(cx, |this, cx| this.vertical(true, false, cx))))
+            .on_action(cx.listener(|this, _: &MoveWordLeft, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::WordLeft, false, cx))))
+            .on_action(cx.listener(|this, _: &MoveWordRight, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::WordRight, false, cx))))
+            .on_action(cx.listener(|this, _: &MoveLineStart, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::LineStart, false, cx))))
+            .on_action(cx.listener(|this, _: &MoveLineEnd, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::LineEnd, false, cx))))
+            .on_action(cx.listener(|this, _: &MoveDocStart, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::DocStart, false, cx))))
+            .on_action(cx.listener(|this, _: &MoveDocEnd, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::DocEnd, false, cx))))
+            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::Left, true, cx))))
+            .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::Right, true, cx))))
+            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.at_each(cx, |this, cx| this.vertical(false, true, cx))))
+            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.at_each(cx, |this, cx| this.vertical(true, true, cx))))
+            .on_action(cx.listener(|this, _: &SelectWordLeft, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::WordLeft, true, cx))))
+            .on_action(cx.listener(|this, _: &SelectWordRight, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::WordRight, true, cx))))
+            .on_action(cx.listener(|this, _: &SelectLineStart, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::LineStart, true, cx))))
+            .on_action(cx.listener(|this, _: &SelectLineEnd, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::LineEnd, true, cx))))
+            .on_action(cx.listener(|this, _: &SelectDocStart, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::DocStart, true, cx))))
+            .on_action(cx.listener(|this, _: &SelectDocEnd, _, cx| this.at_each(cx, |this, cx| this.motion(Motion::DocEnd, true, cx))))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
-            .on_action(cx.listener(|this, _: &Newline, _, cx| this.enter(cx)))
-            .on_action(cx.listener(|this, _: &LineBreak, _, cx| this.line_break(cx)))
+            .on_action(cx.listener(|this, _: &Newline, _, cx| this.at_each(cx, |this, cx| this.enter(cx))))
+            .on_action(cx.listener(|this, _: &LineBreak, _, cx| this.at_each(cx, |this, cx| this.line_break(cx))))
             .on_action(cx.listener(|this, _: &Escape, _, cx| this.escape(cx)))
-            .on_action(cx.listener(|this, _: &Indent, _, cx| this.indent(cx)))
+            .on_action(cx.listener(|this, _: &Indent, _, cx| this.at_each(cx, |this, cx| this.indent(cx))))
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
             .on_action(cx.listener(|this, _: &Cut, _, cx| this.cut(cx)))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
             .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
             .on_action(cx.listener(|this, _: &Redo, _, cx| this.redo(cx)))
-            .on_action(cx.listener(|this, _: &ToggleComment, _, cx| this.toggle_comment(cx)))
-            .on_action(cx.listener(|this, _: &Outdent, _, cx| this.outdent(cx)))
-            .on_action(cx.listener(|this, _: &MoveLineUp, _, cx| this.move_lines(false, cx)))
-            .on_action(cx.listener(|this, _: &MoveLineDown, _, cx| this.move_lines(true, cx)))
-            .on_action(cx.listener(|this, _: &DuplicateLine, _, cx| this.duplicate_lines(cx)))
-            .on_action(cx.listener(|this, _: &DeleteLine, _, cx| this.delete_lines(cx)))
-            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.page(false, false, cx)))
-            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.page(true, false, cx)))
-            .on_action(cx.listener(|this, _: &SelectPageUp, _, cx| this.page(false, true, cx)))
-            .on_action(cx.listener(|this, _: &SelectPageDown, _, cx| this.page(true, true, cx)))
-            .on_action(cx.listener(|this, _: &DeleteToLineStart, _, cx| this.delete_to_line_start(cx)))
-            .on_action(cx.listener(|this, _: &DeleteWordRight, _, cx| this.delete_word_right(cx)))
+            .on_action(cx.listener(|this, _: &ToggleComment, _, cx| this.on_each_line(cx, |this, cx| this.toggle_comment(cx))))
+            .on_action(cx.listener(|this, _: &Outdent, _, cx| this.on_each_line(cx, |this, cx| this.outdent(cx))))
+            .on_action(cx.listener(|this, _: &MoveLineUp, _, cx| this.on_each_line(cx, |this, cx| this.move_lines(false, cx))))
+            .on_action(cx.listener(|this, _: &MoveLineDown, _, cx| {
+                this.each_cursor(Each::LineFromBelow, cx, |this, _, cx| this.move_lines(true, cx))
+            }))
+            .on_action(cx.listener(|this, _: &DuplicateLine, _, cx| this.on_each_line(cx, |this, cx| this.duplicate_lines(cx))))
+            .on_action(cx.listener(|this, _: &DeleteLine, _, cx| this.on_each_line(cx, |this, cx| this.delete_lines(cx))))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.at_each(cx, |this, cx| this.page(false, false, cx))))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.at_each(cx, |this, cx| this.page(true, false, cx))))
+            .on_action(cx.listener(|this, _: &SelectPageUp, _, cx| this.at_each(cx, |this, cx| this.page(false, true, cx))))
+            .on_action(cx.listener(|this, _: &SelectPageDown, _, cx| this.at_each(cx, |this, cx| this.page(true, true, cx))))
+            .on_action(cx.listener(|this, _: &DeleteToLineStart, _, cx| this.at_each(cx, |this, cx| this.delete_to_line_start(cx))))
+            .on_action(cx.listener(|this, _: &DeleteWordRight, _, cx| this.at_each(cx, |this, cx| this.delete_word_right(cx))))
             .on_action(cx.listener(|_, _: &GoToDefinition, _, cx| {
                 cx.emit(EditorEvent::DefinitionRequested)
             }))
@@ -1431,6 +2000,18 @@ impl Render for Editor {
             .on_action(cx.listener(|_, _: &FormatDocument, _, cx| {
                 cx.emit(EditorEvent::FormatRequested)
             }))
+            .on_action(cx.listener(|this, _: &PeekChange, _, cx| this.peek_change(cx)))
+            .on_action(cx.listener(|this, _: &RevertChange, _, cx| this.revert_change(cx)))
+            .on_action(cx.listener(|this, _: &NextChange, _, cx| this.go_to_change(true, cx)))
+            .on_action(cx.listener(|this, _: &PreviousChange, _, cx| this.go_to_change(false, cx)))
+            .on_action(cx.listener(|this, _: &SelectNextOccurrence, _, cx| this.select_next_occurrence(cx)))
+            .on_action(cx.listener(|this, _: &SelectAllOccurrences, _, cx| this.select_all_occurrences(cx)))
+            .on_action(cx.listener(|this, _: &AddCursorAbove, _, cx| this.add_cursor_beside(false, cx)))
+            .on_action(cx.listener(|this, _: &AddCursorBelow, _, cx| this.add_cursor_beside(true, cx)))
+            .on_action(cx.listener(|this, _: &Fold, _, cx| this.fold(cx)))
+            .on_action(cx.listener(|this, _: &Unfold, _, cx| this.unfold(cx)))
+            .on_action(cx.listener(|this, _: &FoldAll, _, cx| this.fold_all(cx)))
+            .on_action(cx.listener(|this, _: &UnfoldAll, _, cx| this.unfold_all(cx)))
             .on_action(cx.listener(|_, _: &ShowCharacterPalette, window, _| {
                 window.show_character_palette()
             }))
@@ -1453,12 +2034,21 @@ struct PrepaintState {
     version: u64,
     first_line: usize,
     gutter_width: Pixels,
-    lines: Vec<ShapedLine>,
+    cell_width: Pixels,
+    lines: Vec<DrawnRow>,
     /// Shaped line numbers with the x position each one is drawn at.
     line_numbers: Vec<(ShapedLine, Pixels)>,
+    /// The lines kept at the top of a file, and for each its shaped text
+    /// and number, and the x position the number is drawn at.
+    pinned: Vec<usize>,
+    pinned_lines: Vec<(ShapedLine, ShapedLine, Pixels)>,
+    /// The mark after a line with lines folded under it, and the arrows
+    /// beside the line numbers, each with the place it is drawn at.
+    fold_marks: Vec<(ShapedLine, Point<Pixels>)>,
+    fold_arrows: Vec<(ShapedLine, Point<Pixels>)>,
     /// Placeholder text, shaped only while a prompt editor is empty.
     placeholder: Option<ShapedLine>,
-    background: u32,
+    background: Role,
     current_line: Option<PaintQuad>,
     /// Marks in the gutter on lines changed since the last commit.
     change_marks: Vec<PaintQuad>,
@@ -1466,7 +2056,7 @@ struct PrepaintState {
     selections: Vec<PaintQuad>,
     /// A suggested end of the line, and where it is drawn.
     ghost: Option<(ShapedLine, Point<Pixels>)>,
-    cursor: Option<PaintQuad>,
+    cursors: Vec<PaintQuad>,
     scrollbars: Vec<Scrollbar>,
     /// The scrollbar strips, over which the pointer is an arrow.
     scrollbar_hitboxes: Vec<Hitbox>,
@@ -1543,24 +2133,52 @@ impl Element for EditorElement {
         };
         let cell_width = shape("0".into(), &[run(1, style.color)]).width;
 
-        // A message box wraps its lines to its width; a file does not.
+        let (is_code, digits) = {
+            let editor = self.editor.read(cx);
+            (editor.mode == Mode::Code, editor.buffer.line_count().to_string().len().max(3))
+        };
+        let gutter_width = if is_code {
+            cell_width * (digits + 2) as f32
+        } else {
+            px(0.)
+        };
+        let text_width = bounds.size.width - gutter_width;
+
+        // A message box wraps its lines to its width, and so does a file if
+        // asked to; it shows every line that is not folded away. Nothing
+        // that is being looked at stays folded.
+        let wraps = is_code && cx.try_global::<crate::settings::Settings>().is_some_and(|settings| settings.soft_wrap);
+        // The widest row leaves room for the cursor after it, with the margin
+        // the view keeps around the cursor, beside the scrollbar.
+        let cells_across = |width: Pixels| ((width - px(SCROLLBAR_TRACK)) / cell_width).floor() as usize;
+        let wrap_cells = wraps.then(|| cells_across(text_width).saturating_sub(SIDE_MARGIN_CELLS).max(MIN_WRAP_CELLS));
+        self.editor.update(cx, |editor, _| {
+            editor.wrap_to(wrap_cells);
+            editor.unfold_what_is_looked_at();
+            editor.conflicts();
+        });
         let rows = {
             let editor = self.editor.read(cx);
             if editor.mode == Mode::Prompt {
-                let width = bounds.size.width - px(SCROLLBAR_TRACK);
-                Rows::wrapped(&editor.buffer, ((width / cell_width).floor() as usize).max(8))
+                Rows::wrapped(&editor.buffer, cells_across(bounds.size.width).max(8), Vec::new())
             } else {
-                Rows::Lines
+                editor.fold_rows.clone()
             }
         };
 
         // Vertical scroll: follow the cursor if asked, then clamp to the text.
-        let (scroll_y, max_y) = self.editor.update(cx, |editor, _| {
+        let pins = cx.try_global::<crate::settings::Settings>().is_none_or(|settings| settings.sticky_scroll);
+        let (scroll_y, max_y, pinned) = self.editor.update(cx, |editor, cx| {
             // Brought up to date here, where the editor can be changed.
-            editor.line_changes();
+            editor.line_changes_for_frame(cx);
+            editor.matching_brackets();
             if let Some(offset) = editor.reveal.take() {
                 let top = line_height * rows.row_of(&editor.buffer, offset) as f32;
-                let visible = editor.scroll.y..editor.scroll.y + bounds.size.height - line_height;
+                // The rows the lines kept at the top may lie over are not in view.
+                let covered = if pins && editor.mode == Mode::Code { pinned::MAX_PINNED } else { 0 };
+                let scrolled = editor.scroll.y > px(0.);
+                let first_seen = editor.scroll.y + line_height * if scrolled { covered } else { 0 } as f32;
+                let visible = first_seen..editor.scroll.y + bounds.size.height - line_height;
                 if !visible.contains(&top) {
                     // Leave a third of the viewport above the revealed line for context.
                     editor.scroll.y = top - bounds.size.height * (1. / 3.);
@@ -1585,7 +2203,23 @@ impl Element for EditorElement {
                 }
             };
             editor.scroll.y = editor.scroll.y.clamp(px(0.), max_y);
-            (editor.scroll.y, max_y)
+            // The lines that head what is at the top of a file stay in view
+            // there. A cursor that is being followed is not left under them:
+            // the view moves up to show it, which can change the lines kept,
+            // so that is looked at again.
+            let mut pinned = Vec::new();
+            for attempt in 0..if pins && editor.mode == Mode::Code { 4 } else { 0 } {
+                let first = (editor.scroll.y / line_height).floor() as usize;
+                pinned = pinned::pinned(&editor.buffer, &rows, first);
+                let cursor_row = rows.row_of(&editor.buffer, editor.cursor());
+                let top = line_height * cursor_row.saturating_sub(pinned.len()) as f32;
+                let covered = (first..first + pinned.len()).contains(&cursor_row);
+                if !(editor.autoscroll && covered && top < editor.scroll.y && attempt < 3) {
+                    break;
+                }
+                editor.scroll.y = top;
+            }
+            (editor.scroll.y, max_y, pinned)
         });
 
         let editor = self.editor.read(cx);
@@ -1597,6 +2231,9 @@ impl Element for EditorElement {
             line: cursor_row,
             column: editor.cursor() - rows.range(buffer, cursor_row).start,
         };
+        let cursor_line = rows.line(cursor_row);
+        let breakpoint_lines = if is_code { editor.breakpoint_lines() } else { Vec::new() };
+        let conditional_lines: Vec<usize> = if is_code { editor.breakpoint_terms().into_iter().map(|(line, _)| line).collect() } else { Vec::new() };
         let selection = editor.selected_range.clone();
         let focused = editor.focus_handle.is_focused(window);
 
@@ -1604,19 +2241,14 @@ impl Element for EditorElement {
         let visible = (bounds.size.height / line_height).ceil() as usize + 1;
         let last_line = (first_line + visible).min(line_count);
 
-        let is_code = editor.mode == Mode::Code;
-        let digits = buffer.line_count().to_string().len().max(3);
-        let gutter_width = if is_code {
-            cell_width * (digits + 2) as f32
-        } else {
-            px(0.)
-        };
-        let text_width = bounds.size.width - gutter_width;
-
         // Syntax colours are looked up for the visible bytes only.
         let visible_start = rows.start(buffer, first_line);
         let tokens = buffer.tokens(visible_start..rows.start(buffer, last_line));
 
+        let hinted = is_code
+            && !editor.masked
+            && !editor.inlay_hints.is_empty()
+            && cx.try_global::<crate::settings::Settings>().is_none_or(|settings| settings.inlay_hints);
         let mut texts = Vec::with_capacity(last_line - first_line);
         let mut starts = Vec::with_capacity(last_line - first_line);
         let mut lines = Vec::with_capacity(last_line - first_line);
@@ -1630,7 +2262,6 @@ impl Element for EditorElement {
                 // One asterisk per byte, so that columns still line up with the text.
                 displayed = "*".repeat(displayed.len());
             }
-            let displayed: SharedString = displayed.into();
 
             // A run is a stretch of one syntax colour; text an input method
             // is composing is underlined as well.
@@ -1671,28 +2302,78 @@ impl Element for EditorElement {
                 ..run(len, token.color().map_or(style.color, |color| rgb(color).into()))
             })
             .collect();
-            lines.push(shape(displayed, &runs));
+            // The hints of the row are drawn among its text, dimmed. One
+            // where a line was wrapped is on the row that starts there.
+            let mut runs = runs;
+            let mut inlays = Vec::new();
+            if hinted {
+                let first = editor.inlay_hints.partition_point(|hint| hint.offset < start);
+                let of_row: Vec<&InlayHint> = editor.inlay_hints[first..]
+                    .iter()
+                    .take_while(|hint| hint.offset <= line_end)
+                    .filter(|hint| hint.offset < line_end || rows.ends_line(line))
+                    .filter(|hint| text.is_char_boundary(hint.offset - start))
+                    .collect();
+                // From the last to the first, so that the places of those
+                // still to come stay as they are.
+                for hint in of_row.iter().rev() {
+                    let at = display::to_display_column(&text, hint.offset - start);
+                    displayed.insert_str(at, &hint.text);
+                    insert_run(&mut runs, at, run(hint.text.len(), rgb(LINE_NUMBER).into()));
+                    inlays.insert(0, Inlay { at, len: hint.text.len(), leads: hint.leads });
+                }
+            }
+            let displayed: SharedString = displayed.into();
+            lines.push(DrawnRow {
+                shaped: shape(displayed, &runs),
+                indent: cell_width * rows.indent(line) as f32,
+                inlays,
+            });
 
-            if is_code {
-                let color = if line == cursor.line {
+            // The number of a line is beside its first row.
+            if is_code && rows.starts_line(line) {
+                let color = if breakpoint_lines.binary_search(&rows.line(line)).is_ok() {
+                    rgb(BREAKPOINT_NUMBER)
+                } else if rows.line(line) == cursor_line {
                     rgb(ACTIVE_LINE_NUMBER)
                 } else {
                     rgb(LINE_NUMBER)
                 };
-                let number: SharedString = (line + 1).to_string().into();
+                let number: SharedString = (rows.line(line) + 1).to_string().into();
                 let number = shape(number.clone(), &[run(number.len(), color.into())]);
                 let x = bounds.left() + gutter_width - cell_width - number.width;
                 line_numbers.push((number, x));
+            } else if is_code {
+                line_numbers.push((ShapedLine::default(), px(0.)));
             }
 
             texts.push(text);
             starts.push(start);
         }
 
+        // The lines kept at the top, each drawn as it is in its own place.
+        let pinned_lines: Vec<(ShapedLine, ShapedLine, Pixels)> = pinned
+            .iter()
+            .map(|line| {
+                let text = buffer.line(*line);
+                let start = buffer.line_start(*line);
+                let tokens = buffer.tokens(start..start + text.len());
+                let runs: Vec<TextRun> = display::runs(&text, |column| {
+                    tokens.as_ref().map_or(Token::Plain, |tokens| tokens[column])
+                })
+                .into_iter()
+                .map(|(len, token)| run(len, token.color().map_or(style.color, |color| rgb(color).into())))
+                .collect();
+                let displayed: SharedString = display::expand_tabs(&text).into_owned().into();
+                let number: SharedString = (line + 1).to_string().into();
+                let number = shape(number.clone(), &[run(number.len(), rgb(LINE_NUMBER).into())]);
+                let x = bounds.left() + gutter_width - cell_width - number.width;
+                (shape(displayed, &runs), number, x)
+            })
+            .collect();
+
         // Horizontal position of a buffer column in a visible line.
-        let x_for = |index: usize, column: usize| {
-            lines[index].x_for_index(display::to_display_column(&texts[index], column))
-        };
+        let x_for = |index: usize, column: usize| lines[index].x_for(&texts[index], column);
         let cursor_index = cursor
             .line
             .checked_sub(first_line)
@@ -1700,7 +2381,7 @@ impl Element for EditorElement {
         let cursor_x = cursor_index.map(|index| x_for(index, cursor.column));
 
         // Horizontal scroll: follow the cursor if asked, then clamp to the widest line seen.
-        let margin = cell_width * 2.;
+        let margin = cell_width * SIDE_MARGIN_CELLS as f32;
         let mut scroll_x = editor.scroll.x;
         if let (true, Some(cursor_x)) = (editor.autoscroll, cursor_x) {
             if cursor_x < scroll_x {
@@ -1711,7 +2392,7 @@ impl Element for EditorElement {
         }
         let widest = lines
             .iter()
-            .map(|line| line.width)
+            .map(DrawnRow::right)
             .max()
             .unwrap_or(px(0.))
             .max(editor.widest_line);
@@ -1723,6 +2404,39 @@ impl Element for EditorElement {
             bounds.top() - scroll_y,
         );
         let line_top = |line: usize| text_origin.y + line_height * line as f32;
+
+        // Where lines are folded away there is a mark after the line that
+        // heads them and an arrow beside its number. With the pointer on the
+        // numbers, every line that could be folded has an arrow too.
+        let mut fold_marks = Vec::new();
+        let mut fold_arrows = Vec::new();
+        let mut fold_quads = Vec::new();
+        for index in 0..if is_code { lines.len() } else { 0 } {
+            let row = first_line + index;
+            let top = line_top(row);
+            let folded = rows.heads_fold(row);
+            if folded {
+                let x = text_origin.x + lines[index].right() + cell_width;
+                let plate = Bounds::new(point(x - cell_width * 0.5, top), size(cell_width * 2., line_height));
+                fold_quads.push(fill(plate, rgba(OCCURRENCE)).corner_radii(px(3.)));
+                let mark = shape(FOLD_MARK.into(), &[run(FOLD_MARK.len(), rgb(LINE_NUMBER).into())]);
+                fold_marks.push((mark, point(x, top)));
+            }
+            // The arrow is beside the number, on the first row of the line.
+            let arrow = if !rows.starts_line(row) {
+                None
+            } else if rows.line_heads_fold(rows.line(row)) {
+                Some((FOLDED_ARROW, ACTIVE_LINE_NUMBER))
+            } else if editor.gutter_hovered && folds::heads_lines(buffer, rows.line(row)) {
+                Some((FOLDABLE_ARROW, LINE_NUMBER))
+            } else {
+                None
+            };
+            if let Some((arrow, color)) = arrow {
+                let arrow = shape(arrow.into(), &[run(arrow.len(), rgb(color).into())]);
+                fold_arrows.push((arrow, point(bounds.left() + gutter_width - cell_width, top)));
+            }
+        }
 
         // Background rectangles covering a buffer range on the visible lines.
         let range_quads = |range: &Range<usize>, color: Rgba| {
@@ -1752,10 +2466,11 @@ impl Element for EditorElement {
             }
             quads
         };
-        let highlights: Vec<PaintQuad> = editor
-            .highlights
-            .iter()
-            .flat_map(|highlight| range_quads(&highlight.range, rgba(AI_EDIT)))
+        // The two sides of each conflict a merge left, each in its tint.
+        let conflict_sides = editor.conflicts.iter().flat_map(|conflict| [(&conflict.ours, CONFLICT_OURS), (&conflict.theirs, CONFLICT_THEIRS)]);
+        let highlights: Vec<PaintQuad> = conflict_sides
+            .flat_map(|(side, tint)| range_quads(side, rgba(tint)))
+            .chain(editor.highlights.iter().flat_map(|highlight| range_quads(&highlight.range, rgba(AI_EDIT))))
             .collect();
         // Search results are sorted, so the visible ones are found by bisection.
         let visible_end = rows.start(buffer, last_line);
@@ -1772,12 +2487,83 @@ impl Element for EditorElement {
                 range_quads(range, rgba(color))
             })
             .collect();
-        let highlights: Vec<PaintQuad> = highlights.into_iter().chain(search_quads).collect();
-        let selections = if selection.is_empty() {
-            Vec::new()
+        // The bracket at the cursor and its partner, each on a tinted square.
+        let bracket_quads: Vec<PaintQuad> = editor
+            .bracket_match
+            .as_ref()
+            .and_then(|(_, pair)| *pair)
+            .into_iter()
+            .flat_map(|(one, other)| [one, other])
+            .flat_map(|bracket| range_quads(&(bracket..bracket + 1), rgba(MATCHING_BRACKET)))
+            .collect();
+        // The other cursors that are on screen.
+        let others: Vec<&Selection> = editor
+            .extra
+            .iter()
+            .filter(|other| other.range.end >= visible_start && other.range.start <= visible_end)
+            .collect();
+        // The other places on screen where the selection, or the name at
+        // the cursor, occurs. Only the lines on screen are looked through.
+        let occurrence_quads: Vec<PaintQuad> = editor
+            .occurrence_needle()
+            .iter()
+            .flat_map(|needle| {
+                let found = texts.iter().zip(&starts).flat_map(|(text, start)| {
+                    let found = intel::occurrences(text, needle).into_iter();
+                    found.map(move |range| start + range.start..start + range.end)
+                });
+                // What is selected is tinted as a selection.
+                let is_selected = |range: &Range<usize>| {
+                    *range == selection || others.iter().any(|other| other.range == *range)
+                };
+                found.filter(|range| !is_selected(range)).collect::<Vec<_>>()
+            })
+            .flat_map(|range| range_quads(&range, rgba(OCCURRENCE)))
+            .collect();
+        // A thin line down every step of indentation, in code.
+        let guides: Vec<PaintQuad> = if is_code && !editor.masked {
+            // Told from the rows that start lines; the rest of a wrapped
+            // line has those that fit in what it is set in by.
+            let starts_line: Vec<bool> = (0..texts.len()).map(|index| rows.starts_line(first_line + index)).collect();
+            let counts = if starts_line.iter().all(|starts| *starts) {
+                display::indent_guides(&texts)
+            } else {
+                let firsts: Vec<&String> = texts.iter().zip(&starts_line).filter(|(_, starts)| **starts).map(|(text, _)| text).collect();
+                let mut of_firsts = display::indent_guides(&firsts).into_iter();
+                let carried = |index: usize| rows.indent(first_line + index).div_ceil(display::TAB_SIZE);
+                starts_line
+                    .iter()
+                    .enumerate()
+                    .map(|(index, starts)| if *starts { of_firsts.next().unwrap_or(0) } else { carried(index) })
+                    .collect()
+            };
+            counts
+                .into_iter()
+                .enumerate()
+                .flat_map(|(index, count)| {
+                    let top = line_top(first_line + index);
+                    (0..count).map(move |step| {
+                        let x = text_origin.x + cell_width * (step * display::TAB_SIZE) as f32;
+                        fill(Bounds::new(point(x, top), size(px(1.), line_height)), rgb(INDENT_GUIDE))
+                    })
+                })
+                .collect()
         } else {
-            range_quads(&selection, rgba(SELECTION))
+            Vec::new()
         };
+        let highlights: Vec<PaintQuad> = guides
+            .into_iter()
+            .chain(fold_quads)
+            .chain(highlights)
+            .chain(occurrence_quads)
+            .chain(search_quads)
+            .chain(bracket_quads)
+            .collect();
+        let selections: Vec<PaintQuad> = std::iter::once(&selection)
+            .chain(others.iter().map(|other| &other.range))
+            .filter(|range| !range.is_empty())
+            .flat_map(|range| range_quads(range, rgba(SELECTION)))
+            .collect();
 
         let placeholder = (!is_code && buffer.len() == 0 && !editor.placeholder.is_empty())
             .then(|| {
@@ -1791,30 +2577,60 @@ impl Element for EditorElement {
         };
 
         // A coloured strip at the left edge for each changed line on screen.
+        let shown = rows.line(first_line)..rows.line(last_line.max(first_line + 1) - 1) + 1;
         let first_change = editor
             .line_changes
-            .partition_point(|(line, _)| *line < first_line);
+            .partition_point(|(line, _)| *line < shown.start);
         let change_marks: Vec<PaintQuad> = editor.line_changes[first_change..]
             .iter()
-            .take_while(|(line, _)| *line < last_line)
-            .map(|(line, change)| {
-                let top = line_top(*line);
+            .take_while(|(line, _)| *line < shown.end)
+            .filter_map(|(line, change)| {
+                // A change in lines folded away is seen when they are opened.
+                let of_line = rows.rows_of_line(*line)?;
+                let top = line_top(of_line.start);
+                let whole = line_height * of_line.len() as f32;
                 let (color, height, width) = match change {
-                    LineChange::Added => (LINE_ADDED, line_height, px(3.)),
-                    LineChange::Modified => (LINE_MODIFIED, line_height, px(3.)),
+                    LineChange::Added => (LINE_ADDED, whole, px(3.)),
+                    LineChange::Modified => (LINE_MODIFIED, whole, px(3.)),
                     // Nothing of the removed lines is left to mark, so the
                     // mark sits on the seam where they were.
                     LineChange::RemovedAbove => (LINE_REMOVED, px(3.), px(8.)),
                 };
-                fill(Bounds::new(point(bounds.left(), top), size(width, height)), rgb(color))
+                Some(fill(Bounds::new(point(bounds.left(), top), size(width, height)), rgb(color)))
             })
             .collect();
 
-        let current_line = (is_code && selection.is_empty() && cursor_index.is_some()).then(|| {
+        // A plate behind the number of each line with a breakpoint, and a
+        // tint over the line the program being debugged has stopped at.
+        let mut change_marks = change_marks;
+        for line in breakpoint_lines.iter().filter(|line| shown.contains(*line)) {
+            let Some(of_line) = rows.rows_of_line(*line) else {
+                continue;
+            };
+            let plate = Bounds::new(
+                point(bounds.left() + cell_width * 0.75, line_top(of_line.start) + px(1.)),
+                size(gutter_width - cell_width * 1.5, line_height - px(2.)),
+            );
+            // One that does not stop the program every time is told apart.
+            let color = if conditional_lines.binary_search(line).is_ok() { CONDITIONAL_BREAKPOINT } else { BREAKPOINT };
+            change_marks.push(fill(plate, rgb(color)).corner_radii(px(3.)));
+        }
+        if let Some(of_line) = editor.stopped_line().and_then(|line| rows.rows_of_line(line)) {
+            let whole = Bounds::new(
+                point(bounds.left(), line_top(of_line.start)),
+                size(bounds.size.width, line_height * of_line.len() as f32),
+            );
+            change_marks.push(fill(whole, rgba(STOPPED_LINE)));
+        }
+
+        let alone = editor.extra.is_empty();
+        let current_line = (is_code && alone && selection.is_empty() && cursor_index.is_some()).then(|| {
+            // Every row of the line the cursor is in.
+            let of_line = rows.rows_of_line(cursor_line).unwrap_or(cursor.line..cursor.line + 1);
             fill(
                 Bounds::new(
-                    point(bounds.left(), line_top(cursor.line)),
-                    size(bounds.size.width, line_height),
+                    point(bounds.left(), line_top(of_line.start)),
+                    size(bounds.size.width, line_height * of_line.len() as f32),
                 ),
                 rgb(CURRENT_LINE),
             )
@@ -1824,21 +2640,27 @@ impl Element for EditorElement {
         let ghost = editor
             .suggestion
             .as_ref()
-            .filter(|(offset, _)| *offset == editor.cursor())
+            // Not where the mark of a fold is: the two would be drawn over each other.
+            .filter(|(offset, _)| *offset == editor.cursor() && !rows.heads_fold(cursor.line))
             .zip(cursor_x)
             .map(|((_, text), cursor_x)| {
                 let shaped = shape(text.clone(), &[run(text.len(), rgb(LINE_NUMBER).into())]);
                 (shaped, point(text_origin.x + cursor_x, line_top(cursor.line)))
             });
-        let cursor_quad = cursor_x.filter(|_| focused).map(|cursor_x| {
-            fill(
-                Bounds::new(
-                    point(text_origin.x + cursor_x, line_top(cursor.line)),
-                    size(px(2.), line_height),
-                ),
-                rgb(CURSOR),
-            )
+        let cursor_quad = |x: Pixels, row: usize| {
+            fill(Bounds::new(point(text_origin.x + x, line_top(row)), size(px(2.), line_height)), rgb(CURSOR))
+        };
+        let other_cursors = others.iter().filter_map(|other| {
+            let row = rows.row_of(buffer, other.cursor());
+            let index = row.checked_sub(first_line).filter(|index| *index < lines.len())?;
+            Some(cursor_quad(x_for(index, other.cursor() - starts[index]), row))
         });
+        let cursors: Vec<PaintQuad> = if focused {
+            let main = cursor_x.map(|cursor_x| cursor_quad(cursor_x, cursor.line));
+            main.into_iter().chain(other_cursors).collect()
+        } else {
+            Vec::new()
+        };
 
         // The scrollbars lie over the text, along the right and bottom edges.
         let dragged = editor.scroll_drag.as_ref().map(|drag| drag.axis);
@@ -1878,6 +2700,9 @@ impl Element for EditorElement {
             editor.autoscroll = false;
         });
 
+        // The rows of a file are the editor's own, which keeps them in step
+        // with the text; only a message box needs those of its last frame.
+        let rows = if is_code { Rows::Lines } else { rows };
         PrepaintState {
             text_origin,
             line_height,
@@ -1885,8 +2710,13 @@ impl Element for EditorElement {
             version,
             first_line,
             gutter_width,
+            cell_width,
             lines,
             line_numbers,
+            pinned,
+            pinned_lines,
+            fold_marks,
+            fold_arrows,
             placeholder,
             background,
             current_line,
@@ -1894,7 +2724,7 @@ impl Element for EditorElement {
             highlights,
             selections,
             ghost,
-            cursor: cursor_quad,
+            cursors,
             scrollbars,
             scrollbar_hitboxes,
             dragged,
@@ -1942,19 +2772,21 @@ impl Element for EditorElement {
                     .paint(point(*x, line_top(index)), line_height, window, cx)
                     .ok();
             }
+            for (arrow, origin) in &prepaint.fold_arrows {
+                arrow.paint(*origin, line_height, window, cx).ok();
+            }
             // The text area has its own mask so scrolled text never covers the gutter.
             window.with_content_mask(Some(ContentMask { bounds: text_bounds }), |window| {
                 for quad in prepaint.highlights.drain(..).chain(prepaint.selections.drain(..)) {
                     window.paint_quad(quad);
                 }
                 for (index, line) in prepaint.lines.iter().enumerate() {
-                    line.paint(
-                        point(text_origin.x, line_top(index)),
-                        line_height,
-                        window,
-                        cx,
-                    )
-                    .ok();
+                    line.shaped
+                        .paint(point(text_origin.x + line.indent, line_top(index)), line_height, window, cx)
+                        .ok();
+                }
+                for (mark, origin) in &prepaint.fold_marks {
+                    mark.paint(*origin, line_height, window, cx).ok();
                 }
                 if let Some(placeholder) = prepaint.placeholder.take() {
                     placeholder
@@ -1964,10 +2796,28 @@ impl Element for EditorElement {
                 if let Some((ghost, origin)) = prepaint.ghost.take() {
                     ghost.paint(origin, line_height, window, cx).ok();
                 }
-                if let Some(cursor) = prepaint.cursor.take() {
+                for cursor in prepaint.cursors.drain(..) {
                     window.paint_quad(cursor);
                 }
             });
+            // The lines kept at the top lie over the rows there.
+            if !prepaint.pinned_lines.is_empty() {
+                let height = line_height * prepaint.pinned_lines.len() as f32;
+                let across = |top: Pixels, height: Pixels| {
+                    Bounds::new(point(bounds.left(), top), size(bounds.size.width, height))
+                };
+                window.paint_quad(fill(across(bounds.top(), height), rgb(prepaint.background)));
+                window.paint_quad(fill(across(bounds.top() + height, px(1.)), rgb(PINNED_EDGE)));
+                let row_top = |index: usize| bounds.top() + line_height * index as f32;
+                for (index, (_, number, x)) in prepaint.pinned_lines.iter().enumerate() {
+                    number.paint(point(*x, row_top(index)), line_height, window, cx).ok();
+                }
+                window.with_content_mask(Some(ContentMask { bounds: text_bounds }), |window| {
+                    for (index, (line, _, _)) in prepaint.pinned_lines.iter().enumerate() {
+                        line.paint(point(text_origin.x, row_top(index)), line_height, window, cx).ok();
+                    }
+                });
+            }
             for bar in &prepaint.scrollbars {
                 let color = if prepaint.dragged == Some(bar.axis) {
                     SCROLLBAR_THUMB_DRAGGED
@@ -1999,6 +2849,9 @@ impl Element for EditorElement {
             lines: std::mem::take(&mut prepaint.lines),
             scrollbars: std::mem::take(&mut prepaint.scrollbars),
             bounds,
+            gutter_width: prepaint.gutter_width,
+            cell_width: prepaint.cell_width,
+            pinned: std::mem::take(&mut prepaint.pinned),
         };
         self.editor.update(cx, |editor, _| {
             editor.layout = Some(layout);
@@ -2017,7 +2870,7 @@ mod tests {
         cx.run_until_parked();
         editor.read_with(cx, |editor, _| {
             let layout = editor.layout.as_ref().expect("the editor was not drawn");
-            layout.lines.iter().map(|line| line.len).collect()
+            layout.lines.iter().map(|line| line.shaped.len).collect()
         })
     }
 
@@ -2164,10 +3017,10 @@ mod tests {
         cx.run_until_parked();
 
         let rows = editor.read_with(&cx, |editor, _| {
-            let Rows::Wrapped(rows) = editor.rows().clone() else {
+            let Rows::Wrapped(wrapped) = editor.rows().clone() else {
                 panic!("a message box should wrap");
             };
-            rows
+            wrapped.rows.clone()
         });
         assert!(rows.len() > 1, "{rows:?}");
         // The rows cover the text without gaps, breaking after blanks.
@@ -2180,7 +3033,7 @@ mod tests {
         // Every row was drawn, and none is wider than the box.
         let drawn = editor.read_with(&cx, |editor, _| {
             let layout = editor.layout.as_ref().unwrap();
-            assert!(layout.lines.iter().all(|line| line.width <= px(260.)));
+            assert!(layout.lines.iter().all(|line| line.right() <= px(260.)));
             layout.lines.len()
         });
         assert_eq!(drawn, rows.len());
@@ -2202,6 +3055,136 @@ mod tests {
         // A file keeps one row per line, however long the line.
         let file = cx.update(|_, cx| cx.new(|cx| Editor::new(Buffer::from_text(text), cx)));
         assert_eq!(file.read_with(&cx, |editor, _| editor.rows().clone()), Rows::Lines);
+    }
+
+    #[gpui::test]
+    fn a_file_wraps_its_long_lines_when_asked_to(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        cx.update(|cx| cx.set_global(crate::settings::Settings { soft_wrap: true, ..Default::default() }));
+        let long = "let total = first_value + second_value + third_value + fourth_value + fifth_value + sixth_value;";
+        let text = format!("fn main() {{\n    {long}\n    done();\n}}\n");
+        let window = cx.add_window(|window, cx| {
+            let editor = Editor::new(Buffer::from_text(&text), cx);
+            window.focus(&editor.focus_handle);
+            editor
+        });
+        let editor = window.root(cx).unwrap();
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(size(px(420.), px(300.)));
+        cx.run_until_parked();
+        // The line each row shows, and whether the view can scroll sideways.
+        let view = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                let layout = editor.layout.as_ref().unwrap();
+                let sideways = layout.scrollbars.iter().any(|bar| bar.axis == Axis::Horizontal);
+                let text_width = layout.bounds.size.width - layout.gutter_width;
+                assert!(layout.lines.iter().all(|line| line.right() <= text_width), "a row is wider than the view");
+                (editor.shown_lines(), sideways || editor.scroll.x > px(0.))
+            })
+        };
+        let cursor = |cx: &mut gpui::VisualTestContext| editor.read_with(cx, |editor, _| editor.cursor());
+        let line_of = |offset: usize, cx: &mut gpui::VisualTestContext| {
+            editor.read_with(cx, |editor, _| editor.buffer.offset_to_position(offset).line)
+        };
+
+        // The long line takes several rows, the others one each, and there
+        // is nothing to scroll sideways for.
+        let (lines, sideways) = view(&mut cx);
+        let rows_of_long = lines.iter().filter(|line| **line == 1).count();
+        assert!(rows_of_long > 1, "{lines:?}");
+        assert_eq!(lines.len(), rows_of_long + 4);
+        assert!(lines.is_sorted() && !sideways);
+        // Only the first row of a line has its number.
+        let numbers: Vec<usize> = editor.read_with(&cx, |editor, _| {
+            let rows = editor.rows();
+            (0..rows.count(&editor.buffer)).filter(|row| rows.starts_line(*row)).map(|row| rows.line(row)).collect()
+        });
+        assert_eq!(numbers, [0, 1, 2, 3, 4]);
+
+        // Down goes a row at a time: through the long line, then out of it.
+        editor.update(&mut cx, |editor, cx| editor.go_to(2, 1, cx));
+        let start = cursor(&mut cx);
+        for _ in 1..rows_of_long {
+            cx.simulate_keystrokes("down");
+            let at = cursor(&mut cx);
+            assert_eq!(line_of(at, &mut cx), 1);
+        }
+        assert!(cursor(&mut cx) > start);
+        cx.simulate_keystrokes("down");
+        let at = cursor(&mut cx);
+        assert_eq!(line_of(at, &mut cx), 2);
+        // The end of the long line is in view without scrolling sideways.
+        cx.simulate_keystrokes("up cmd-right");
+        assert_eq!(cursor(&mut cx), text.find(";\n    done").unwrap() + 1);
+        assert!(!view(&mut cx).1);
+
+        // A click lands in the row it was made on: here the second of the long line.
+        let (origin, line_height) = editor.read_with(&cx, |editor, _| {
+            let layout = editor.layout.as_ref().unwrap();
+            (layout.text_origin, layout.line_height)
+        });
+        cx.simulate_click(point(origin.x + px(1.), origin.y + line_height * 2.5), gpui::Modifiers::default());
+        let second_row = editor.read_with(&cx, |editor, _| editor.rows().range(&editor.buffer, 2));
+        assert_eq!(cursor(&mut cx), second_row.start);
+        assert_eq!(line_of(second_row.start, &mut cx), 1);
+        // What is carried over is set in as far as its line is indented. A
+        // click finds the letter under it there, and the cursor keeps its
+        // place across the screen on the way up to the first row.
+        let (indents, cell) = editor.read_with(&cx, |editor, _| {
+            let layout = editor.layout.as_ref().unwrap();
+            (layout.lines.iter().map(|line| line.indent).collect::<Vec<_>>(), layout.cell_width)
+        });
+        assert_eq!(indents[..3], [px(0.), px(0.), cell * 4.]);
+        cx.simulate_click(point(origin.x + cell * 6.4, origin.y + line_height * 2.5), gpui::Modifiers::default());
+        assert_eq!(cursor(&mut cx), second_row.start + 2);
+        cx.simulate_keystrokes("up");
+        assert_eq!(cursor(&mut cx), text.find("let total").unwrap() + 2);
+        cx.simulate_keystrokes("down");
+        assert_eq!(cursor(&mut cx), second_row.start + 2);
+        cx.simulate_click(point(origin.x + px(1.), origin.y + line_height * 2.5), gpui::Modifiers::default());
+        assert_eq!(cursor(&mut cx), second_row.start);
+
+        // Typing keeps the rows with the text: a word more, and a line more.
+        cx.simulate_input("more words to push the rest of this line along ");
+        let (lines, sideways) = view(&mut cx);
+        assert!(lines.iter().filter(|line| **line == 1).count() > rows_of_long && !sideways, "{lines:?}");
+        cx.simulate_keystrokes("enter");
+        let (lines, _) = view(&mut cx);
+        assert_eq!(*lines.last().unwrap(), 5);
+        assert!(lines.iter().filter(|line| **line == 1).count() > 1 && lines.iter().filter(|line| **line == 2).count() > 1);
+        cx.simulate_keystrokes("cmd-z cmd-z");
+        assert_eq!(editor.read_with(&cx, |editor, _| editor.buffer.text()), text);
+        assert_eq!(view(&mut cx).0.len(), rows_of_long + 4);
+
+        // What a line heads folds away under it, wrapped or not.
+        editor.update(&mut cx, |editor, cx| {
+            editor.go_to(1, 1, cx);
+            editor.fold(cx);
+        });
+        assert_eq!(view(&mut cx).0, [0, 3, 4]);
+        cx.simulate_keystrokes("cmd-down");
+        cx.simulate_input("// end");
+        assert_eq!(view(&mut cx).0, [0, 3, 4]);
+        editor.update(&mut cx, |editor, cx| editor.unfold_all(cx));
+        assert_eq!(view(&mut cx).0.len(), rows_of_long + 4);
+
+        // A narrower view takes more rows; with the setting off, a line is a row again.
+        cx.simulate_resize(size(px(300.), px(300.)));
+        assert!(view(&mut cx).0.len() > rows_of_long + 4);
+        cx.update(|_, cx| {
+            cx.set_global(crate::settings::Settings::default());
+            cx.refresh_windows();
+        });
+        let (lines, sideways) = {
+            cx.run_until_parked();
+            editor.read_with(&cx, |editor, _| {
+                let sideways = editor.layout.as_ref().unwrap().scrollbars.iter().any(|bar| bar.axis == Axis::Horizontal);
+                (editor.shown_lines(), sideways)
+            })
+        };
+        assert_eq!(lines, [0, 1, 2, 3, 4]);
+        assert!(sideways);
     }
 
     #[gpui::test]

@@ -6,18 +6,18 @@ use std::sync::Arc;
 
 use gpui::{
     App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
-    ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, prelude::*, px, rgb,
-    uniform_list,
+    ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
+use crate::theme::{Role, rgb};
 
 use crate::editor::{Editor, EditorEvent};
 
-const BACKGROUND: u32 = 0x232428;
-const BORDER: u32 = 0x3a3d44;
-const INPUT: u32 = 0x26282d;
-const TEXT: u32 = 0xd7dae0;
-const DIM: u32 = 0x7f848e;
-const SELECTED: u32 = 0x2c313a;
+const BACKGROUND: Role = Role::Popup;
+const BORDER: Role = Role::PopupBorder;
+const INPUT: Role = Role::Input;
+const TEXT: Role = Role::Text;
+const DIM: Role = Role::Dim;
+const SELECTED: Role = Role::Selected;
 
 const WIDTH: f32 = 560.;
 const ROW_HEIGHT: f32 = 26.;
@@ -37,6 +37,8 @@ pub enum PickerEvent {
     Named(String),
     /// One of the choices on offer was taken; this is its place in the list.
     Chosen(usize),
+    /// The text typed over a list that is looked up as it is typed.
+    Asked(String),
 }
 
 enum Kind {
@@ -51,14 +53,22 @@ enum Kind {
     /// A list of things to pick one of.
     Choices {
         items: Vec<String>,
+        /// What is shown dimly at the end of each item's row, such as the
+        /// keys for a command; empty when the rows have nothing of the kind.
+        details: Vec<String>,
         /// Indices into `items` of those that fit the query, best first.
         matches: Vec<usize>,
+        /// The list comes from whoever shows the picker, anew for each query,
+        /// instead of being narrowed here.
+        looked_up: bool,
     },
     Name {
         /// The name as it is now, if this is a renaming.
         current: String,
         /// What the name is for, shown under the field.
         hint: String,
+        /// Whether no text at all is an answer.
+        may_be_empty: bool,
     },
 }
 
@@ -84,8 +94,49 @@ impl Picker {
 
     /// A list to choose from, narrowed by typing.
     pub fn choices(items: Vec<String>, placeholder: &'static str, cx: &mut Context<Self>) -> Self {
+        Self::detailed_choices(items, Vec::new(), placeholder, cx)
+    }
+
+    /// A list to choose from in which every item has something more said of
+    /// it at the end of its row. Only the items are matched against what is
+    /// typed.
+    pub fn detailed_choices(
+        items: Vec<String>,
+        details: Vec<String>,
+        placeholder: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let matches = match_items(&items, "");
-        Self::new(Kind::Choices { items, matches }, placeholder, cx)
+        let kind = Kind::Choices {
+            items,
+            details,
+            matches,
+            looked_up: false,
+        };
+        Self::new(kind, placeholder, cx)
+    }
+
+    /// A list that is looked up as the query is typed: every change of the
+    /// query is reported, and the answer is given with [`Self::set_choices`].
+    pub fn lookup(placeholder: &'static str, cx: &mut Context<Self>) -> Self {
+        let kind = Kind::Choices {
+            items: Vec::new(),
+            details: Vec::new(),
+            matches: Vec::new(),
+            looked_up: true,
+        };
+        Self::new(kind, placeholder, cx)
+    }
+
+    /// Replaces the list of a picker made with [`Self::lookup`].
+    pub fn set_choices(&mut self, found: Vec<String>, cx: &mut Context<Self>) {
+        if let Kind::Choices { items, matches, .. } = &mut self.kind {
+            *matches = (0..found.len()).collect();
+            *items = found;
+            self.selected = 0;
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
+        }
     }
 
     /// A field for a name. It starts out holding `current`, which is empty
@@ -94,8 +145,22 @@ impl Picker {
         let kind = Kind::Name {
             current: current.to_string(),
             hint: hint.into(),
+            may_be_empty: false,
         };
         let picker = Self::new(kind, "Name", cx);
+        picker.input.update(cx, |input, cx| input.set_text(current, cx));
+        picker
+    }
+
+    /// A field for a line of text that starts out holding `current`.
+    /// Unlike a name, it may be emptied, which is an answer too.
+    pub fn text(current: &str, hint: impl Into<String>, cx: &mut Context<Self>) -> Self {
+        let kind = Kind::Name {
+            current: current.to_string(),
+            hint: hint.into(),
+            may_be_empty: true,
+        };
+        let picker = Self::new(kind, "Leave empty for none", cx);
         picker.input.update(cx, |input, cx| input.set_text(current, cx));
         picker
     }
@@ -129,7 +194,8 @@ impl Picker {
     fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
         match &mut self.kind {
             Kind::Files { files, matches } => *matches = match_files(files, &query),
-            Kind::Choices { items, matches } => *matches = match_items(items, &query),
+            Kind::Choices { looked_up: true, .. } => cx.emit(PickerEvent::Asked(query.clone())),
+            Kind::Choices { items, matches, .. } => *matches = match_items(items, &query),
             Kind::Line { .. } | Kind::Name { .. } => {}
         }
         self.query = query;
@@ -167,9 +233,9 @@ impl Picker {
                     cx.emit(PickerEvent::Chosen(*index));
                 }
             }
-            Kind::Name { current, .. } => {
+            Kind::Name { current, may_be_empty, .. } => {
                 let name = self.input.read(cx).text().trim().to_string();
-                if name.is_empty() || name == *current {
+                if (name.is_empty() && !*may_be_empty) || name == *current {
                     cx.emit(PickerEvent::Dismissed);
                 } else {
                     cx.emit(PickerEvent::Named(name));
@@ -179,9 +245,10 @@ impl Picker {
     }
 
     fn render_choice(&self, row: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let Kind::Choices { items, matches } = &self.kind else {
+        let Kind::Choices { items, details, matches, .. } = &self.kind else {
             return div().id(row);
         };
+        let detail = details.get(matches[row]).filter(|detail| !detail.is_empty()).cloned();
         div()
             .id(row)
             .w_full()
@@ -195,7 +262,8 @@ impl Picker {
                 this.selected = row;
                 this.confirm(cx);
             }))
-            .child(div().truncate().child(items[matches[row]].clone()))
+            .child(div().flex_1().truncate().child(items[matches[row]].clone()))
+            .children(detail.map(|detail| div().flex_none().pl_3().text_color(rgb(DIM)).child(detail)))
     }
 
     fn render_file(&self, row: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -251,7 +319,7 @@ fn parse_position(text: &str) -> Option<(usize, usize)> {
 
 /// The files that match `query`, best first, as indices into `files`. With
 /// no query the files come as they are listed.
-fn match_files(files: &[PathBuf], query: &str) -> Vec<usize> {
+pub(crate) fn match_files(files: &[PathBuf], query: &str) -> Vec<usize> {
     let query: Vec<char> = query
         .chars()
         .filter(|ch| !ch.is_whitespace())
@@ -377,11 +445,11 @@ impl Render for Picker {
                 .h(px(ROW_HEIGHT * rows.min(MAX_VISIBLE_ROWS) as f32))
                 .into_any_element()
             }
-            Kind::Choices { matches, .. } if matches.is_empty() => div()
+            Kind::Choices { matches, looked_up, .. } if matches.is_empty() => div()
                 .px_3()
                 .py_2()
                 .text_color(rgb(DIM))
-                .child("Nothing matches")
+                .child(if *looked_up && self.query.is_empty() { "Type to search" } else { "Nothing matches" })
                 .into_any_element(),
             Kind::Choices { matches, .. } => {
                 let rows = matches.len();
@@ -523,6 +591,7 @@ mod tests {
                     PickerEvent::GoTo { line, column } => format!("{line}:{column}"),
                     PickerEvent::Named(name) => format!("named {name}"),
                     PickerEvent::Chosen(index) => format!("chose {index}"),
+                    PickerEvent::Asked(query) => format!("asked {query}"),
                 });
             })
             .detach();

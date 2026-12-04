@@ -79,6 +79,32 @@ pub fn rebase(range: &Range<usize>, edited: &Range<usize>, new_len: usize) -> Ra
     start..end.max(start)
 }
 
+/// The one stretch in which `old` and `new` differ: what to replace in `old`,
+/// and the part of `new` to put there. `None` when the texts are the same.
+/// Replacing just that leaves the rest of a file, and the cursor in it, alone.
+pub fn difference(old: &str, new: &str) -> Option<(Range<usize>, Range<usize>)> {
+    if old == new {
+        return None;
+    }
+    let (old_bytes, new_bytes) = (old.as_bytes(), new.as_bytes());
+    let mut prefix = old_bytes.iter().zip(new_bytes).take_while(|(a, b)| a == b).count();
+    while !old.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let most = old.len().min(new.len()) - prefix;
+    let mut suffix = old_bytes
+        .iter()
+        .rev()
+        .zip(new_bytes.iter().rev())
+        .take(most)
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(old.len() - suffix) {
+        suffix -= 1;
+    }
+    Some((prefix..old.len() - suffix, prefix..new.len() - suffix))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum DiffLine {
     Same(String),
@@ -242,6 +268,25 @@ mod tests {
         assert_eq!(rebase(&(10..20), &(15..25), 2), 10..15);
         // An edit that swallows the range leaves it empty.
         assert!(rebase(&(10..20), &(5..25), 3).is_empty());
+    }
+
+    #[test]
+    fn two_texts_differ_in_one_stretch() {
+        let patched = |old: &str, new: &str| {
+            let (range, with) = difference(old, new).expect("the texts differ");
+            let mut text = old.to_string();
+            text.replace_range(range.clone(), &new[with]);
+            (text, range)
+        };
+        assert_eq!(difference("same", "same"), None);
+        assert_eq!(patched("let a = 1;\nlet b = 2;\n", "let a = 5;\nlet b = 2;\n"), ("let a = 5;\nlet b = 2;\n".into(), 8..9));
+        assert_eq!(patched("abc", "abcabc"), ("abcabc".into(), 3..3));
+        assert_eq!(patched("abcabc", "abc"), ("abc".into(), 3..6));
+        assert_eq!(patched("", "x"), ("x".into(), 0..0));
+        assert_eq!(patched("x", ""), ("".into(), 0..1));
+        // Letters of several bytes that share some of them are not cut in two.
+        assert_eq!(patched("é", "è"), ("è".into(), 0..2));
+        assert_eq!(patched("aéb", "aèb"), ("aèb".into(), 1..3));
     }
 
     #[test]

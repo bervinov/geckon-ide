@@ -1,40 +1,56 @@
 //! The window's root view: file tree, tabs, the editor on screen, the AI
 //! panel, the status bar, and the commands that work on files.
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    App, ClickEvent, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
-    MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, PromptLevel, SharedString, Window,
-    actions, div, prelude::*, px, rgb, rgba,
+    AnyView, App, ClickEvent, ClipboardItem, Context, CursorStyle, Entity, EntityId, FocusHandle, Focusable, KeyBinding,
+    MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, Point, PromptLevel,
+    SharedString, Size, StyleRefinement, StyledText, Window, actions, anchored, deferred, div, point, prelude::*, px, size,
 };
+use crate::theme::{Role, rgb, rgba};
 
 use crate::ai_completion::AiCompletions;
-use crate::ai_panel::{AiPanel, AiPanelEvent};
+use crate::ai_panel::{AiPanel, AiPanelEvent, ChangedFile};
 use crate::buffer::Buffer;
-use crate::editor::Editor;
+use crate::changes_panel::{ChangesEvent, ChangesPanel};
+use crate::debug_panel::{DebugPanel, DebugPanelEvent};
+use crate::debugger::{self, Debugger, DebuggerEvent};
+use crate::diff_view::{Against, DiffEvent, DiffView};
+use crate::git::{self, FileStatus};
+use crate::editor::{Editor, Terms};
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::find_bar::{FindBar, FindBarEvent};
+use crate::frame_log;
 use crate::inline_edit::{self, InlineEditEvent};
-use crate::language_servers::{CodeAction, LanguageServers};
+use crate::language_servers::{CodeAction, LanguageServers, Problem, Symbol};
+use crate::problems_panel::{ProblemsEvent, ProblemsPanel};
+use crate::palette::{self, Command};
 use crate::picker::{Picker, PickerEvent};
-use crate::project::{Project, ProjectEvent};
+use crate::project::{Pane, Project, ProjectEvent};
+use crate::recovery::Recovery;
 use crate::search_panel::{SearchPanel, SearchPanelEvent};
 use crate::session::{Panels, Session};
 use crate::settings::{Settings, SettingsFile};
+use crate::settings_view::{self, SettingsEvent, SettingsView};
 use crate::terminal::{self, Terminal, TerminalEvent};
 
-const BACKGROUND: u32 = 0x1e1f22;
-const TAB_BAR: u32 = 0x17181a;
-const TAB_TEXT: u32 = 0x7f848e;
-const ACTIVE_TAB_TEXT: u32 = 0xd7dae0;
-const BORDER: u32 = 0x2c2e33;
-const HOVER: u32 = 0x26282d;
-const STATUS_BAR: u32 = 0x17181a;
-const STATUS_TEXT: u32 = 0x9da5b4;
-const STATUS_ERROR: u32 = 0xe06c75;
-const RESIZE_HANDLE: u32 = 0x61afef66;
+const BACKGROUND: Role = Role::Background;
+const TAB_BAR: Role = Role::Bar;
+const TAB_TEXT: Role = Role::Dim;
+const ACTIVE_TAB_TEXT: Role = Role::Text;
+const BORDER: Role = Role::Border;
+const HOVER: Role = Role::Hover;
+const STATUS_BAR: Role = Role::Bar;
+const STATUS_TEXT: Role = Role::StatusText;
+const STATUS_ERROR: Role = Role::Error;
+const RESIZE_HANDLE: Role = Role::ResizeHandle;
+/// Where a dragged tab would land: the edge it goes in front of, and the
+/// tint over the pane it would be put in.
+const DROP_MARK: Role = Role::Accent;
+const DROP_TINT: Role = Role::DropTint;
 
 const SIDE_BAR_WIDTH: f32 = 260.;
 const AI_PANEL_WIDTH: f32 = 420.;
@@ -44,6 +60,11 @@ const MIN_PANEL_WIDTH: f32 = 180.;
 const FOLD_BELOW_WIDTH: f32 = 90.;
 /// What dragging a panel wider always leaves for the editor.
 const MIN_EDITOR_WIDTH: f32 = 240.;
+/// Neither of two panes of tabs is dragged narrower than this.
+/// The menu of completions: its width and the height of a row.
+const MENU_WIDTH: f32 = 420.;
+const MENU_ROW_HEIGHT: f32 = 22.;
+const MIN_PANE_WIDTH: f32 = 160.;
 const TERMINAL_HEIGHT: f32 = 260.;
 const MIN_TERMINAL_HEIGHT: f32 = 100.;
 const FOLD_BELOW_HEIGHT: f32 = 50.;
@@ -65,6 +86,9 @@ actions!(
         CloseTab,
         NextTab,
         PreviousTab,
+        MoveTabToOtherPane,
+        FocusOtherPane,
+        JoinPanes,
         ToggleFileTree,
         ToggleAiPanel,
         QuickOpen,
@@ -78,11 +102,66 @@ actions!(
         GoBack,
         RenameSymbol,
         OpenSettings,
+        OpenSettingsFile,
+        OpenKeys,
+        OpenMcpServers,
+        OpenCrashLog,
         ToggleTerminal,
         QuickFix,
         FindReferences,
         FixWithAi,
         OpenRecent,
+        ShowChanges,
+        ShowProblems,
+        ShowFileChanges,
+        SwitchBranch,
+        NewBranch,
+        GitPull,
+        GitPush,
+        GitFetch,
+        ShowDebug,
+        StartDebugging,
+        StopDebugging,
+        RestartDebugging,
+        PauseDebugging,
+        StepOver,
+        StepInto,
+        StepOut,
+        ToggleBreakpoint,
+        EditBreakpointCondition,
+        EditBreakpointHits,
+        RunToCursor,
+        ToggleStopOnErrors,
+        ChooseDebugTarget,
+        OpenDebugConfigurations,
+        GoToSymbol,
+        FindSymbol,
+        ReviewChanges,
+        TakeOurs,
+        TakeTheirs,
+        TakeBoth,
+        NextConflict,
+        AbortMerge,
+        ShowHistory,
+        ShowFileHistory,
+        StashChanges,
+        Unstash,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        ToggleSoftWrap,
+        ToggleInlayHints,
+        SwitchTheme,
+        Tab1,
+        Tab2,
+        Tab3,
+        Tab4,
+        Tab5,
+        Tab6,
+        Tab7,
+        Tab8,
+        LastTab,
+        CommandPalette,
         Quit,
     ]
 );
@@ -106,6 +185,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-{", PreviousTab, None),
         KeyBinding::new("alt-cmd-left", PreviousTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new("cmd-\\", MoveTabToOtherPane, None),
+        KeyBinding::new("cmd-alt-\\", FocusOtherPane, None),
         KeyBinding::new("cmd-b", ToggleFileTree, None),
         KeyBinding::new("cmd-l", ToggleAiPanel, None),
         KeyBinding::new("cmd-p", QuickOpen, None),
@@ -124,6 +205,38 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-f12", FindReferences, None),
         KeyBinding::new("cmd-shift-.", FixWithAi, None),
         KeyBinding::new("ctrl-r", OpenRecent, None),
+        KeyBinding::new("ctrl-shift-g", ShowChanges, None),
+        KeyBinding::new("cmd-shift-d", ShowDebug, None),
+        KeyBinding::new("cmd-shift-m", ShowProblems, None),
+        KeyBinding::new("f5", StartDebugging, None),
+        KeyBinding::new("shift-f5", StopDebugging, None),
+        KeyBinding::new("cmd-shift-f5", RestartDebugging, None),
+        KeyBinding::new("f6", PauseDebugging, None),
+        KeyBinding::new("f9", ToggleBreakpoint, None),
+        KeyBinding::new("f10", StepOver, None),
+        KeyBinding::new("ctrl-f10", RunToCursor, None),
+        KeyBinding::new("shift-f9", EditBreakpointCondition, None),
+        KeyBinding::new("f11", StepInto, None),
+        KeyBinding::new("shift-f11", StepOut, None),
+        KeyBinding::new("cmd-r", GoToSymbol, None),
+        KeyBinding::new("cmd-shift-r", ReviewChanges, None),
+        KeyBinding::new("cmd-t", FindSymbol, None),
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("cmd-+", ZoomIn, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("cmd-0", ZoomReset, None),
+        KeyBinding::new("alt-z", ToggleSoftWrap, None),
+        KeyBinding::new("cmd-1", Tab1, None),
+        KeyBinding::new("cmd-2", Tab2, None),
+        KeyBinding::new("cmd-3", Tab3, None),
+        KeyBinding::new("cmd-4", Tab4, None),
+        KeyBinding::new("cmd-5", Tab5, None),
+        KeyBinding::new("cmd-6", Tab6, None),
+        KeyBinding::new("cmd-7", Tab7, None),
+        KeyBinding::new("cmd-8", Tab8, None),
+        // As in browsers, nine is the last tab however many there are.
+        KeyBinding::new("cmd-9", LastTab, None),
+        KeyBinding::new("cmd-shift-p", CommandPalette, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
 }
@@ -133,6 +246,12 @@ pub fn bind_keys(cx: &mut App) {
 enum SideBar {
     Files,
     Search,
+    /// What has changed since the last commit.
+    Changes,
+    /// The program being debugged.
+    Debug,
+    /// What the language servers have found wrong, in every file.
+    Problems,
 }
 
 /// What the name being asked for in the pop-up is for.
@@ -144,6 +263,17 @@ enum Naming {
     NewFolder(PathBuf),
     /// This file or folder.
     Path(PathBuf),
+    /// What must be true for the breakpoint on a line of a file, counted
+    /// from nought, to stop the program; or how often the line must have
+    /// been reached.
+    BreakpointCondition(PathBuf, usize),
+    BreakpointHits(PathBuf, usize),
+    /// A new branch, to start where the folder is now.
+    Branch,
+    /// What to call the changes put aside.
+    Stash,
+    /// A setting that is typed in, by its key in the settings file.
+    Setting(&'static str),
 }
 
 /// What the list in the pop-up is a choice between.
@@ -154,6 +284,20 @@ enum Choosing {
     ChatFile,
     /// A folder that was open lately, to open again.
     RecentFolder(Vec<PathBuf>),
+    /// Named things in the code, to go to one.
+    Symbols(Vec<Symbol>),
+    /// Everything geckon can be told to do, to do one.
+    Command(Vec<Command>),
+    /// The ways there are to debug the folder, to start one.
+    DebugTarget(Vec<String>),
+    /// The branches there are to switch to, after the offer to start one.
+    Branch(Vec<git::Branch>),
+    /// Commits of the history, of the branch or of one file, to see one.
+    Commit(Vec<git::Logged>, Option<PathBuf>),
+    /// The files a commit changed, to see what it did to one.
+    CommitFile(git::Logged, Vec<PathBuf>),
+    /// Changes put aside, to bring some back.
+    Stash(Vec<git::Stashed>),
 }
 
 /// One of the panels around the editor.
@@ -165,6 +309,8 @@ enum Panel {
     Ai,
     /// The terminal under the editor.
     Terminal,
+    /// The first of two panes of tabs: its edge is the line between them.
+    Split,
 }
 
 pub struct Workspace {
@@ -173,6 +319,19 @@ pub struct Workspace {
     project: Entity<Project>,
     file_tree: Entity<FileTree>,
     search_panel: Entity<SearchPanel>,
+    changes_panel: Entity<ChangesPanel>,
+    /// What changed in a file, shown over the tabs until it is closed.
+    diff: Option<Entity<DiffView>>,
+    /// The going through of what the assistant changed, while there is
+    /// something of it left.
+    review: Option<Review>,
+    /// The settings, shown over the tabs until closed.
+    settings_view: Option<Entity<SettingsView>>,
+    /// The branches being asked for, to offer.
+    listing_branches: Option<gpui::Task<()>>,
+    debugger: Entity<Debugger>,
+    debug_panel: Entity<DebugPanel>,
+    problems_panel: Entity<ProblemsPanel>,
     side_bar: SideBar,
     side_bar_visible: bool,
     side_bar_width: Pixels,
@@ -186,6 +345,8 @@ pub struct Workspace {
     terminal_height: Pixels,
     /// The panel whose edge is being dragged.
     resizing: Option<Panel>,
+    /// The share of the width the first of two panes of tabs takes.
+    split: f32,
     find_bar: Entity<FindBar>,
     inline_edit: Entity<inline_edit::InlineEdit>,
     language_servers: Entity<LanguageServers>,
@@ -198,6 +359,12 @@ pub struct Workspace {
     naming: Option<Naming>,
     /// What the list in the pop-up offers.
     choosing: Option<Choosing>,
+    /// The search for symbols under way; a newer one replaces it.
+    symbol_search: Option<gpui::Task<()>>,
+    /// The menu of a tab that was right-clicked, and where the pointer was.
+    tab_menu: Option<(Entity<Editor>, Point<Pixels>)>,
+    /// The tabs whose requests to be drawn again the frame log already counts.
+    logged_tabs: HashSet<EntityId>,
     /// Puts a file or folder in the Trash; tests delete outright instead.
     trash: Box<dyn Fn(&Path) -> Result<(), String>>,
     /// Starts the shell for the terminal; tests start a plain one.
@@ -208,6 +375,90 @@ pub struct Workspace {
     session_file: Option<PathBuf>,
     /// The folders opened lately, the latest first.
     recent_folders: Vec<PathBuf>,
+    /// Where unsaved text is kept between saves, for a run that ends badly.
+    recovery: Option<Recovery>,
+    /// The version each tab's text was at when it was last looked over.
+    looked_over: HashMap<EntityId, u64>,
+    /// The tabs with unsaved changes whose file something else has written
+    /// to, which the user has been told of.
+    overtaken: HashSet<EntityId>,
+    /// The folders of the open folder as they were last seen on disk.
+    watched: Option<Watched>,
+    /// How many looks at the folders are skipped, after one found a change.
+    resting_looks: u8,
+    /// Looks after unsaved text and the disk every little while.
+    _housekeeping: gpui::Task<()>,
+    /// Asks git's other side what is new every few minutes.
+    _fetching: gpui::Task<()>,
+}
+
+/// The files of a turn of the assistant's, being gone through change by
+/// change.
+struct Review {
+    /// The turn, as the panel knows it.
+    turn: usize,
+    /// Each file with what it is compared with: as it was before the turn,
+    /// with the changes kept so far.
+    files: Vec<ChangedFile>,
+    /// The file on show.
+    at: usize,
+    kept: usize,
+    undone: usize,
+    /// Everything has been gone through, and the chat was told so.
+    finished: bool,
+}
+
+/// How often it is seen whether git is to ask the other side what is new.
+const FETCH_LOOK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How many commits a history offers.
+const HISTORY_LIMIT: usize = 500;
+
+/// How often unsaved text is kept aside and the disk is looked at.
+const HOUSEKEEPING: std::time::Duration = std::time::Duration::from_secs(2);
+/// A text past this size is kept aside only once it has stopped changing,
+/// so that typing in it is not held up every time.
+const KEPT_AT_ONCE_BYTES: usize = 1024 * 1024;
+/// No more folders than this are looked at for changes.
+const MAX_WATCHED_FOLDERS: usize = 4000;
+
+/// The places on disk whose changing means the open folder has to be read
+/// again, and when each was last written to.
+struct Watched {
+    /// The list of files the places were worked out from.
+    files: std::sync::Arc<Vec<PathBuf>>,
+    places: std::sync::Arc<Vec<PathBuf>>,
+    marks: Vec<Option<std::time::SystemTime>>,
+}
+
+/// The places to watch for a folder with these files, which are given
+/// relative to it: the folder, every folder on the way to one of the files,
+/// and what git writes to on a commit or a checkout. A folder changes when
+/// something in it is made, removed or renamed, which is what the list of
+/// files has to follow; a file written in place changes nothing here, and
+/// is looked at only while it is open. Nor does a folder that had no file
+/// in it: what is made there shows the next time the files are read.
+fn places_to_watch(root: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut places = vec![root.to_path_buf(), root.join(".git/HEAD"), root.join(".git/logs/HEAD")];
+    let mut seen: HashSet<&Path> = HashSet::new();
+    for file in files {
+        // From the folder of the file up; the walk stops at a folder that
+        // has been seen, since those above it then have been too.
+        for folder in file.ancestors().skip(1) {
+            if folder.as_os_str().is_empty() || !seen.insert(folder) {
+                break;
+            }
+            places.push(root.join(folder));
+        }
+        if places.len() >= MAX_WATCHED_FOLDERS {
+            break;
+        }
+    }
+    places
+}
+
+fn marks_of(places: &[PathBuf]) -> Vec<Option<std::time::SystemTime>> {
+    places.iter().map(|place| std::fs::metadata(place).and_then(|place| place.modified()).ok()).collect()
 }
 
 impl Workspace {
@@ -275,6 +526,63 @@ impl Workspace {
         let language_servers = cx.new(|cx| LanguageServers::new(project.clone(), cx));
         // A server coming up, or failing to, shows in the status bar.
         cx.observe(&language_servers, |_, _, cx| cx.notify()).detach();
+        let problems_panel = cx.new(|cx| ProblemsPanel::new(language_servers.clone(), project.clone(), cx));
+        cx.subscribe_in(&problems_panel, window, |this, _, event, window, cx| match event {
+            ProblemsEvent::Open(problem) => this.open_problem(problem, window, cx),
+            ProblemsEvent::Dismissed => this.focus_tab(window, cx),
+        })
+        .detach();
+        let changes_panel = cx.new(|cx| ChangesPanel::new(project.clone(), cx));
+        cx.subscribe_in(&changes_panel, window, |this, _, event, window, cx| match event {
+            ChangesEvent::Diff(path) => this.show_diff(path, window, cx),
+            ChangesEvent::Discard(path, status) => this.discard_change(path.clone(), *status, window, cx),
+            ChangesEvent::Branches => this.switch_branch(&SwitchBranch, window, cx),
+            // A comparison on show is with a commit that is no longer the
+            // last one: it is made afresh, the keyboard staying where it is.
+            ChangesEvent::Committed => {
+                if let Some(diff) = this.diff.take() {
+                    let (path, focused) = (diff.read(cx).path().to_path_buf(), diff.focus_handle(cx).is_focused(window));
+                    let before = window.focused(cx);
+                    this.show_diff(&path, window, cx);
+                    if let Some(before) = before.filter(|_| !focused) {
+                        window.focus(&before);
+                    }
+                }
+            }
+            ChangesEvent::Dismissed => this.focus_tab(window, cx),
+        })
+        .detach();
+        let debugger = cx.new(|cx| Debugger::new(project.clone(), cx));
+        cx.subscribe_in(&debugger, window, |this, _, event, window, cx| match event {
+            DebuggerEvent::Choose(names) => {
+                this.show_picker(cx.new(|cx| Picker::choices(names.clone(), "Debug what?", cx)), window, cx);
+                this.choosing = Some(Choosing::DebugTarget(names.clone()));
+            }
+            // The program has stopped: what there is to see of it is shown,
+            // and the keyboard stays in the code.
+            DebuggerEvent::Stopped => {
+                if this.side_bar != SideBar::Debug || !this.side_bar_visible {
+                    this.side_bar = SideBar::Debug;
+                    this.side_bar_visible = true;
+                    cx.notify();
+                }
+            }
+            DebuggerEvent::BreakpointsChanged => this.save_session(cx),
+        })
+        .detach();
+        let debug_panel = cx.new(|cx| DebugPanel::new(project.clone(), debugger.clone(), cx));
+        cx.subscribe_in(&debug_panel, window, |this, _, event, window, cx| match event {
+            DebugPanelEvent::Open(path, line) => {
+                this.open_path(path, window, cx);
+                if let (None, Some(editor)) = (&this.error, this.active_editor(cx)) {
+                    editor.update(cx, |editor, cx| editor.go_to(*line, 1, cx));
+                }
+            }
+            DebugPanelEvent::Configure => this.open_debug_configurations(&OpenDebugConfigurations, window, cx),
+            DebugPanelEvent::EditCondition(path, line) => this.ask_breakpoint_condition(path.clone(), *line, window, cx),
+            DebugPanelEvent::Dismissed => this.focus_tab(window, cx),
+        })
+        .detach();
         let ai_completions = cx.new(|cx| AiCompletions::new(project.clone(), cx));
         let search_panel = cx.new(|cx| SearchPanel::new(project.clone(), cx));
         cx.subscribe_in(&search_panel, window, |this, _, event, window, cx| match event {
@@ -285,9 +593,16 @@ impl Workspace {
         })
         .detach();
         // Files may have changed while another application was in front.
+        // A theme that follows the system changes when the system does.
+        cx.observe_window_appearance(window, |_, _, cx| Settings::get(cx).apply(cx)).detach();
         cx.observe_window_activation(window, |this, window, cx| {
+            frame_log::count("on.activation");
             if window.is_window_active() {
                 this.refresh_files(cx);
+            } else {
+                // Whatever is turned to next, a build in a terminal for
+                // one, finds the files as they are in the editor.
+                this.save_on_its_own(false, window, cx);
             }
         })
         .detach();
@@ -296,6 +611,7 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             this.update(cx, |this, cx| {
                 if this.project.read(cx).unsaved_tabs(cx).is_empty() {
+                    this.keep_unsaved(cx).ok();
                     return true;
                 }
                 this.confirm_discard_all(window, cx, |_, window, _| window.remove_window());
@@ -305,19 +621,90 @@ impl Workspace {
         });
 
         let ai_panel = cx.new(|cx| AiPanel::new(project.clone(), cx));
+        // The assistant is told what the language servers know.
+        ai_panel.update(cx, |panel, _| panel.set_language_servers(language_servers.clone()));
+        // The servers of more tools the user has set up are started now,
+        // so that they are up by the time the assistant is asked something.
+        if let Some(file) = cx.try_global::<SettingsFile>().map(SettingsFile::mcp_servers) {
+            ai_panel.update(cx, |panel, cx| panel.load_mcp_servers(&file, cx));
+        }
+        if frame_log::is_on() {
+            cx.observe_self(|_, _| frame_log::count("by.workspace")).detach();
+            log_redraws_of(&project, "by.project", cx);
+            log_redraws_of(&file_tree, "by.file-tree", cx);
+            log_redraws_of(&search_panel, "by.search-panel", cx);
+            log_redraws_of(&changes_panel, "by.changes-panel", cx);
+            log_redraws_of(&debug_panel, "by.debug-panel", cx);
+            log_redraws_of(&problems_panel, "by.problems-panel", cx);
+            log_redraws_of(&find_bar, "by.find-bar", cx);
+            log_redraws_of(&inline_edit, "by.inline-edit", cx);
+            log_redraws_of(&language_servers, "by.language-servers", cx);
+            log_redraws_of(&ai_panel, "by.ai-panel", cx);
+        }
         cx.subscribe_in(&ai_panel, window, |this, _, event, window, cx| match event {
             AiPanelEvent::PickFile => {
                 let files = this.project.read(cx).files();
                 this.show_picker(cx.new(|cx| Picker::files(files, cx)), window, cx);
                 this.choosing = Some(Choosing::ChatFile);
             }
+            AiPanelEvent::Review => this.review_changes(&ReviewChanges, window, cx),
         })
         .detach();
+        let housekeeping = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(HOUSEKEEPING).await;
+                let Ok(look) = this.update_in(cx, |this, window, cx| this.keep_house(window, cx)) else {
+                    break;
+                };
+                // The folders are looked at off the main thread: there may
+                // be thousands.
+                if let Some((root, files, places)) = look {
+                    let seen = cx
+                        .background_spawn(async move {
+                            let places = places.unwrap_or_else(|| std::sync::Arc::new(places_to_watch(&root, &files)));
+                            let marks = marks_of(&places);
+                            Watched { files, places, marks }
+                        })
+                        .await;
+                    if this.update(cx, |this, cx| this.folders_seen(seen, cx)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        // The settings are read each time round, so a change of them holds
+        // from the next look on.
+        let fetching = cx.spawn(async move |this, cx| {
+            let mut waited = 0;
+            loop {
+                cx.background_executor().timer(FETCH_LOOK).await;
+                waited += 1;
+                let Ok(minutes) = this.update(cx, |_, cx| Settings::get(cx).git_fetch_minutes) else {
+                    break;
+                };
+                // A benchmark run is not to be disturbed by the network.
+                if minutes == 0 || waited < minutes || crate::bench::is_on() {
+                    continue;
+                }
+                waited = 0;
+                if this.update(cx, |this, cx| this.changes_panel.update(cx, |panel, cx| panel.fetch_quietly(cx))).is_err() {
+                    break;
+                }
+            }
+        });
         let workspace = Self {
             focus_handle: cx.focus_handle(),
             project,
             file_tree,
             search_panel,
+            changes_panel,
+            diff: None,
+            review: None,
+            settings_view: None,
+            listing_branches: None,
+            debugger,
+            debug_panel,
+            problems_panel,
             side_bar: SideBar::Files,
             side_bar_visible: true,
             side_bar_width: px(SIDE_BAR_WIDTH),
@@ -328,6 +715,7 @@ impl Workspace {
             terminal_visible: false,
             terminal_height: px(TERMINAL_HEIGHT),
             resizing: None,
+            split: 0.5,
             find_bar,
             inline_edit,
             language_servers,
@@ -335,11 +723,21 @@ impl Workspace {
             picker: None,
             naming: None,
             choosing: None,
+            symbol_search: None,
+            tab_menu: None,
+            logged_tabs: HashSet::new(),
             trash: Box::new(|path| trash::delete(path).map_err(|cause| cause.to_string())),
             start_shell: Box::new(terminal::start_shell),
             error,
             session_file: None,
             recent_folders: Vec::new(),
+            recovery: None,
+            looked_over: HashMap::new(),
+            overtaken: HashSet::new(),
+            watched: None,
+            resting_looks: 0,
+            _housekeeping: housekeeping,
+            _fetching: fetching,
         };
         workspace.focus_tab(window, cx);
         workspace.update_title(window, cx);
@@ -360,6 +758,9 @@ impl Workspace {
         // the folder and tabs only when nothing was asked for.
         let panels = session.as_ref().and_then(|session| session.panels);
         let recent = session.as_ref().map(|session| session.recent.clone()).unwrap_or_default();
+        let breakpoints = session.as_ref().map(|session| session.breakpoints.clone()).unwrap_or_default();
+        let conditions = session.as_ref().map(|session| session.conditions.clone()).unwrap_or_default();
+        let pass_errors = session.as_ref().is_some_and(|session| session.pass_errors);
         let saved = session.filter(|_| path.is_none());
         // A folder or file that has gone since is quietly left out.
         let folder = saved
@@ -377,20 +778,267 @@ impl Workspace {
         if let Some(session) = saved {
             workspace.project.update(cx, |project, cx| {
                 for tab in session.tabs.iter().filter(|tab| tab.is_file()) {
-                    project.open(tab, cx).ok();
+                    if let (Ok(editor), true) = (project.open(tab, cx), session.beside.contains(tab)) {
+                        project.put_beside(&editor, cx);
+                    }
                 }
-                if let Some(active) = session.active.filter(|active| active.is_file()) {
-                    project.open(&active, cx).ok();
+                // The pane without the keyboard shows what it did, too.
+                for shown in [session.resting, session.active].into_iter().flatten().filter(|shown| shown.is_file()) {
+                    project.open(&shown, cx).ok();
                 }
             });
+            if let Some(share) = session.split {
+                workspace.split = share.clamp(0.1, 0.9);
+            }
             workspace.focus_tab(window, cx);
             workspace.update_title(window, cx);
         }
+        workspace.debugger.update(cx, |debugger, cx| {
+            debugger.set_stop_on_errors(!pass_errors, cx);
+            if !breakpoints.is_empty() {
+                debugger.restore_breakpoints(breakpoints, cx);
+                debugger.restore_terms(conditions, cx);
+            }
+        });
+        // A run that is being measured types and is killed, over and over:
+        // it is to start from the same state every time.
+        let recovery = session_file.as_deref().filter(|_| !crate::bench::is_on());
+        workspace.recovery = recovery.map(|file| Recovery::new(file.with_file_name("unsaved")));
         workspace.session_file = session_file;
         workspace.recent_folders = recent;
         workspace.remember_folder(cx);
+        workspace.bring_back_unsaved(window, cx);
         workspace.save_session(cx);
         workspace
+    }
+
+    /// Brings back the unsaved text a run that did not end as it should
+    /// have left behind: each text in a tab of its own, as unsaved as it
+    /// was. It is brought back whatever was asked to be opened, since
+    /// nothing else knows of it.
+    fn bring_back_unsaved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(recovery) = &self.recovery else {
+            return;
+        };
+        let left = recovery.left_behind();
+        if left.is_empty() {
+            return;
+        }
+        let mut brought_back = 0;
+        let mut tabs = Vec::new();
+        for (_, record) in &left {
+            let editor = self.project.update(cx, |project, cx| {
+                let tab = match &record.path {
+                    // A file that is gone, or that can no longer be read as
+                    // text, still gets its text back under its name.
+                    Some(path) => project.open(path, cx).unwrap_or_else(|_| project.add(Buffer::new_file(path), cx)),
+                    None => project.add(Buffer::new(), cx),
+                };
+                // Shown, so that the last one brought back is in front.
+                if let Some(index) = project.tabs().iter().position(|open| *open == tab) {
+                    project.activate(index, cx);
+                }
+                tab
+            });
+            // One step, so that undoing it gives the file as it is on disk.
+            let changed = editor.update(cx, |editor, cx| {
+                let current = editor.text();
+                let differs = current != record.text;
+                if differs {
+                    editor.replace(0..current.len(), &record.text, cx);
+                }
+                differs
+            });
+            brought_back += usize::from(changed);
+            tabs.push(editor);
+        }
+        // The text is written down anew before an old record goes, so that
+        // at no moment it is only in memory.
+        for (editor, (file, _)) in tabs.iter().zip(&left) {
+            self.keep_before_writing(editor, cx);
+            let buffer = editor.read(cx).buffer();
+            let kept = self.recovery.as_ref().is_some_and(|recovery| recovery.has(editor.entity_id().as_u64(), buffer.version()));
+            if kept || !buffer.is_dirty() {
+                std::fs::remove_file(file).ok();
+            }
+        }
+        if brought_back > 0 {
+            let tabs = if brought_back == 1 { "one tab".to_string() } else { format!("{brought_back} tabs") };
+            self.error = Some(format!("geckon did not close as it should have last time. The unsaved text of {tabs} has been brought back.").into());
+        }
+        self.focus_tab(window, cx);
+        self.update_title(window, cx);
+        cx.notify();
+    }
+
+    /// Keeps the text of every tab with unsaved changes aside, and drops
+    /// the records of the tabs that have none or are gone.
+    fn keep_unsaved(&mut self, cx: &mut Context<Self>) -> io::Result<()> {
+        let Some(recovery) = &mut self.recovery else {
+            return Ok(());
+        };
+        let project = self.project.read(cx);
+        let mut outcome = Ok(());
+        let mut open = HashSet::new();
+        for tab in project.tabs() {
+            let id = tab.entity_id();
+            open.insert(id.as_u64());
+            let buffer = tab.read(cx).buffer();
+            if !buffer.is_dirty() {
+                recovery.forget(id.as_u64());
+                continue;
+            }
+            // A large text waits until it has been left alone for a moment.
+            let version = buffer.version();
+            if buffer.len() > KEPT_AT_ONCE_BYTES && self.looked_over.get(&id) != Some(&version) && !recovery.has(id.as_u64(), version) {
+                continue;
+            }
+            if let Err(cause) = recovery.keep(id.as_u64(), version, buffer.path(), || buffer.text()) {
+                outcome = Err(cause);
+            }
+        }
+        recovery.retain(|tab| open.contains(&tab));
+        outcome
+    }
+
+    /// Keeps the text of one tab aside now, whatever its size: its file is
+    /// about to be written over.
+    fn keep_before_writing(&mut self, editor: &Entity<Editor>, cx: &App) {
+        let Some(recovery) = &mut self.recovery else {
+            return;
+        };
+        let buffer = editor.read(cx).buffer();
+        if buffer.is_dirty() {
+            recovery.keep(editor.entity_id().as_u64(), buffer.version(), buffer.path(), || buffer.text()).ok();
+        }
+    }
+
+    /// What is done every little while: unsaved text is kept aside, and
+    /// while the window is the one in front, the disk is looked at for
+    /// what something else has changed. Returns what to look at off the
+    /// main thread: the folder, its files, and the places worked out from
+    /// those files if they still are the ones to look at.
+    #[allow(clippy::type_complexity)]
+    fn keep_house(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(PathBuf, std::sync::Arc<Vec<PathBuf>>, Option<std::sync::Arc<Vec<PathBuf>>>)> {
+        frame_log::count("on.housekeeping");
+        if let Err(cause) = self.keep_unsaved(cx)
+            && self.error.is_none()
+        {
+            self.error = Some(format!("Unsaved text could not be kept aside: {cause}").into());
+            cx.notify();
+        }
+        // Nobody is changing files under a window that is not being worked
+        // in, as far as its user can tell; it catches up when it comes to
+        // the front.
+        let look = if window.is_window_active() { self.look_at_disk(cx) } else { None };
+        self.save_on_its_own(true, window, cx);
+        let project = self.project.read(cx);
+        self.looked_over = project.tabs().iter().map(|tab| (tab.entity_id(), tab.read(cx).buffer().version())).collect();
+        look
+    }
+
+    /// Looks at the open files for what something else has written to
+    /// them, and says which folders are to be looked at.
+    #[allow(clippy::type_complexity)]
+    fn look_at_disk(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(PathBuf, std::sync::Arc<Vec<PathBuf>>, Option<std::sync::Arc<Vec<PathBuf>>>)> {
+        let tabs = self.project.read(cx).tabs().to_vec();
+        let mut read_again = false;
+        let mut open = HashSet::new();
+        for tab in &tabs {
+            let id = tab.entity_id();
+            open.insert(id);
+            let buffer = tab.read(cx).buffer();
+            if !buffer.changed_on_disk() {
+                self.overtaken.remove(&id);
+            } else if !buffer.is_dirty() {
+                read_again = true;
+            } else if self.overtaken.insert(id) {
+                // Unsaved work is never replaced by what is on disk; the
+                // user is told once, and asked when the file is saved.
+                let name = tab_title(buffer);
+                self.error = Some(format!("{name} has changed on disk while it has unsaved changes here. Saving it will ask which to keep.").into());
+                cx.notify();
+            }
+        }
+        self.overtaken.retain(|tab| open.contains(tab));
+        if read_again {
+            self.refresh_files(cx);
+        }
+
+        let project = self.project.read(cx);
+        let root = project.root()?.to_path_buf();
+        if self.resting_looks > 0 {
+            self.resting_looks -= 1;
+            return None;
+        }
+        let files = project.files();
+        let places = self.watched.as_ref().filter(|watched| std::sync::Arc::ptr_eq(&watched.files, &files)).map(|watched| watched.places.clone());
+        Some((root, files, places))
+    }
+
+    /// Takes in how the folders were just seen on disk. If they are the
+    /// folders seen before and one of them has been written to since,
+    /// the open folder is read again.
+    fn folders_seen(&mut self, seen: Watched, cx: &mut Context<Self>) {
+        let changed = self.watched.as_ref().is_some_and(|watched| std::sync::Arc::ptr_eq(&watched.places, &seen.places) && watched.marks != seen.marks);
+        self.watched = Some(seen);
+        if changed {
+            // Something that keeps writing, a build for one, is not
+            // followed step for step.
+            self.resting_looks = 2;
+            self.refresh_files(cx);
+        }
+    }
+
+    /// Saves the files with unsaved changes, if the settings ask for files
+    /// to be saved on their own: all of them, or with `settled_only` those
+    /// that have been left alone for a moment. The text is written as it
+    /// is. A file that settles something when saved, such as the settings,
+    /// waits for a save that is asked for, and so does a file that
+    /// something else has written to.
+    fn save_on_its_own(&mut self, settled_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !Settings::get(cx).auto_save {
+            return;
+        }
+        let tabs = self.project.read(cx).tabs().to_vec();
+        let special: Vec<PathBuf> = cx
+            .try_global::<SettingsFile>()
+            .map(|file| vec![file.0.clone(), file.keys(), file.mcp_servers()])
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|file| file.canonicalize().ok())
+            .collect();
+        let mut saved = false;
+        for tab in &tabs {
+            let buffer = tab.read(cx).buffer();
+            let Some(path) = buffer.path().map(Path::to_path_buf) else {
+                continue;
+            };
+            let settled = !settled_only || self.looked_over.get(&tab.entity_id()) == Some(&buffer.version());
+            if !buffer.is_dirty() || !settled || buffer.changed_on_disk() || special.contains(&path) {
+                continue;
+            }
+            self.keep_before_writing(tab, cx);
+            match tab.update(cx, |editor, cx| editor.save_as_it_is(cx)) {
+                Ok(()) => saved = true,
+                Err(cause) => self.error = Some(format!("Could not save {}: {cause}", path.display()).into()),
+            }
+        }
+        if saved {
+            // What git says of the files has changed, and the title may
+            // have been saying one of them is unsaved.
+            self.keep_unsaved(cx).ok();
+            self.project.update(cx, |project, cx| project.reindex(cx));
+            self.update_title(window, cx);
+            cx.notify();
+        }
     }
 
     /// Writes down what is open. Failing to is not worth interrupting anyone
@@ -405,7 +1053,13 @@ impl Workspace {
             folder: project.root().map(Path::to_path_buf),
             tabs: project.tabs().iter().filter_map(path).collect(),
             active: project.active_editor().and_then(path),
+            beside: project.pane_tabs(Pane::Second).into_iter().filter_map(|tab| path(&project.tabs()[tab])).collect(),
+            resting: project.shown_in(project.active_pane().other()).and_then(path),
+            split: project.is_split().then_some(self.split),
             recent: self.recent_folders.clone(),
+            breakpoints: self.debugger.read(cx).saved_breakpoints(),
+            conditions: self.debugger.read(cx).saved_terms(),
+            pass_errors: !self.debugger.read(cx).stops_on_errors(),
             panels: Some(Panels {
                 side_bar_width: self.side_bar_width.into(),
                 side_bar_visible: self.side_bar_visible,
@@ -436,6 +1090,529 @@ impl Workspace {
             .collect()
     }
 
+    /// Control-Shift-G: what has changed since the last commit, with the
+    /// keyboard in the commit message.
+    fn show_changes(&mut self, _: &ShowChanges, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.read(cx).root().is_none() {
+            self.error = Some("Open a folder first (Cmd-Shift-O) to see its changes.".into());
+            cx.notify();
+            return;
+        }
+        self.side_bar = SideBar::Changes;
+        self.side_bar_visible = true;
+        // Git is asked afresh, in case something outside the editor changed.
+        self.refresh_files(cx);
+        window.focus(&self.changes_panel.focus_handle(cx));
+        cx.notify();
+    }
+
+    /// Shows what has changed in a file since the last commit, the two
+    /// texts side by side, over the tabs.
+    fn show_diff(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_diff_at(path, 0, window, cx);
+    }
+
+    /// Like [`Self::show_diff`], opening on the change numbered `start_at`.
+    fn show_diff_at(&mut self, path: &Path, start_at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // Of a file open in a tab it is the text in the tab that counts,
+        // saved or not.
+        let tab = self.project.read(cx).tabs().iter().find(|tab| tab.read(cx).buffer().path() == Some(path)).cloned();
+        let current = tab.as_ref().map(|tab| tab.read(cx).text());
+        // Which of the changes go into the next commit can be chosen
+        // where what is compared is what a commit would take: the file as
+        // it is saved.
+        let saved = tab.is_none_or(|tab| !tab.read(cx).buffer().is_dirty());
+        let share = saved.then(|| self.changes_panel.read(cx).share_of(path));
+        let name = self.shown(path, cx);
+        let diff = cx.new(|cx| DiffView::against(path, name, Against::Commit, current, share, start_at, cx));
+        self.put_up_diff(diff, window, cx);
+    }
+
+    /// Shows a comparison over the tabs and listens to it.
+    fn put_up_diff(&mut self, diff: Entity<DiffView>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(&diff, window, |this, diff, event, window, cx| {
+            let (at, is_review) = (diff.read(cx).at(), diff.read(cx).is_review());
+            match event {
+                DiffEvent::Chosen(path, share) => {
+                    this.changes_panel.update(cx, |panel, cx| panel.set_share(path, share.clone(), cx));
+                }
+                DiffEvent::Closed => {
+                    this.diff = None;
+                    this.focus_tab(window, cx);
+                    cx.notify();
+                }
+                DiffEvent::Open(path, line) => {
+                    let reviewed = this.review.as_ref().filter(|_| is_review).and_then(|review| this.review_editor(&review.files[review.at], cx));
+                    match reviewed.and_then(|editor| this.project.read(cx).tabs().iter().position(|tab| *tab == editor)) {
+                        Some(tab) => {
+                            this.diff = None;
+                            this.project.update(cx, |project, cx| project.activate(tab, cx));
+                            this.focus_tab(window, cx);
+                        }
+                        None => this.open_path(path, window, cx),
+                    }
+                    if let (None, Some(editor)) = (&this.error, this.active_editor(cx)) {
+                        editor.update(cx, |editor, cx| editor.go_to(*line, 1, cx));
+                    }
+                    cx.notify();
+                }
+                DiffEvent::Reverted(path, text, count) => match this.review.as_mut().filter(|_| is_review) {
+                    Some(review) => {
+                        review.undone += count;
+                        let review_at = review.at;
+                        this.undo_reviewed(review_at, text, cx);
+                        this.show_review(review_at, true, at, window, cx);
+                    }
+                    None => this.revert_own_change(path, text, at, window, cx),
+                },
+                DiffEvent::Kept(text, count) => {
+                    if let Some(review) = this.review.as_mut().filter(|_| is_review) {
+                        review.kept += count;
+                        review.files[review.at].before = text.clone();
+                        let review_at = review.at;
+                        this.show_review(review_at, true, at, window, cx);
+                    }
+                }
+                DiffEvent::OtherFile(next) => {
+                    if let Some(review) = this.review.as_ref().filter(|_| is_review) {
+                        let count = review.files.len();
+                        let other = if *next { (review.at + 1) % count } else { (review.at + count - 1) % count };
+                        this.show_review(other, *next, 0, window, cx);
+                    }
+                }
+            }
+        })
+        .detach();
+        window.focus(&diff.focus_handle(cx));
+        self.diff = Some(diff);
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Goes through what the assistant changed in its last turn that changed
+    /// files, file by file and change by change, each to be kept or undone.
+    /// A going through that was left is taken up where it was.
+    fn review_changes(&mut self, _: &ReviewChanges, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((turn, files)) = self.ai_panel.update(cx, |panel, cx| panel.changes_to_review(cx)) else {
+            self.error = Some("The assistant has changed nothing to go through, or is still at work.".into());
+            cx.notify();
+            return;
+        };
+        let at = match &self.review {
+            Some(review) if review.turn == turn => review.at,
+            _ => {
+                self.review = Some(Review { turn, files, at: 0, kept: 0, undone: 0, finished: false });
+                0
+            }
+        };
+        self.show_review(at, true, 0, window, cx);
+    }
+
+    /// The tab a file of the going through is in, if it is open.
+    fn review_editor(&self, file: &ChangedFile, cx: &App) -> Option<Entity<Editor>> {
+        let project = self.project.read(cx);
+        file.editor
+            .upgrade()
+            .filter(|editor| project.tabs().contains(editor))
+            .or_else(|| file.path.as_ref().and_then(|path| project.tab_for_path(path, cx)).map(|tab| project.tabs()[tab].clone()))
+    }
+
+    /// Shows the file numbered `at` of the going through, or the first
+    /// after it, or before it, that has something left to go through,
+    /// opening on the change numbered `start_at`. Once nothing is left, the
+    /// going through ends, and the chat says how it went.
+    fn show_review(&mut self, at: usize, forward: bool, start_at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(review) = &self.review else {
+            return;
+        };
+        let count = review.files.len();
+        for step in 0..count {
+            let index = if forward { (at + step) % count } else { (at + count - step) % count };
+            let file = &review.files[index];
+            // A file that is in no tab is as it is on disk; a file the
+            // assistant made that is in neither has been let go of.
+            let current = match (self.review_editor(file, cx), &file.path) {
+                (Some(editor), _) => editor.read(cx).text(),
+                (None, Some(path)) => std::fs::read_to_string(path).unwrap_or_default(),
+                // An untitled tab that was closed took its text with it.
+                (None, None) => continue,
+            };
+            if current == file.before {
+                continue;
+            }
+            let path = file.path.clone().unwrap_or_else(|| PathBuf::from(&file.name));
+            let against = Against::Before { text: file.before.clone(), file: index + 1, of: count };
+            let (name, start_at) = (file.name.clone(), if step == 0 { start_at } else { 0 });
+            let diff = cx.new(|cx| DiffView::against(&path, name, against, Some(current), None, start_at, cx));
+            if let Some(review) = self.review.as_mut() {
+                review.at = index;
+            }
+            self.put_up_diff(diff, window, cx);
+            return;
+        }
+        // What is left of it is what was kept, which a later going through
+        // of the same turn is not to show again.
+        let (kept, undone, finished) = (review.kept, review.undone, review.finished);
+        if let Some(review) = self.review.as_mut() {
+            review.finished = true;
+        }
+        self.diff = None;
+        if finished {
+            self.error = Some("Nothing the assistant changed is left to go through.".into());
+        } else {
+            let changes = |count: usize| if count == 1 { "1 change".to_string() } else { format!("{count} changes") };
+            let said = format!("Review done: {} kept, {} undone. Nothing is saved yet.", changes(kept), changes(undone));
+            self.ai_panel.update(cx, |panel, cx| panel.tell(&said, cx));
+        }
+        self.focus_tab(window, cx);
+        cx.notify();
+    }
+
+    /// Gives the file numbered `at` of the going through the text it has
+    /// once changes are undone: in its tab, unsaved, as one step that
+    /// Cmd-Z takes back. A file the assistant made, undone to nothing and
+    /// never saved, is closed.
+    fn undo_reviewed(&mut self, at: usize, text: &str, cx: &mut Context<Self>) {
+        let Some(review) = &self.review else {
+            return;
+        };
+        let file = &review.files[at];
+        let editor = match (self.review_editor(file, cx), &file.path) {
+            (Some(editor), _) => editor,
+            (None, Some(path)) => match self.project.update(cx, |project, cx| project.open_or_create(path, cx)) {
+                Ok(editor) => editor,
+                Err(cause) => {
+                    self.error = Some(format!("{} could not be opened to undo the change: {cause}.", file.name).into());
+                    return;
+                }
+            },
+            (None, None) => return,
+        };
+        let never_saved = file.path.as_ref().is_none_or(|path| !path.exists());
+        if file.created && text.is_empty() && never_saved {
+            let tab = self.project.read(cx).tabs().iter().position(|tab| *tab == editor);
+            if let Some(tab) = tab {
+                editor.update(cx, |editor, cx| set_text(editor, "", cx));
+                self.project.update(cx, |project, cx| project.close(tab, cx));
+            }
+            return;
+        }
+        editor.update(cx, |editor, cx| set_text(editor, text, cx));
+    }
+
+    /// Takes one change of one's own back to what the last commit has, in
+    /// the file's tab, unsaved, and shows the comparison again.
+    fn revert_own_change(&mut self, path: &Path, text: &str, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match self.project.update(cx, |project, cx| project.open_or_create(path, cx)) {
+            Ok(editor) => editor.update(cx, |editor, cx| set_text(editor, text, cx)),
+            Err(cause) => {
+                self.error = Some(format!("{} could not be opened to revert the change: {cause}.", self.shown(path, cx)).into());
+                cx.notify();
+                return;
+            }
+        }
+        self.show_diff_at(path, at, window, cx);
+    }
+
+    /// What has changed since the last commit in the file on screen.
+    fn show_file_changes(&mut self, _: &ShowFileChanges, window: &mut Window, cx: &mut Context<Self>) {
+        if self.diff.take().is_some() {
+            self.focus_tab(window, cx);
+            cx.notify();
+            return;
+        }
+        let path = self.active_editor(cx).and_then(|editor| editor.read(cx).buffer().path().map(Path::to_path_buf));
+        match path {
+            Some(path) => self.show_diff(&path, window, cx),
+            None => {
+                self.error = Some("Only a saved file has a last commit to be compared with.".into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Throws away what has changed in a file since the last commit, after
+    /// asking. A file git has nothing of goes to the Trash instead.
+    fn discard_change(&mut self, path: PathBuf, status: FileStatus, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.shown(&path, cx);
+        let is_new = status == FileStatus::Added;
+        let (question, detail, yes) = match is_new {
+            true => (
+                format!("Move {shown} to the Trash?"),
+                "The file is new: git has nothing of it to go back to. It goes to the Trash, where it can be put back from.",
+                "Move to Trash",
+            ),
+            false => (
+                format!("Discard the changes to {shown}?"),
+                "The file goes back to what the last commit has. What has changed in it since cannot be brought back.",
+                "Discard Changes",
+            ),
+        };
+        let answer = window.prompt(PromptLevel::Warning, &question, Some(detail), &[yes, "Cancel"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let trashed = this.update_in(cx, |this, _, _| if is_new { (this.trash)(&path) } else { Ok(()) });
+            let Ok(trashed) = trashed else {
+                return;
+            };
+            let file = path.clone();
+            let done = cx
+                .background_spawn(async move {
+                    trashed?;
+                    if is_new { git::forget(&file) } else { git::restore(&file) }
+                })
+                .await;
+            this.update_in(cx, |this, _, cx| {
+                let outcome = done.map(|()| if is_new { format!("Moved {shown} to the Trash.") } else { format!("Discarded the changes to {shown}.") });
+                if outcome.is_ok() {
+                    this.project.update(cx, |project, cx| {
+                        let on_file = |editor: &Entity<Editor>, cx: &App| editor.read(cx).buffer().path() == Some(path.as_path());
+                        if is_new {
+                            while let Some(index) = project.tabs().iter().position(|tab| on_file(tab, cx)) {
+                                project.close(index, cx);
+                            }
+                        } else if let (Some(tab), Ok(fresh)) = (project.tabs().iter().find(|tab| on_file(tab, cx)).cloned(), Buffer::open(&path)) {
+                            // What was typed and not saved was part of
+                            // the changes, and goes with them.
+                            tab.update(cx, |tab, cx| tab.reload(fresh, cx));
+                        }
+                    });
+                    if this.diff.as_ref().is_some_and(|diff| diff.read(cx).path() == path) {
+                        this.diff = None;
+                    }
+                }
+                this.changes_panel.update(cx, |panel, cx| panel.report(outcome.map_err(|reason| format!("Could not discard the changes to {shown}: {reason}")), cx));
+                this.refresh_files(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The source control panel, shown for something done from elsewhere
+    /// to say in how it went. `false` if there is no folder to have one.
+    fn changes_on_show(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.project.read(cx).branch().is_none() {
+            self.error = Some("The open folder is not a git repository.".into());
+            cx.notify();
+            return false;
+        }
+        self.side_bar = SideBar::Changes;
+        self.side_bar_visible = true;
+        cx.notify();
+        true
+    }
+
+    /// Offers the branches there are, to switch to one or start another.
+    fn switch_branch(&mut self, _: &SwitchBranch, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project.read(cx).root().map(Path::to_path_buf).filter(|_| self.changes_on_show(cx)) else {
+            return;
+        };
+        let listing = cx.background_spawn(async move { git::branches(&root) });
+        self.listing_branches = Some(cx.spawn_in(window, async move |this, cx| {
+            let branches = listing.await;
+            this.update_in(cx, |this, window, cx| {
+                this.listing_branches = None;
+                let mut names = vec!["New branch…".to_string()];
+                names.extend(branches.iter().map(|branch| match (branch.current, branch.remote) {
+                    (true, _) => format!("{}  (here now)", branch.name),
+                    (false, true) => format!("{}  (not here yet)", branch.name),
+                    (false, false) => branch.name.clone(),
+                }));
+                this.show_picker(cx.new(|cx| Picker::choices(names, "Switch to which branch?", cx)), window, cx);
+                this.choosing = Some(Choosing::Branch(branches));
+            })
+            .ok();
+        }));
+    }
+
+    /// Asks for the name of a branch to start where the folder is now.
+    fn new_branch(&mut self, _: &NewBranch, window: &mut Window, cx: &mut Context<Self>) {
+        if self.changes_on_show(cx) {
+            self.ask_name(Naming::Branch, "", "Enter starts a branch from where the folder is now, and switches to it".to_string(), window, cx);
+        }
+    }
+
+    /// Cmd-Shift-D: the debugger in the side bar, or the file again if the
+    /// keyboard is already there.
+    fn show_debug(&mut self, _: &ShowDebug, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.read(cx).root().is_none() {
+            self.error = Some("Open a folder first (Cmd-Shift-O): it is the folder's program that is debugged.".into());
+            cx.notify();
+            return;
+        }
+        let panel = self.debug_panel.focus_handle(cx);
+        if self.side_bar == SideBar::Debug && self.side_bar_visible && panel.is_focused(window) {
+            self.focus_tab(window, cx);
+            return;
+        }
+        self.side_bar = SideBar::Debug;
+        self.side_bar_visible = true;
+        window.focus(&panel);
+        cx.notify();
+    }
+
+    /// Cmd-Shift-M: every problem the language servers have found, in the
+    /// side bar, or the file again if the keyboard is already there.
+    fn show_problems(&mut self, _: &ShowProblems, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.read(cx).root().is_none() {
+            self.error = Some("Open a folder first (Cmd-Shift-O): the problems listed are those of its files.".into());
+            cx.notify();
+            return;
+        }
+        let panel = self.problems_panel.focus_handle(cx);
+        if self.side_bar == SideBar::Problems && self.side_bar_visible && panel.is_focused(window) {
+            self.focus_tab(window, cx);
+            return;
+        }
+        self.side_bar = SideBar::Problems;
+        self.side_bar_visible = true;
+        window.focus(&panel);
+        cx.notify();
+    }
+
+    /// Shows the file a problem is in, with the cursor where it starts.
+    fn open_problem(&mut self, problem: &Problem, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_path(&problem.path, window, cx);
+        let on_file = |editor: &Entity<Editor>, cx: &App| editor.read(cx).buffer().path() == Some(problem.path.as_path());
+        if let Some(editor) = self.active_editor(cx).filter(|editor| on_file(editor, cx)) {
+            editor.update(cx, |editor, cx| {
+                let offset = problem.offset(editor.buffer());
+                editor.select_range(offset..offset, cx);
+            });
+        }
+    }
+
+    /// F5: starts debugging, with everything saved first so that what is
+    /// built is what is on screen; or lets a stopped program go on.
+    fn start_debugging(&mut self, _: &StartDebugging, _: &mut Window, cx: &mut Context<Self>) {
+        if self.debugger.read(cx).state() == debugger::State::Idle {
+            if self.project.read(cx).root().is_none() {
+                self.error = Some("Open a folder first (Cmd-Shift-O): it is the folder's program that is debugged.".into());
+                cx.notify();
+                return;
+            }
+            self.save_all_tabs(cx);
+            self.side_bar = SideBar::Debug;
+            self.side_bar_visible = true;
+        }
+        self.debugger.update(cx, |debugger, cx| debugger.start_or_continue(cx));
+        cx.notify();
+    }
+
+    /// Asks which of the ways to debug the folder to use, even if one was
+    /// chosen before.
+    fn choose_debug_target(&mut self, _: &ChooseDebugTarget, _: &mut Window, cx: &mut Context<Self>) {
+        self.save_all_tabs(cx);
+        self.side_bar = SideBar::Debug;
+        self.side_bar_visible = true;
+        self.debugger.update(cx, |debugger, cx| debugger.choose(cx));
+        cx.notify();
+    }
+
+    fn restart_debugging(&mut self, _: &RestartDebugging, _: &mut Window, cx: &mut Context<Self>) {
+        self.save_all_tabs(cx);
+        self.debugger.update(cx, |debugger, cx| debugger.restart(cx));
+    }
+
+    /// F9: a breakpoint on the line of the cursor, or none any more.
+    fn toggle_breakpoint(&mut self, _: &ToggleBreakpoint, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.active_editor(cx) {
+            editor.update(cx, |editor, cx| editor.toggle_breakpoint_at_cursor(cx));
+        }
+    }
+
+    /// The file and line of the cursor, counted from nought, if the file
+    /// is one a program could be stopped in.
+    fn place_of_cursor(&self, cx: &App) -> Option<(PathBuf, usize)> {
+        let editor = self.active_editor(cx)?;
+        let editor = editor.read(cx);
+        let line = editor.buffer().offset_to_position(editor.selected_range().end).line;
+        Some((editor.buffer().path()?.to_path_buf(), line))
+    }
+
+    /// Shift-F9: asks what must be true for the breakpoint on the line of
+    /// the cursor to stop the program. A line without one gets one.
+    fn edit_breakpoint_condition(&mut self, _: &EditBreakpointCondition, window: &mut Window, cx: &mut Context<Self>) {
+        match self.place_of_cursor(cx) {
+            Some((path, line)) => self.ask_breakpoint_condition(path, line, window, cx),
+            None => {
+                self.error = Some("A breakpoint needs a line of a saved file to be on.".into());
+                cx.notify();
+            }
+        }
+    }
+
+    fn ask_breakpoint_condition(&mut self, path: PathBuf, line: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.debugger.read(cx).terms_of(&path, line).condition.unwrap_or_default();
+        let hint = format!("Stop at line {} only when this is true there, such as count > 3", line + 1);
+        self.show_picker(cx.new(|cx| Picker::text(&current, hint, cx)), window, cx);
+        self.naming = Some(Naming::BreakpointCondition(path, line));
+    }
+
+    /// Asks how many times the line of the cursor must be reached before
+    /// its breakpoint stops the program.
+    fn edit_breakpoint_hits(&mut self, _: &EditBreakpointHits, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, line)) = self.place_of_cursor(cx) else {
+            self.error = Some("A breakpoint needs a line of a saved file to be on.".into());
+            cx.notify();
+            return;
+        };
+        let current = self.debugger.read(cx).terms_of(&path, line).hits.unwrap_or_default();
+        let hint = format!("Stop at line {} only once it has been reached this many times, such as 5", line + 1);
+        self.show_picker(cx.new(|cx| Picker::text(&current, hint, cx)), window, cx);
+        self.naming = Some(Naming::BreakpointHits(path, line));
+    }
+
+    /// Ctrl-F10: runs the program to the line of the cursor and stops it
+    /// there. A program not running yet is started, as F5 would.
+    fn run_to_cursor(&mut self, _: &RunToCursor, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, line)) = self.place_of_cursor(cx) else {
+            self.error = Some("The program can only be run to a line of a saved file.".into());
+            cx.notify();
+            return;
+        };
+        if self.debugger.read(cx).state() == debugger::State::Idle {
+            if self.project.read(cx).root().is_none() {
+                self.error = Some("Open a folder first (Cmd-Shift-O): it is the folder's program that is debugged.".into());
+                cx.notify();
+                return;
+            }
+            self.save_all_tabs(cx);
+            self.side_bar = SideBar::Debug;
+            self.side_bar_visible = true;
+        }
+        self.debugger.update(cx, |debugger, cx| debugger.run_to(&path, line, cx));
+        cx.notify();
+    }
+
+    /// Opens the file that says what to debug in this folder, with an
+    /// example in it if it is new.
+    fn open_debug_configurations(&mut self, _: &OpenDebugConfigurations, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project.read(cx).root().map(Path::to_path_buf) else {
+            self.error = Some("Open a folder first (Cmd-Shift-O): the file belongs to a folder.".into());
+            cx.notify();
+            return;
+        };
+        let file = debugger::config_file(&root);
+        if !file.exists() {
+            let written = file
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&file, debugger::TEMPLATE));
+            if let Err(cause) = written {
+                self.error = Some(format!("Could not create the file of debug configurations: {cause}").into());
+                cx.notify();
+                return;
+            }
+            self.refresh_files(cx);
+        }
+        self.open_path(&file, window, cx);
+    }
+
     /// Control-R: a list of the folders opened lately, to go back to one.
     fn open_recent(&mut self, _: &OpenRecent, window: &mut Window, cx: &mut Context<Self>) {
         let folders = self.other_recent_folders(cx);
@@ -464,6 +1641,8 @@ impl Workspace {
             Panel::SideBar => self.side_bar_visible = !self.side_bar_visible,
             Panel::Ai => self.ai_panel_visible = !self.ai_panel_visible,
             Panel::Terminal => return self.show_terminal(!self.terminal_visible, window, cx),
+            // The second pane is there while it has tabs.
+            Panel::Split => return,
         }
         self.leave_hidden_panels(window, cx);
         self.save_session(cx);
@@ -478,6 +1657,7 @@ impl Workspace {
             match (self.start_shell)(folder) {
                 Ok(started) => {
                     let terminal = cx.new(|cx| Terminal::new(started, cx));
+                    log_redraws_of(&terminal, "by.terminal", cx);
                     cx.subscribe_in(&terminal, window, |this, terminal, event, window, cx| match event {
                         // The shell has ended; the next time a new one starts.
                         TerminalEvent::Exited => {
@@ -519,7 +1699,10 @@ impl Workspace {
     }
 
     fn leave_hidden_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let in_side_bar = self.search_panel.focus_handle(cx).is_focused(window);
+        let in_side_bar = self.search_panel.focus_handle(cx).is_focused(window)
+            || self.changes_panel.focus_handle(cx).is_focused(window)
+            || self.debug_panel.focus_handle(cx).is_focused(window)
+            || self.problems_panel.focus_handle(cx).is_focused(window);
         let in_ai_panel = self.ai_panel.read(cx).is_input_focused(window, cx);
         let in_terminal = self
             .terminal
@@ -543,6 +1726,7 @@ impl Workspace {
                 Panel::SideBar => self.side_bar_width = px(SIDE_BAR_WIDTH),
                 Panel::Ai => self.ai_panel_width = px(AI_PANEL_WIDTH),
                 Panel::Terminal => self.terminal_height = px(TERMINAL_HEIGHT),
+                Panel::Split => self.split = 0.5,
             }
             self.save_session(cx);
         } else {
@@ -561,6 +1745,14 @@ impl Workspace {
         if event.pressed_button != Some(MouseButton::Left) {
             // The button was let go outside the window.
             self.release_panel_edge(window, cx);
+            return;
+        }
+        if panel == Panel::Split {
+            // Neither pane gets too narrow to read in.
+            let (left, width) = self.tabs_span(window, cx);
+            let least = (px(MIN_PANE_WIDTH) / width.max(px(1.))).min(0.5);
+            self.split = ((event.position.x - left) / width.max(px(1.))).clamp(least, 1. - least);
+            cx.notify();
             return;
         }
         if panel == Panel::Terminal {
@@ -611,6 +1803,7 @@ impl Workspace {
                 Panel::SideBar => "side-bar-edge",
                 Panel::Ai => "ai-panel-edge",
                 Panel::Terminal => "terminal-edge",
+                Panel::Split => "split-edge",
             })
             .absolute()
             .hover(|style| style.bg(rgba(RESIZE_HANDLE)))
@@ -627,6 +1820,8 @@ impl Workspace {
         };
         match panel {
             Panel::SideBar => upright(edge).left(self.side_bar_width - half),
+            // Drawn where the panes are, by whoever knows their width.
+            Panel::Split => upright(edge),
             Panel::Ai => upright(edge).right(self.ai_panel_width - half),
             // The terminal's edge is its top, between the side panels.
             Panel::Terminal => {
@@ -640,8 +1835,34 @@ impl Workspace {
         }
     }
 
+    /// Where the tabs are, between the panels beside them: the left edge
+    /// and the width.
+    fn tabs_span(&self, window: &Window, cx: &App) -> (Pixels, Pixels) {
+        let has_side_bar = self.side_bar_visible && self.project.read(cx).root().is_some();
+        let left = if has_side_bar { self.side_bar_width } else { px(0.) };
+        let right = if self.ai_panel_visible { self.ai_panel_width } else { px(0.) };
+        (left, (window.viewport_size().width - left - right).max(px(0.)))
+    }
+
     fn active_editor(&self, cx: &App) -> Option<Entity<Editor>> {
         self.project.read(cx).active_editor().cloned()
+    }
+
+    /// Cmd-Backslash: the tab goes to the other pane, which opens it if
+    /// there was one pane only.
+    fn move_tab_to_other_pane(&mut self, _: &MoveTabToOtherPane, window: &mut Window, cx: &mut Context<Self>) {
+        self.project.update(cx, |project, cx| project.move_to_other_pane(cx));
+        self.focus_tab(window, cx);
+    }
+
+    fn focus_other_pane(&mut self, _: &FocusOtherPane, window: &mut Window, cx: &mut Context<Self>) {
+        self.project.update(cx, |project, cx| project.focus_other_pane(cx));
+        self.focus_tab(window, cx);
+    }
+
+    fn join_panes(&mut self, _: &JoinPanes, window: &mut Window, cx: &mut Context<Self>) {
+        self.project.update(cx, |project, cx| project.join_panes(cx));
+        self.focus_tab(window, cx);
     }
 
     /// Gives the keyboard to the tab on screen.
@@ -654,10 +1875,15 @@ impl Workspace {
 
     /// Follows a change of tab with the keyboard focus, unless the user is
     /// typing to the AI: an edit it makes in another file must not pull the
-    /// cursor out of the prompt.
+    /// cursor out of the prompt. Nor does a tab that changes under a
+    /// comparison on show take the keys from it.
     fn focus_active_tab(&self, window: &mut Window, cx: &App) {
-        if !self.ai_panel.read(cx).is_input_focused(window, cx) {
-            self.focus_tab(window, cx);
+        if self.ai_panel.read(cx).is_input_focused(window, cx) {
+            return;
+        }
+        match &self.diff {
+            Some(diff) => window.focus(&diff.focus_handle(cx)),
+            None => self.focus_tab(window, cx),
         }
     }
 
@@ -669,6 +1895,10 @@ impl Workspace {
 
     /// Opens a file in a tab and moves the keyboard there.
     pub fn open_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        // A file is opened to be worked in: what was being compared goes,
+        // and so do the settings.
+        self.diff = None;
+        self.settings_view = None;
         let opened = self.project.update(cx, |project, cx| project.open(path, cx));
         self.error = opened.err().map(|cause| open_error(path, &cause));
         self.focus_tab(window, cx);
@@ -688,6 +1918,25 @@ impl Workspace {
         }
     }
 
+    /// Opens what was dropped on the window: a folder dropped alone becomes
+    /// the open folder, and files open in tabs.
+    fn open_dropped(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        if let [folder] = paths
+            && folder.is_dir()
+        {
+            return self.open_from_outside(folder, window, cx);
+        }
+        let files: Vec<&PathBuf> = paths.iter().filter(|path| !path.is_dir()).collect();
+        if files.len() < paths.len() {
+            self.error = Some("A folder is opened by dropping it alone.".into());
+        }
+        for file in files {
+            self.open_path(file, window, cx);
+        }
+        cx.activate(true);
+        cx.notify();
+    }
+
     /// Runs `then` right away if nothing is unsaved; otherwise asks first, and
     /// runs it once the changes are saved or the user chose to discard them.
     fn confirm_discard_all(
@@ -698,6 +1947,9 @@ impl Workspace {
     ) {
         let unsaved = self.project.read(cx).unsaved_tabs(cx).len();
         if unsaved == 0 {
+            // What may follow is the end of the run: no record of a tab
+            // closed a moment ago is to be taken for text left behind.
+            self.keep_unsaved(cx).ok();
             then(self, window, cx);
             return;
         }
@@ -720,7 +1972,13 @@ impl Workspace {
                         then(this, window, cx);
                     }
                 }
-                Ok(1) => then(this, window, cx),
+                Ok(1) => {
+                    // The unsaved text was given up, the records with it.
+                    if let Some(recovery) = &mut this.recovery {
+                        recovery.clear();
+                    }
+                    then(this, window, cx);
+                }
                 _ => {}
             })
             .ok();
@@ -784,6 +2042,8 @@ impl Workspace {
             .project
             .update(cx, |project, cx| project.set_root(path, cx));
         self.error = opened.err().map(|cause| open_error(path, &cause));
+        // What was being debugged belonged to the folder that was open.
+        self.debugger.update(cx, |debugger, cx| debugger.stop(cx));
         self.side_bar = SideBar::Files;
         self.side_bar_visible = true;
         self.remember_folder(cx);
@@ -822,6 +2082,60 @@ impl Workspace {
             self.save_tab_as(editor, window, cx, then);
             return;
         }
+        if !editor.read(cx).buffer().changed_on_disk() {
+            self.save_named_tab(editor, window, cx, then);
+            return;
+        }
+        // Something else has written to the file since it was read or
+        // saved here: which of the two is kept is for the user to say.
+        let name = tab_title(editor.read(cx).buffer());
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("{name} has changed on disk."),
+            Some("Something else has written to the file since it was opened or last saved here. Overwriting replaces that with the text in the tab; reloading replaces the text in the tab with the file."),
+            &["Overwrite", "Reload from Disk", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update_in(cx, |this, window, cx| match answer {
+                Ok(0) => this.save_named_tab(editor, window, cx, then),
+                Ok(1) => this.reload_tab(&editor, window, cx),
+                _ => {}
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Gives up the text of a tab for its file as it is on disk.
+    fn reload_tab(&mut self, editor: &Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = editor.read(cx).buffer().path().map(Path::to_path_buf) else {
+            return;
+        };
+        match Buffer::open(&path) {
+            Ok(fresh) => {
+                editor.update(cx, |editor, cx| editor.reload(fresh, cx));
+                self.error = None;
+                self.overtaken.remove(&editor.entity_id());
+                self.keep_unsaved(cx).ok();
+                self.refresh_files(cx);
+            }
+            Err(cause) => self.error = Some(open_error(&path, &cause)),
+        }
+        self.update_title(window, cx);
+        cx.notify();
+    }
+
+    /// Saves a tab that has a name, formatting it first if that is asked
+    /// for, and runs `then` if the file was written.
+    fn save_named_tab(
+        &mut self,
+        editor: Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         if !Settings::get(cx).format_on_save {
             self.write_tab(editor, window, cx, then);
             return;
@@ -854,10 +2168,24 @@ impl Workspace {
         };
         // A file that did not exist before the save is news to the file tree.
         let is_new = !path.exists();
+        self.keep_before_writing(&editor, cx);
         let result = editor.update(cx, |editor, cx| editor.save(cx));
         if self.after_save(result, is_new, window, cx) {
             self.settings_saved(&editor, cx);
+            self.keys_saved(&editor, cx);
+            self.mcp_servers_saved(&editor, cx);
             then(self, window, cx);
+        }
+    }
+
+    /// Opens the log of the times geckon went down, if it ever has.
+    fn open_crash_log(&mut self, _: &OpenCrashLog, window: &mut Window, cx: &mut Context<Self>) {
+        match self.session_file.as_deref().map(crate::crash::log_beside).filter(|log| log.is_file()) {
+            Some(log) => self.open_path(&log, window, cx),
+            None => {
+                self.error = Some("No crash has been written down.".into());
+                cx.notify();
+            }
         }
     }
 
@@ -870,15 +2198,117 @@ impl Workspace {
             return;
         }
         match Settings::parse(&editor.read(cx).text()) {
-            Ok(settings) => settings.apply(cx),
+            // Every part of the window is drawn anew, kept or not: the
+            // settings reach all of them.
+            Ok(settings) => {
+                settings.apply(cx);
+                cx.refresh_windows();
+            }
             Err(reason) => self.error = Some(format!("The settings were not applied: {reason}").into()),
         }
         cx.notify();
     }
 
+    /// If the file just saved is the one of the user's own keys, puts the
+    /// keys in force, and says what in the file could not be understood.
+    fn keys_saved(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+        let Some(file) = cx.try_global::<SettingsFile>().map(SettingsFile::keys) else {
+            return;
+        };
+        if editor.read(cx).buffer().path() != file.canonicalize().ok().as_deref() {
+            return;
+        }
+        let text = editor.read(cx).text();
+        let wrong = crate::keys::apply(&text, cx);
+        if !wrong.is_empty() {
+            self.error = Some(format!("Some keys were not applied: {}", wrong.join("; ")).into());
+        }
+        cx.notify();
+    }
+
+    /// Opens the file of the user's own keys, written out with a word on
+    /// how it is filled in if it does not exist yet. Saving it applies it.
+    fn open_keys(&mut self, _: &OpenKeys, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = cx.try_global::<SettingsFile>().map(SettingsFile::keys) else {
+            return;
+        };
+        if !file.exists() {
+            let written = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, crate::keys::STARTER));
+            if let Err(cause) = written {
+                self.error = Some(format!("Could not create the keys file: {cause}").into());
+                cx.notify();
+                return;
+            }
+        }
+        self.open_path(&file, window, cx);
+    }
+
+    /// If the file just saved is the one of MCP servers, starts the servers
+    /// it now names in place of those running.
+    fn mcp_servers_saved(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+        let Some(file) = cx.try_global::<SettingsFile>().map(SettingsFile::mcp_servers) else {
+            return;
+        };
+        if editor.read(cx).buffer().path() == file.canonicalize().ok().as_deref() {
+            self.ai_panel.update(cx, |panel, cx| panel.load_mcp_servers(&file, cx));
+        }
+    }
+
+    /// Opens the file of MCP servers, written out with an example that is
+    /// switched off if it does not exist yet. Saving it starts the servers.
+    fn open_mcp_servers(&mut self, _: &OpenMcpServers, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = cx.try_global::<SettingsFile>().map(SettingsFile::mcp_servers) else {
+            return;
+        };
+        if !file.exists() {
+            let written = file
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&file, crate::mcp::TEMPLATE));
+            if let Err(cause) = written {
+                self.error = Some(format!("Could not create the file of MCP servers: {cause}").into());
+                cx.notify();
+                return;
+            }
+        }
+        self.open_path(&file, window, cx);
+    }
+
     /// Cmd-Comma: opens the settings file, written out with the settings in
     /// force if it does not exist yet. Saving it applies it.
+    /// Cmd-,: the settings, each with what it does, to change them; or
+    /// back to the file if they are on show.
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_view.take().is_some() {
+            self.focus_tab(window, cx);
+            cx.notify();
+            return;
+        }
+        let view = cx.new(SettingsView::new);
+        cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+            SettingsEvent::Closed => {
+                this.settings_view = None;
+                this.focus_tab(window, cx);
+                cx.notify();
+            }
+            SettingsEvent::OpenFile => {
+                this.settings_view = None;
+                this.open_settings_file(&OpenSettingsFile, window, cx);
+            }
+            SettingsEvent::Edit(key) => {
+                let current = settings_view::current_text(key, cx);
+                this.ask_name(Naming::Setting(key), &current, "Enter sets it; Escape leaves it as it is".to_string(), window, cx);
+            }
+        })
+        .detach();
+        window.focus(&view.focus_handle(cx));
+        self.settings_view = Some(view);
+        self.error = None;
+        cx.notify();
+    }
+
+    /// The settings file itself, for what the settings screen does not show.
+    fn open_settings_file(&mut self, _: &OpenSettingsFile, window: &mut Window, cx: &mut Context<Self>) {
         let Some(file) = cx.try_global::<SettingsFile>().map(|file| file.0.clone()) else {
             return;
         };
@@ -948,6 +2378,10 @@ impl Workspace {
             // A tab that has just been given a name is worth remembering.
             self.save_session(cx);
         }
+        if saved {
+            // The text is in its file: the record of it has done its work.
+            self.keep_unsaved(cx).ok();
+        }
         self.update_title(window, cx);
         cx.notify();
         saved
@@ -961,15 +2395,20 @@ impl Workspace {
         let mut untitled = false;
         let mut created = false;
         for editor in tabs {
-            let (is_dirty, path) = {
+            let (is_dirty, path, overtaken) = {
                 let buffer = editor.read(cx).buffer();
-                (buffer.is_dirty(), buffer.path().map(Path::to_path_buf))
+                (buffer.is_dirty(), buffer.path().map(Path::to_path_buf), buffer.changed_on_disk())
             };
             match path {
                 _ if !is_dirty => {}
                 None => untitled = true,
+                // Which of the two texts is kept is asked file by file.
+                Some(path) if overtaken => {
+                    failure = Some(format!("{} has changed on disk: save it on its own to say which text to keep.", path.display()));
+                }
                 Some(path) => {
                     created |= !path.exists();
+                    self.keep_before_writing(&editor, cx);
                     if let Err(cause) = editor.update(cx, |editor, cx| editor.save(cx)) {
                         failure = Some(format!("Could not save {}: {cause}", path.display()));
                     }
@@ -979,6 +2418,7 @@ impl Workspace {
         if created {
             self.refresh_files(cx);
         }
+        self.keep_unsaved(cx).ok();
         self.error = match (failure, untitled) {
             (Some(failure), _) => Some(failure.into()),
             (None, true) => Some("Untitled files have to be saved one at a time.".into()),
@@ -992,7 +2432,10 @@ impl Workspace {
         match self.active_editor(cx) {
             Some(editor) => self.close_tab(editor, window, cx),
             // With nothing left to close, Cmd-W closes the window.
-            None => window.remove_window(),
+            None => {
+                self.keep_unsaved(cx).ok();
+                window.remove_window();
+            }
         }
     }
 
@@ -1116,6 +2559,21 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A dragged tab was let go in `pane`: on the tab `before`, or past the
+    /// last one.
+    fn drop_tab(
+        &mut self,
+        dragged: &DraggedTab,
+        pane: Pane,
+        before: Option<&Entity<Editor>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.project.update(cx, |project, cx| project.move_tab(&dragged.0, pane, before, cx));
+        self.focus_tab(window, cx);
+        cx.notify();
+    }
+
     /// Cmd-P: pick a file of the open folder by typing part of its name.
     fn quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker.take().is_some() {
@@ -1148,7 +2606,8 @@ impl Workspace {
     }
 
     fn show_picker(&mut self, picker: Entity<Picker>, window: &mut Window, cx: &mut Context<Self>) {
-        cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
+        log_redraws_of(&picker, "by.picker", cx);
+        cx.subscribe_in(&picker, window, |this, picker, event, window, cx| {
             this.picker = None;
             match event {
                 PickerEvent::Dismissed => {
@@ -1156,6 +2615,13 @@ impl Workspace {
                     this.choosing = None;
                 }
                 PickerEvent::Chosen(index) => this.chosen(*index, window, cx),
+                // The list is being looked up as the query is typed: the
+                // pop-up stays, and gets its answer when the server gives it.
+                PickerEvent::Asked(query) => {
+                    this.picker = Some(picker.clone());
+                    this.find_symbols(query, window, cx);
+                    return;
+                }
                 PickerEvent::OpenFile(path) => {
                     let root = this.project.read(cx).root().map(Path::to_path_buf);
                     let for_chat = matches!(this.choosing.take(), Some(Choosing::ChatFile));
@@ -1178,7 +2644,11 @@ impl Workspace {
                 }
                 PickerEvent::Named(name) => this.named(name, window, cx),
             }
-            this.focus_tab(window, cx);
+            // The keys go back to the settings if the pop-up was asked over them.
+            match &this.settings_view {
+                Some(view) => window.focus(&view.focus_handle(cx)),
+                None => this.focus_tab(window, cx),
+            }
             cx.notify();
         })
         .detach();
@@ -1196,6 +2666,12 @@ impl Workspace {
     /// One of the choices in the pop-up was taken.
     fn chosen(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         match self.choosing.take() {
+            Some(Choosing::Symbols(symbols)) => {
+                if let Some(symbol) = symbols.get(index) {
+                    self.language_servers
+                        .update(cx, |servers, cx| servers.go_to_symbol(symbol, cx));
+                }
+            }
             Some(Choosing::RecentFolder(folders)) => {
                 if let Some(folder) = folders.get(index) {
                     self.switch_folder(folder.clone(), window, cx);
@@ -1207,8 +2683,495 @@ impl Workspace {
                         .update(cx, |servers, cx| servers.apply_code_action(action, cx));
                 }
             }
+            Some(Choosing::Command(commands)) => {
+                if let Some(command) = commands.get(index) {
+                    // The command is for whatever had the keyboard before
+                    // the palette took it: back it goes first.
+                    self.focus_tab(window, cx);
+                    window.dispatch_action(command.action(), cx);
+                }
+            }
+            Some(Choosing::DebugTarget(names)) => {
+                if let Some(name) = names.get(index) {
+                    self.focus_tab(window, cx);
+                    self.debugger.update(cx, |debugger, cx| debugger.start(Some(name.clone()), cx));
+                }
+            }
+            Some(Choosing::Branch(branches)) => match index.checked_sub(1).map(|index| branches.get(index)) {
+                // Asked for once this pop-up is put away and the keyboard
+                // is back, or the one asking for the name would lose it.
+                None => window.dispatch_action(Box::new(NewBranch), cx),
+                Some(Some(branch)) if !branch.current => {
+                    let branch = branch.clone();
+                    self.focus_tab(window, cx);
+                    self.changes_panel.update(cx, |panel, cx| panel.switch_to(branch, cx));
+                }
+                Some(_) => {}
+            },
+            Some(Choosing::Commit(commits, file)) => {
+                if let Some(commit) = commits.get(index).cloned() {
+                    match file {
+                        Some(file) => self.show_commit_diff(&file, commit, window, cx),
+                        None => self.list_commit_files(commit, window, cx),
+                    }
+                }
+            }
+            Some(Choosing::CommitFile(commit, files)) => {
+                if let Some(file) = files.get(index) {
+                    self.show_commit_diff(file, commit, window, cx);
+                }
+            }
+            Some(Choosing::Stash(stashed)) => {
+                if let Some(stashed) = stashed.get(index).cloned() {
+                    self.focus_tab(window, cx);
+                    self.changes_panel.update(cx, |panel, cx| panel.unstash(stashed, cx));
+                }
+            }
             Some(Choosing::ChatFile) | None => {}
         }
+    }
+
+    /// Resolves the conflict at the cursor by taking one side, or both.
+    fn take_side(&mut self, side: git::Side, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor(cx) else {
+            return;
+        };
+        self.error = match editor.update(cx, |editor, cx| editor.take_side(side, cx)) {
+            true => None,
+            false => Some("Put the cursor in a conflict first: from its <<<<<<< line to its >>>>>>> line.".into()),
+        };
+        cx.notify();
+    }
+
+    /// Puts the cursor in the next conflict of the file.
+    fn next_conflict(&mut self, _: &NextConflict, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor(cx) else {
+            return;
+        };
+        if !editor.update(cx, |editor, cx| editor.next_conflict(cx)) {
+            self.error = Some("This file has no conflicts left by a merge.".into());
+            cx.notify();
+        }
+    }
+
+    /// Gives up a merge that stopped at conflicts, once the user is sure.
+    fn abort_merge(&mut self, _: &AbortMerge, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.project.read(cx).git_merging() {
+            self.error = Some("No merge is under way.".into());
+            cx.notify();
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Give up the merge?",
+            Some("Every file goes back to what it was before the merge, and what was resolved so far is lost."),
+            &["Give Up Merge", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update(cx, |this, cx| this.changes_panel.update(cx, |panel, cx| panel.abort_merge(cx))).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// The commits of the branch, to see what one did.
+    fn show_history(&mut self, _: &ShowHistory, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_history(None, window, cx);
+    }
+
+    /// The commits that changed the file on screen, to see what one did to it.
+    fn show_file_history(&mut self, _: &ShowFileHistory, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_editor(cx).and_then(|editor| editor.read(cx).buffer().path().map(Path::to_path_buf)) {
+            Some(path) => self.list_history(Some(path), window, cx),
+            None => {
+                self.error = Some("Only a saved file has a history.".into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Offers the last commits, of the branch or of a file, to choose one.
+    fn list_history(&mut self, file: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project.read(cx).root().map(Path::to_path_buf).filter(|_| self.project.read(cx).branch().is_some()) else {
+            self.error = Some("The open folder is not a git repository.".into());
+            cx.notify();
+            return;
+        };
+        let of = file.as_ref().map(|file| self.shown(file, cx));
+        let looked_for = file.clone();
+        let listing = cx.background_spawn(async move { git::history(&root, looked_for.as_deref(), HISTORY_LIMIT) });
+        self.listing_branches = Some(cx.spawn_in(window, async move |this, cx| {
+            let commits = listing.await;
+            this.update_in(cx, |this, window, cx| {
+                this.listing_branches = None;
+                if commits.is_empty() {
+                    this.error = Some("There are no commits to show.".into());
+                    cx.notify();
+                    return;
+                }
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |now| now.as_secs());
+                let names = commits.iter().map(|commit| format!("{}  {}", commit.short, commit.subject)).collect();
+                let details = commits.iter().map(|commit| format!("{}, {}", commit.author, git::ago(commit.time, now))).collect();
+                let asking = if of.is_some() { "Which commit of the file?" } else { "Which commit?" };
+                this.show_picker(cx.new(|cx| Picker::detailed_choices(names, details, asking, cx)), window, cx);
+                this.choosing = Some(Choosing::Commit(commits, file));
+            })
+            .ok();
+        }));
+    }
+
+    /// Offers the files a commit changed, or shows the one if it is one.
+    fn list_commit_files(&mut self, commit: git::Logged, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project.read(cx).root().map(Path::to_path_buf) else {
+            return;
+        };
+        let id = commit.id.clone();
+        let listing = cx.background_spawn(async move { git::files_of_commit(&root, &id) });
+        self.listing_branches = Some(cx.spawn_in(window, async move |this, cx| {
+            let files = listing.await;
+            this.update_in(cx, |this, window, cx| {
+                this.listing_branches = None;
+                match &files[..] {
+                    [] => {
+                        this.error = Some(format!("{} changed no file.", commit.short).into());
+                        cx.notify();
+                    }
+                    [(file, _)] => this.show_commit_diff(&file.clone(), commit, window, cx),
+                    _ => {
+                        let names = files.iter().map(|(file, _)| this.shown(file, cx)).collect();
+                        let details = files
+                            .iter()
+                            .map(|(_, status)| match status {
+                                FileStatus::Added => "added",
+                                FileStatus::Deleted => "removed",
+                                _ => "changed",
+                            })
+                            .map(str::to_string)
+                            .collect();
+                        this.show_picker(cx.new(|cx| Picker::detailed_choices(names, details, "Which file of the commit?", cx)), window, cx);
+                        this.choosing = Some(Choosing::CommitFile(commit, files.into_iter().map(|(file, _)| file).collect()));
+                    }
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Shows what a commit did to a file: the file before it and after it.
+    fn show_commit_diff(&mut self, path: &Path, commit: git::Logged, window: &mut Window, cx: &mut Context<Self>) {
+        let (file, id) = (path.to_path_buf(), commit.id.clone());
+        let texts = cx.background_spawn(async move { (git::text_at(&file, &format!("{id}^")), git::text_at(&file, &id)) });
+        let (path, name) = (path.to_path_buf(), self.shown(path, cx));
+        self.listing_branches = Some(cx.spawn_in(window, async move |this, cx| {
+            let (before, after) = texts.await;
+            this.update_in(cx, |this, window, cx| {
+                this.listing_branches = None;
+                let label = format!("{}  {}", commit.short, commit.subject);
+                let against = Against::InHistory { before: before.unwrap_or_default(), label };
+                let diff = cx.new(|cx| DiffView::against(&path, name, against, Some(after.unwrap_or_default()), None, 0, cx));
+                this.put_up_diff(diff, window, cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// Asks what to call the changes to put aside, then puts them aside.
+    fn stash_changes(&mut self, _: &StashChanges, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.read(cx).branch().is_none() {
+            self.error = Some("The open folder is not a git repository.".into());
+            cx.notify();
+            return;
+        }
+        if !self.project.read(cx).unsaved_tabs(cx).is_empty() {
+            self.error = Some("Save the files with unsaved changes first: what is put aside is what is on disk.".into());
+            cx.notify();
+            return;
+        }
+        self.ask_name(Naming::Stash, "", "Enter puts every change aside under this name; \"Git: Unstash\" brings it back".to_string(), window, cx);
+    }
+
+    /// Offers the changes put aside, to bring some back.
+    fn unstash(&mut self, _: &Unstash, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project.read(cx).root().map(Path::to_path_buf).filter(|_| self.project.read(cx).branch().is_some()) else {
+            self.error = Some("The open folder is not a git repository.".into());
+            cx.notify();
+            return;
+        };
+        let listing = cx.background_spawn(async move { git::stashes(&root) });
+        self.listing_branches = Some(cx.spawn_in(window, async move |this, cx| {
+            let stashed = listing.await;
+            this.update_in(cx, |this, window, cx| {
+                this.listing_branches = None;
+                if stashed.is_empty() {
+                    this.error = Some("Nothing has been put aside.".into());
+                    cx.notify();
+                    return;
+                }
+                let names = stashed.iter().map(|stashed| stashed.message.clone()).collect();
+                let details = stashed.iter().map(|stashed| stashed.name.clone()).collect();
+                this.show_picker(cx.new(|cx| Picker::detailed_choices(names, details, "Bring back which changes?", cx)), window, cx);
+                this.choosing = Some(Choosing::Stash(stashed));
+            })
+            .ok();
+        }));
+    }
+
+    /// Cmd-Shift-P: every command by name, with its keys.
+    fn show_commands(&mut self, _: &CommandPalette, window: &mut Window, cx: &mut Context<Self>) {
+        let commands = palette::commands();
+        let names = commands.iter().map(|command| command.name.to_string()).collect();
+        let keys = commands.iter().map(|command| command.keys(cx)).collect();
+        let picker = cx.new(|cx| Picker::detailed_choices(names, keys, "Run a command…", cx));
+        self.show_picker(picker, window, cx);
+        self.choosing = Some(Choosing::Command(commands));
+    }
+
+    /// Notes a frame in the frame log, and sees that every tab's requests to
+    /// be drawn again are counted there too.
+    fn log_frame(&mut self, cx: &mut Context<Self>) {
+        frame_log::count("frames");
+        for tab in self.project.read(cx).tabs().to_vec() {
+            if self.logged_tabs.insert(tab.entity_id()) {
+                log_redraws_of(&tab, "by.editor", cx);
+            }
+        }
+    }
+
+    /// Makes the code text a point bigger or smaller, or the usual size
+    /// again, and writes the size to the settings.
+    fn zoom(&mut self, change: Option<f32>, cx: &mut Context<Self>) {
+        let mut settings = Settings::get(cx);
+        settings.font_size = match change {
+            Some(change) => (settings.font_size + change).clamp(8., 40.),
+            None => Settings::default().font_size,
+        };
+        if let Some(file) = cx.try_global::<SettingsFile>().map(|file| file.0.clone()) {
+            let size = serde_json::json!(settings.font_size);
+            if let Err(cause) = settings.save_value(&file, "font_size", size) {
+                self.error = Some(format!("The text size could not be saved: {cause}").into());
+            }
+        }
+        settings.apply(cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// Goes on to the next theme, dark, light, then whichever the system
+    /// is set to, and writes the choice to the settings.
+    fn switch_theme(&mut self, cx: &mut Context<Self>) {
+        use crate::theme::Choice;
+        let mut settings = Settings::get(cx);
+        settings.theme = match settings.theme {
+            Choice::Dark => Choice::Light,
+            Choice::Light => Choice::Auto,
+            Choice::Auto => Choice::Dark,
+        };
+        if let Some(file) = cx.try_global::<SettingsFile>().map(|file| file.0.clone()) {
+            let name = serde_json::json!(settings.theme.name());
+            if let Err(cause) = settings.save_value(&file, "theme", name) {
+                self.error = Some(format!("The theme could not be saved: {cause}").into());
+            }
+        }
+        settings.apply(cx);
+        cx.notify();
+    }
+
+    /// Wraps the long lines of files, or stops wrapping them, and writes
+    /// that to the settings.
+    fn toggle_soft_wrap(&mut self, cx: &mut Context<Self>) {
+        let mut settings = Settings::get(cx);
+        settings.soft_wrap = !settings.soft_wrap;
+        if let Some(file) = cx.try_global::<SettingsFile>().map(|file| file.0.clone()) {
+            let wraps = serde_json::json!(settings.soft_wrap);
+            if let Err(cause) = settings.save_value(&file, "soft_wrap", wraps) {
+                self.error = Some(format!("The setting could not be saved: {cause}").into());
+            }
+        }
+        settings.apply(cx);
+        cx.notify();
+    }
+
+    /// Shows or hides what the language servers add to be read with the code.
+    fn toggle_inlay_hints(&mut self, cx: &mut Context<Self>) {
+        let mut settings = Settings::get(cx);
+        settings.inlay_hints = !settings.inlay_hints;
+        if let Some(file) = cx.try_global::<SettingsFile>().map(|file| file.0.clone()) {
+            let shown = serde_json::json!(settings.inlay_hints);
+            if let Err(cause) = settings.save_value(&file, "inlay_hints", shown) {
+                self.error = Some(format!("The setting could not be saved: {cause}").into());
+            }
+        }
+        settings.apply(cx);
+        // The servers look at the setting when a file changes; this has
+        // them look now, to bring the hints or take them away.
+        for tab in self.project.read(cx).tabs().to_vec() {
+            tab.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    /// Cmd-1 to Cmd-8 show a tab by its place; Cmd-9 shows the last one.
+    fn show_tab(&mut self, place: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.project.update(cx, |project, cx| {
+            // The places are those of the pane that has the keyboard.
+            let tabs = project.pane_tabs(project.active_pane());
+            let last = tabs.len().saturating_sub(1);
+            if let Some(tab) = tabs.get(place.unwrap_or(last).min(last)) {
+                project.activate(*tab, cx);
+            }
+        });
+        self.focus_tab(window, cx);
+    }
+
+    /// Closes every tab but `keep`, or every tab if there is none to keep.
+    /// Tabs with unsaved changes stay open rather than lose them.
+    fn close_tabs_except(&mut self, keep: Option<&Entity<Editor>>, window: &mut Window, cx: &mut Context<Self>) {
+        self.project.update(cx, |project, cx| {
+            let closable = |tab: &Entity<Editor>, cx: &App| Some(tab) != keep && !tab.read(cx).buffer().is_dirty();
+            while let Some(index) = project.tabs().iter().position(|tab| closable(tab, cx)) {
+                project.close(index, cx);
+            }
+            if let Some(index) = keep.and_then(|keep| project.tabs().iter().position(|tab| tab == keep)) {
+                project.activate(index, cx);
+            }
+        });
+        self.focus_tab(window, cx);
+    }
+
+    /// The menu of a right-clicked tab, drawn at the pointer.
+    fn render_tab_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (editor, position) = self.tab_menu.clone()?;
+        let path = editor.read(cx).buffer().path().map(Path::to_path_buf);
+        let item = |label: &'static str| {
+            div()
+                .id(label)
+                .px_3()
+                .py_1()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(Role::Selected)))
+                .child(label)
+        };
+        let close = editor.clone();
+        let keep = editor.clone();
+        let moved = editor.clone();
+        let can_move = self.project.read(cx).tabs().len() > 1;
+        let mut items = vec![
+            item("Close").on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.tab_menu = None;
+                this.close_tab(close.clone(), window, cx);
+            })),
+            item("Close Others").on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.tab_menu = None;
+                this.close_tabs_except(Some(&keep), window, cx);
+            })),
+            item("Close All").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.tab_menu = None;
+                this.close_tabs_except(None, window, cx);
+            })),
+        ];
+        if can_move {
+            items.push(item("Move to Other Pane").on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.tab_menu = None;
+                this.project.update(cx, |project, cx| {
+                    if let Some(index) = project.tabs().iter().position(|tab| *tab == moved) {
+                        project.activate(index, cx);
+                        project.move_to_other_pane(cx);
+                    }
+                });
+                this.focus_tab(window, cx);
+            })));
+        }
+        // A tab without a file has no place on disk to speak of.
+        if let Some(path) = path {
+            let reveal = path.clone();
+            items.push(item("Copy Path").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.tab_menu = None;
+                cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+                cx.notify();
+            })));
+            items.push(item("Reveal in Finder").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.tab_menu = None;
+                cx.reveal_path(&reveal);
+                cx.notify();
+            })));
+        }
+        Some(deferred(
+            anchored().position(position).snap_to_window().child(
+                div()
+                    .occlude()
+                    .min_w(px(170.))
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(Role::PopupBorder))
+                    .bg(rgb(Role::Popup))
+                    .shadow_lg()
+                    .text_size(px(12.))
+                    .text_color(rgb(ACTIVE_TAB_TEXT))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.tab_menu = None;
+                        cx.notify();
+                    }))
+                    .children(items),
+            ),
+        ))
+    }
+
+    /// Cmd-R: the functions, types and other named things of the file, as a
+    /// list to jump from.
+    fn go_to_symbol(&mut self, _: &GoToSymbol, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor(cx) else {
+            return;
+        };
+        let symbols = self
+            .language_servers
+            .update(cx, |servers, cx| servers.document_symbols(&editor, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let symbols = symbols.await;
+            this.update_in(cx, |this, window, cx| {
+                if symbols.is_empty() {
+                    this.error = Some("The language server has no outline of this file.".into());
+                    cx.notify();
+                    return;
+                }
+                let labels = symbols.iter().map(|symbol| symbol.label.clone()).collect();
+                this.show_picker(cx.new(|cx| Picker::choices(labels, "Go to symbol…", cx)), window, cx);
+                this.choosing = Some(Choosing::Symbols(symbols));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Cmd-T: a search for named things across the project, by the language
+    /// server of the file on screen.
+    fn find_symbol(&mut self, _: &FindSymbol, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_editor(cx).is_none() {
+            return;
+        }
+        self.show_picker(cx.new(|cx| Picker::lookup("Symbol in the project…", cx)), window, cx);
+        self.choosing = Some(Choosing::Symbols(Vec::new()));
+    }
+
+    /// The query of the symbol search changed: asks the server again.
+    fn find_symbols(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(editor), Some(picker)) = (self.active_editor(cx), self.picker.clone()) else {
+            return;
+        };
+        let found = self
+            .language_servers
+            .update(cx, |servers, cx| servers.project_symbols(&editor, query, cx));
+        self.symbol_search = Some(cx.spawn_in(window, async move |this, cx| {
+            let symbols = found.await;
+            this.update_in(cx, |this, _, cx| {
+                let labels = symbols.iter().map(|symbol| symbol.label.clone()).collect();
+                picker.update(cx, |picker, cx| picker.set_choices(labels, cx));
+                this.choosing = Some(Choosing::Symbols(symbols));
+            })
+            .ok();
+        }));
     }
 
     /// Cmd-Period: what the language server can do about the code at the
@@ -1358,6 +3321,37 @@ impl Workspace {
             Some(Naming::NewFile(folder)) => self.create_file(&folder, name, window, cx),
             Some(Naming::NewFolder(folder)) => self.create_folder(&folder, name, cx),
             Some(Naming::Path(path)) => self.rename_path(&path, name, cx),
+            Some(Naming::Branch) => {
+                self.changes_panel.update(cx, |panel, cx| panel.start_branch(name.to_string(), cx));
+                Ok(())
+            }
+            Some(Naming::Setting(key)) => {
+                let outcome = settings_view::change(key, settings_view::typed_value(key, name), cx);
+                if let Some(view) = self.settings_view.clone() {
+                    view.update(cx, |view, cx| view.set_error(outcome.err(), cx));
+                    window.focus(&view.focus_handle(cx));
+                }
+                Ok(())
+            }
+            Some(Naming::Stash) => {
+                self.focus_tab(window, cx);
+                self.changes_panel.update(cx, |panel, cx| panel.stash(name.to_string(), cx));
+                Ok(())
+            }
+            Some(Naming::BreakpointCondition(path, line)) => {
+                self.debugger.update(cx, |debugger, cx| {
+                    let terms = Terms { condition: Some(name.to_string()), ..debugger.terms_of(&path, line) };
+                    debugger.set_terms(&path, line, terms, cx);
+                });
+                Ok(())
+            }
+            Some(Naming::BreakpointHits(path, line)) => {
+                self.debugger.update(cx, |debugger, cx| {
+                    let terms = Terms { hits: Some(name.to_string()), ..debugger.terms_of(&path, line) };
+                    debugger.set_terms(&path, line, terms, cx);
+                });
+                Ok(())
+            }
         };
         self.error = outcome.err().map(SharedString::from);
         cx.notify();
@@ -1544,19 +3538,34 @@ impl Workspace {
         window.set_window_title(&title.join(" — "));
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The tabs of one pane. The one on show stands out, and brighter in
+    /// the pane that has the keyboard.
+    fn render_tabs(&self, pane: Pane, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let project = self.project.read(cx);
         let active = project.active_index();
+        let shown = project.shown_in(pane).cloned();
         let tabs: Vec<_> = project
-            .tabs()
-            .iter()
-            .enumerate()
-            .map(|(index, editor)| {
+            .pane_tabs(pane)
+            .into_iter()
+            .map(|index| {
+                let editor = &project.tabs()[index];
                 let buffer = editor.read(cx).buffer();
                 let is_active = active == Some(index);
+                let is_shown = shown.as_ref() == Some(editor);
                 let (to_show, to_close) = (editor.clone(), editor.clone());
+                let (for_middle_click, for_menu) = (editor.clone(), editor.clone());
+                let (dropped_on, title) = (editor.clone(), SharedString::from(tab_title(buffer)));
+                let selector = format!("tab-{title}");
                 div()
                     .id(("tab", index))
+                    .debug_selector(|| selector)
+                    // A tab is dragged to another place in the tab bars: it
+                    // goes in front of the tab it is dropped on.
+                    .on_drag(DraggedTab(editor.clone()), move |_, _, _, cx| cx.new(|_| TabGhost(title.clone())))
+                    .drag_over::<DraggedTab>(|style, _, _, _| style.border_l_2().border_color(rgb(DROP_MARK)))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                        this.drop_tab(dragged, pane, Some(&dropped_on), window, cx);
+                    }))
                     .h_full()
                     .flex_none()
                     .flex()
@@ -1568,7 +3577,7 @@ impl Workspace {
                     .border_color(rgb(BORDER))
                     .cursor_pointer()
                     .text_color(rgb(if is_active { ACTIVE_TAB_TEXT } else { TAB_TEXT }))
-                    .when(is_active, |this| this.bg(rgb(BACKGROUND)))
+                    .when(is_shown, |this| this.bg(rgb(BACKGROUND)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.project.update(cx, |project, cx| {
                             if let Some(index) = project.tabs().iter().position(|tab| *tab == to_show) {
@@ -1577,6 +3586,20 @@ impl Workspace {
                         });
                         this.focus_tab(window, cx);
                     }))
+                    // The middle button closes a tab; the right one asks what to do with it.
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            this.close_tab(for_middle_click.clone(), window, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.tab_menu = Some((for_menu.clone(), event.position));
+                            cx.notify();
+                        }),
+                    )
                     .child(tab_title(buffer))
                     .child(
                         div()
@@ -1597,12 +3620,17 @@ impl Workspace {
             })
             .collect();
         div()
-            .id("tabs")
+            .id(("tabs", pane as usize))
             .h(px(32.))
             .flex_none()
             .flex()
             .overflow_x_scroll()
             .bg(rgb(TAB_BAR))
+            // Dropped past the last tab, a dragged tab becomes the last.
+            .drag_over::<DraggedTab>(|style, _, _, _| style.bg(rgb(HOVER)))
+            .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                this.drop_tab(dragged, pane, None, window, cx);
+            }))
             .border_b_1()
             .border_color(rgb(BORDER))
             .text_size(px(12.))
@@ -1610,8 +3638,59 @@ impl Workspace {
     }
 }
 
+/// A tab on its way to another place in the tab bars, held by the pointer.
+struct DraggedTab(Entity<Editor>);
+
+/// What follows the pointer while a tab is dragged: its title.
+struct TabGhost(SharedString);
+
+impl Render for TabGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .h(px(26.))
+            .px_3()
+            .flex()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(HOVER))
+            .text_size(px(12.))
+            .text_color(rgb(ACTIVE_TAB_TEXT))
+            .child(self.0.clone())
+    }
+}
+
 /// A folder as it is listed among those opened lately: its name, then
 /// where it is, with the home folder written as `~`.
+/// Makes the text of a tab `text`, changing only what differs, as one step
+/// that Cmd-Z takes back.
+fn set_text(editor: &mut Editor, text: &str, cx: &mut Context<Editor>) {
+    let now = editor.text();
+    if let Some((range, with)) = crate::edits::difference(&now, text) {
+        editor.replace(range, &text[with], cx);
+    }
+}
+
+/// What the window offers to do when no file is open, with the keys of
+/// each, as they are bound now.
+fn start_tips(has_folder: bool, cx: &App) -> Vec<(&'static str, String)> {
+    let mut tips: Vec<(&'static str, String)> = Vec::new();
+    let wanted: &[&str] = if has_folder {
+        &["Go to File…", "Find in Files…", "Toggle AI Panel", "Show Source Control", "Toggle Terminal", "Open Settings"]
+    } else {
+        &["Open Folder…", "Open File…", "New File", "Toggle AI Panel", "Open Settings"]
+    };
+    let commands = palette::commands();
+    for name in wanted {
+        if let Some(command) = commands.iter().find(|command| command.name == *name) {
+            tips.push((command.name.trim_end_matches('…'), command.keys(cx)));
+        }
+    }
+    tips.push(("Every command, by name", palette::keys_for(&CommandPalette, cx)));
+    tips
+}
+
 fn recent_label(folder: &Path) -> String {
     let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy();
     let parent = folder.parent().unwrap_or(folder);
@@ -1648,14 +3727,15 @@ fn child_path(folder: &Path, name: &str) -> Result<PathBuf, String> {
 
 /// A word in the status bar that shows whether a panel is open and, when
 /// clicked, opens or closes it.
-fn panel_switch(id: &'static str, label: &'static str, is_open: bool) -> gpui::Stateful<gpui::Div> {
+fn panel_switch(id: &'static str, label: impl Into<SharedString>, is_open: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .debug_selector(move || id.to_string())
         .flex_none()
         .cursor_pointer()
         .text_color(rgb(if is_open { ACTIVE_TAB_TEXT } else { TAB_TEXT }))
-        .hover(|style| style.text_color(rgb(0x61afef)))
-        .child(label)
+        .hover(|style| style.text_color(rgb(Role::Accent)))
+        .child(label.into())
 }
 
 /// The name a tab goes by.
@@ -1680,15 +3760,54 @@ impl Focusable for Workspace {
     }
 }
 
+/// A part of the window that is drawn once and then kept: as long as it
+/// does not ask to be drawn again, its last layout and painting are used
+/// as they are, however often the rest of the window changes. It fills the
+/// space it is given.
+fn kept<V: Render>(view: Entity<V>) -> AnyView {
+    AnyView::from(view).cached(StyleRefinement::default().size_full())
+}
+
+/// Where a menu of `size` goes that belongs to a line of text: at `below`,
+/// the point under the start of the word it is for, or over the line where
+/// the window has no room under it, and no further right than fits.
+fn menu_origin(below: Point<Pixels>, line_height: Pixels, size: Size<Pixels>, window: Size<Pixels>) -> Point<Pixels> {
+    let left = below.x.min(window.width - size.width - px(8.)).max(px(0.));
+    let over = below.y - line_height - size.height;
+    let top = if below.y + size.height > window.height && over >= px(0.) { over } else { below.y };
+    point(left, top)
+}
+
+/// Counts in the frame log, under `name`, each time `entity` asks to be drawn
+/// again. Does nothing when no log is kept.
+fn log_redraws_of<T: 'static>(entity: &Entity<T>, name: &'static str, cx: &mut Context<Workspace>) {
+    if frame_log::is_on() {
+        cx.observe(entity, move |_, _, _| frame_log::count(name)).detach();
+    }
+}
+
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if frame_log::is_on() {
+            self.log_frame(cx);
+        }
+        // Who last changed the line of the cursor, and when.
+        let editor = self.project.read(cx).active_editor().cloned();
+        let blame = editor.and_then(|editor| editor.update(cx, |editor, _| editor.blame_at_cursor()));
+        let blame = blame.map(|commit| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let when = crate::git::ago(commit.time, now.map_or(commit.time, |now| now.as_secs()));
+            format!("{}, {when}  ·  {}", commit.author, commit.summary)
+        });
         let project = self.project.read(cx);
         let has_folder = project.root().is_some();
         let editor = project.active_editor().cloned();
         let server_status = self.language_servers.read(cx).status(cx);
         let mut problem = None;
+        let mut conflict = None;
         let mut completion = None;
         let mut hover = None;
+        let mut signature = None;
         let status = match &editor {
             Some(editor) => {
                 let editor = editor.read(cx);
@@ -1701,6 +3820,7 @@ impl Render for Workspace {
                 if buffer.is_dirty() {
                     file.push_str(" ●");
                 }
+                conflict = editor.conflict_at();
                 // The problem under the cursor, in one line.
                 problem = editor.diagnostic_at_cursor().map(|problem| {
                     let message = problem.message.lines().next().unwrap_or_default().to_string();
@@ -1709,42 +3829,52 @@ impl Render for Workspace {
                 completion = editor.completion_view();
                 // Documentation gives way to the completion menu.
                 hover = editor.hover_view().filter(|_| completion.is_none());
+                signature = editor.signature_view().map(|(origin, signature)| (origin, signature.clone()));
                 let mut parts = Vec::new();
                 match editor.problem_counts() {
                     (0, 0) => {}
                     (errors, warnings) => parts.push(format!("✕ {errors}  ⚠ {warnings}")),
                 }
                 parts.extend(server_status);
-                parts.push(format!("Ln {line}, Col {column}"));
+                parts.push(match editor.cursor_count() {
+                    1 => format!("Ln {line}, Col {column}"),
+                    cursors => format!("{cursors} cursors"),
+                });
                 parts.push(format!("{} lines", buffer.line_count()));
                 parts.push(buffer.language_name().unwrap_or("Plain text").to_string());
                 (file, parts.join("  ·  "))
             }
             None => (project.name().unwrap_or_default(), String::new()),
         };
+        // The files on offer for a name being typed in the chat's prompt
+        // are drawn the same way.
+        let completion = completion
+            .or_else(|| self.ai_panel.read(cx).mention_menu(cx).filter(|_| self.ai_panel_visible));
         let completion = completion.map(|menu| {
+            let size = size(px(MENU_WIDTH), px(MENU_ROW_HEIGHT * menu.rows.len() as f32 + 2.));
+            let origin = menu_origin(menu.origin, menu.line_height, size, window.viewport_size());
             let rows = menu.rows.into_iter().enumerate().map(|(row, (label, detail))| {
                 div()
-                    .h(px(22.))
+                    .h(px(MENU_ROW_HEIGHT))
                     .flex()
                     .items_center()
                     .gap_3()
                     .px_2()
-                    .when(row == menu.selected, |this| this.bg(rgb(0x2c313a)))
+                    .when(row == menu.selected, |this| this.bg(rgb(Role::Selected)))
                     .child(div().flex_none().child(label))
                     .child(div().truncate().text_color(rgb(TAB_TEXT)).child(detail))
             });
             div()
                 .absolute()
-                .left(menu.origin.x)
-                .top(menu.origin.y)
-                .w(px(420.))
+                .left(origin.x)
+                .top(origin.y)
+                .w(px(MENU_WIDTH))
                 .flex()
                 .flex_col()
                 .rounded_md()
                 .border_1()
-                .border_color(rgb(0x3a3d44))
-                .bg(rgb(0x232428))
+                .border_color(rgb(Role::PopupBorder))
+                .bg(rgb(Role::Popup))
                 .shadow_lg()
                 .overflow_hidden()
                 .font_family("Menlo")
@@ -1752,15 +3882,62 @@ impl Render for Workspace {
                 .text_color(rgb(ACTIVE_TAB_TEXT))
                 .children(rows)
         });
-        let branch = project.branch().map(|branch| format!("⎇ {branch}"));
+        let changed = project.git_change_count();
+        let branch = project.branch().map(|branch| match changed {
+            0 => format!("⎇ {branch}"),
+            count => format!("⎇ {branch}  ·  {count}"),
+        });
 
         let recent = if editor.is_none() { self.other_recent_folders(cx) } else { Vec::new() };
-        let center = match editor {
-            Some(editor) => div()
+        // The tabs are in one pane or two, each showing a tab of its own.
+        let is_split = project.is_split();
+        let active_pane = project.active_pane();
+        let beside = project.shown_in(Pane::Second).cloned().filter(|_| is_split);
+        let first = project.shown_in(Pane::First).cloned();
+        let (tabs_left, tabs_width) = self.tabs_span(window, cx);
+        let first_width = tabs_width * self.split;
+        // While a tab is dragged, the place under each pane's tabs takes it
+        // too: a pane takes it for itself, and the right half of a lone pane
+        // opens a second one for it.
+        let dragging = cx.has_active_drag();
+        let pane_of_tab = |pane: Pane, editor: Entity<Editor>, cx: &mut Context<Self>| {
+            let takes = if is_split { pane } else { Pane::Second };
+            let drop_zone = dragging.then(|| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(gpui::relative(if is_split { 1. } else { 0.5 }))
+                    .drag_over::<DraggedTab>(|style, _, _, _| {
+                        style.bg(rgba(DROP_TINT)).border_l_1().border_color(rgb(DROP_MARK))
+                    })
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                        this.drop_tab(dragged, takes, None, window, cx);
+                    }))
+            });
+            div()
+                .relative()
                 .flex_1()
                 .overflow_hidden()
-                .child(editor)
-                .into_any_element(),
+                // A click in a pane gives it the keyboard.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        this.project.update(cx, |project, cx| {
+                            if project.active_pane() != pane {
+                                project.focus_other_pane(cx);
+                            }
+                        });
+                    }),
+                )
+                .child(kept(editor))
+                .children(drop_zone)
+                .into_any_element()
+        };
+        let beside = beside.map(|editor| pane_of_tab(Pane::Second, editor, cx));
+        let center = match first {
+            Some(editor) => pane_of_tab(Pane::First, editor, cx),
             None => div()
                 .flex_1()
                 .flex()
@@ -1770,8 +3947,28 @@ impl Render for Workspace {
                 .gap_1()
                 .text_size(px(13.))
                 .text_color(rgb(TAB_TEXT))
-                .child("No file is open")
-                .child("Cmd-O opens a file, Cmd-Shift-O a folder, Cmd-N starts a new file")
+                .child(div().text_size(px(20.)).text_color(rgb(ACTIVE_TAB_TEXT)).child(if has_folder { "No file is open" } else { "geckon" }))
+                .child(div().mb_3().child(if has_folder {
+                    "Pick a file in the list, or:"
+                } else {
+                    "Open a folder to work on its files with the assistant beside them."
+                }))
+                // What there is to do, each with its keys as they are bound now.
+                .children(start_tips(has_folder, cx).into_iter().map(|(what, keys)| {
+                    div()
+                        .w(px(360.))
+                        .flex()
+                        .justify_between()
+                        .child(what)
+                        .child(div().text_color(rgb(ACTIVE_TAB_TEXT)).child(keys))
+                }))
+                .children((recent.is_empty() && !has_folder).then(|| {
+                    div()
+                        .mt_4()
+                        .w(px(360.))
+                        .text_size(px(12.))
+                        .child("The assistant asks for an Anthropic API key the first time it is used, and keeps it in the macOS Keychain.")
+                }))
                 // The folders opened lately, a click away.
                 .children((!recent.is_empty()).then(|| {
                     div()
@@ -1785,7 +3982,7 @@ impl Render for Workspace {
                             div()
                                 .id(("recent-folder", index))
                                 .cursor_pointer()
-                                .text_color(rgb(0x61afef))
+                                .text_color(rgb(Role::Accent))
                                 .hover(|style| style.text_color(rgb(ACTIVE_TAB_TEXT)))
                                 .child(recent_label(&folder))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1795,8 +3992,14 @@ impl Render for Workspace {
                 }))
                 .into_any_element(),
         };
-        let tabs = self.render_tabs(cx);
+        let tabs = self.render_tabs(Pane::First, cx);
+        let tabs_beside = is_split.then(|| self.render_tabs(Pane::Second, cx));
         let side_bar_shown = has_folder && self.side_bar_visible;
+        // The switch for the list of problems says how many there are.
+        let problems_label: SharedString = match self.language_servers.read(cx).problem_totals() {
+            (0, 0) => "Problems".into(),
+            (errors, warnings) => format!("Problems ({})", errors + warnings).into(),
+        };
         let terminal = self.terminal.clone().filter(|_| self.terminal_visible);
         let terminal_shown = terminal.is_some();
         let find_bar = self
@@ -1813,6 +4016,15 @@ impl Render for Workspace {
         div()
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
+            // For the frame log: what input reached the window.
+            .when(frame_log::is_on(), |root| {
+                root.on_mouse_move(|_, _, _| frame_log::count("in.move"))
+                    .on_scroll_wheel(|_, _, _| frame_log::count("in.scroll"))
+                    .capture_any_mouse_down(|_, _, _| frame_log::count("in.down"))
+                    .capture_any_mouse_up(|_, _, _| frame_log::count("in.up"))
+                    .capture_key_down(|_, _, _| frame_log::count("in.key"))
+                    .on_modifiers_changed(|_, _, _| frame_log::count("in.modifiers"))
+            })
             .relative()
             .size_full()
             .flex()
@@ -1827,6 +4039,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::close_active_tab))
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::previous_tab))
+            .on_action(cx.listener(Self::move_tab_to_other_pane))
+            .on_action(cx.listener(Self::focus_other_pane))
+            .on_action(cx.listener(Self::join_panes))
             .on_action(cx.listener(Self::toggle_file_tree))
             .on_action(cx.listener(Self::toggle_ai_panel))
             .on_action(cx.listener(Self::quick_open))
@@ -1840,11 +4055,85 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::rename_symbol))
             .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(Self::open_settings_file))
+            .on_action(cx.listener(Self::open_crash_log))
+            .on_action(cx.listener(Self::open_keys))
+            .on_action(cx.listener(Self::open_mcp_servers))
             .on_action(cx.listener(Self::toggle_terminal))
+            .on_action(cx.listener(Self::show_file_changes))
+            .on_action(cx.listener(Self::switch_branch))
+            .on_action(cx.listener(Self::new_branch))
+            .on_action(cx.listener(|this, _: &GitPull, _, cx| {
+                if this.changes_on_show(cx) {
+                    this.changes_panel.update(cx, |panel, cx| panel.pull(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &GitPush, _, cx| {
+                if this.changes_on_show(cx) {
+                    this.changes_panel.update(cx, |panel, cx| panel.push(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &GitFetch, _, cx| {
+                if this.changes_on_show(cx) {
+                    this.changes_panel.update(cx, |panel, cx| panel.fetch(cx));
+                }
+            }))
+            .on_action(cx.listener(Self::show_debug))
+            .on_action(cx.listener(Self::show_problems))
+            .on_action(cx.listener(Self::start_debugging))
+            .on_action(cx.listener(Self::choose_debug_target))
+            .on_action(cx.listener(Self::restart_debugging))
+            .on_action(cx.listener(Self::toggle_breakpoint))
+            .on_action(cx.listener(Self::edit_breakpoint_condition))
+            .on_action(cx.listener(Self::edit_breakpoint_hits))
+            .on_action(cx.listener(Self::run_to_cursor))
+            .on_action(cx.listener(|this, _: &ToggleStopOnErrors, _, cx| {
+                this.debugger.update(cx, |debugger, cx| debugger.set_stop_on_errors(!debugger.stops_on_errors(), cx))
+            }))
+            .on_action(cx.listener(Self::open_debug_configurations))
+            .on_action(cx.listener(|this, _: &StopDebugging, _, cx| this.debugger.update(cx, |debugger, cx| debugger.stop(cx))))
+            .on_action(cx.listener(|this, _: &PauseDebugging, _, cx| this.debugger.update(cx, |debugger, cx| debugger.pause(cx))))
+            .on_action(cx.listener(|this, _: &StepOver, _, cx| this.debugger.update(cx, |debugger, cx| debugger.step_over(cx))))
+            .on_action(cx.listener(|this, _: &StepInto, _, cx| this.debugger.update(cx, |debugger, cx| debugger.step_into(cx))))
+            .on_action(cx.listener(|this, _: &StepOut, _, cx| this.debugger.update(cx, |debugger, cx| debugger.step_out(cx))))
             .on_action(cx.listener(Self::quick_fix))
             .on_action(cx.listener(Self::find_references))
             .on_action(cx.listener(Self::fix_with_ai))
             .on_action(cx.listener(Self::open_recent))
+            .on_action(cx.listener(Self::show_commands))
+            .on_action(cx.listener(Self::show_changes))
+            .on_action(cx.listener(Self::go_to_symbol))
+            .on_action(cx.listener(Self::review_changes))
+            .on_action(cx.listener(|this, _: &TakeOurs, _, cx| this.take_side(git::Side::Ours, cx)))
+            .on_action(cx.listener(|this, _: &TakeTheirs, _, cx| this.take_side(git::Side::Theirs, cx)))
+            .on_action(cx.listener(|this, _: &TakeBoth, _, cx| this.take_side(git::Side::Both, cx)))
+            .on_action(cx.listener(Self::next_conflict))
+            .on_action(cx.listener(Self::abort_merge))
+            .on_action(cx.listener(Self::show_history))
+            .on_action(cx.listener(Self::show_file_history))
+            .on_action(cx.listener(Self::stash_changes))
+            .on_action(cx.listener(Self::unstash))
+            .on_action(cx.listener(Self::find_symbol))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(Some(1.), cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(Some(-1.), cx)))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(None, cx)))
+            .on_action(cx.listener(|this, _: &ToggleSoftWrap, _, cx| this.toggle_soft_wrap(cx)))
+            .on_action(cx.listener(|this, _: &ToggleInlayHints, _, cx| this.toggle_inlay_hints(cx)))
+            .on_action(cx.listener(|this, _: &SwitchTheme, _, cx| this.switch_theme(cx)))
+            // Files dropped on the window from outside are opened, unless
+            // something in it, as the chat does, takes them for itself.
+            .on_drop(cx.listener(|this, dropped: &gpui::ExternalPaths, window, cx| {
+                this.open_dropped(dropped.paths(), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Tab1, window, cx| this.show_tab(Some(0), window, cx)))
+            .on_action(cx.listener(|this, _: &Tab2, window, cx| this.show_tab(Some(1), window, cx)))
+            .on_action(cx.listener(|this, _: &Tab3, window, cx| this.show_tab(Some(2), window, cx)))
+            .on_action(cx.listener(|this, _: &Tab4, window, cx| this.show_tab(Some(3), window, cx)))
+            .on_action(cx.listener(|this, _: &Tab5, window, cx| this.show_tab(Some(4), window, cx)))
+            .on_action(cx.listener(|this, _: &Tab6, window, cx| this.show_tab(Some(5), window, cx)))
+            .on_action(cx.listener(|this, _: &Tab7, window, cx| this.show_tab(Some(6), window, cx)))
+            .on_action(cx.listener(|this, _: &Tab8, window, cx| this.show_tab(Some(7), window, cx)))
+            .on_action(cx.listener(|this, _: &LastTab, window, cx| this.show_tab(None, window, cx)))
             .on_action(cx.listener(Self::quit))
             .on_mouse_move(cx.listener(Self::drag_panel_edge))
             .on_mouse_up(
@@ -1860,8 +4149,11 @@ impl Render for Workspace {
                     .when(side_bar_shown, |this| {
                         let side_bar = div().w(self.side_bar_width).h_full().flex_none();
                         this.child(match self.side_bar {
-                            SideBar::Files => side_bar.child(self.file_tree.clone()),
-                            SideBar::Search => side_bar.child(self.search_panel.clone()),
+                            SideBar::Files => side_bar.child(kept(self.file_tree.clone())),
+                            SideBar::Search => side_bar.child(kept(self.search_panel.clone())),
+                            SideBar::Changes => side_bar.child(kept(self.changes_panel.clone())),
+                            SideBar::Debug => side_bar.child(kept(self.debug_panel.clone())),
+                            SideBar::Problems => side_bar.child(kept(self.problems_panel.clone())),
                         })
                     })
                     .child(
@@ -1871,17 +4163,60 @@ impl Render for Workspace {
                             .overflow_hidden()
                             .flex()
                             .flex_col()
-                            .child(tabs)
-                            .children(find_bar)
-                            .children(inline_edit)
-                            .child(center)
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_row()
+                                    // What changed in a file lies over the
+                                    // tabs until it is closed.
+                                    .children(self.diff.clone().map(|diff| {
+                                        div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "diff".into()).child(kept(diff))
+                                    }))
+                                    // So do the settings, over that.
+                                    .children(self.settings_view.clone().map(|view| {
+                                        div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "settings".into()).child(kept(view))
+                                    }))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .map(|pane| match is_split {
+                                                true => pane.w(first_width).flex_none(),
+                                                false => pane.flex_1(),
+                                            })
+                                            .child(tabs)
+                                            // What is asked of a file is asked in its pane.
+                                            .children(find_bar.clone().filter(|_| active_pane == Pane::First))
+                                            .children(inline_edit.clone().filter(|_| active_pane == Pane::First))
+                                            .child(center),
+                                    )
+                                    .children(beside.map(|beside| {
+                                        div()
+                                            .flex_1()
+                                            .h_full()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .border_l_1()
+                                            .border_color(rgb(BORDER))
+                                            .children(tabs_beside)
+                                            .children(find_bar.filter(|_| active_pane == Pane::Second))
+                                            .children(inline_edit.filter(|_| active_pane == Pane::Second))
+                                            .child(beside)
+                                    })),
+                            )
                             .children(terminal.map(|terminal| {
                                 div()
                                     .h(self.terminal_height)
                                     .flex_none()
                                     .border_t_1()
                                     .border_color(rgb(BORDER))
-                                    .child(terminal)
+                                    .child(kept(terminal))
                             })),
                     )
                     .when(self.ai_panel_visible, |this| {
@@ -1890,7 +4225,7 @@ impl Render for Workspace {
                                 .w(self.ai_panel_width)
                                 .h_full()
                                 .flex_none()
-                                .child(self.ai_panel.clone()),
+                                .child(kept(self.ai_panel.clone())),
                         )
                     }),
             )
@@ -1918,9 +4253,39 @@ impl Render for Workspace {
                                     }),
                                 )
                             }))
-                            .children(branch.map(|branch| div().flex_none().child(branch)))
+                            .children(branch.map(|branch| {
+                                div()
+                                    .id("show-changes")
+                                    .flex_none()
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(rgb(Role::Accent)))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.show_changes(&ShowChanges, window, cx)
+                                    }))
+                                    .child(branch)
+                            }))
                             .child(match (self.error.clone(), problem) {
                                 (Some(error), _) => div().text_color(rgb(STATUS_ERROR)).child(error),
+                                // In a conflict, the ways to resolve it.
+                                (None, _) if conflict.is_some() => {
+                                    let (at, of) = conflict.unwrap_or_default();
+                                    let side = |id: &'static str, label: &'static str, side: git::Side| {
+                                        div()
+                                            .id(id)
+                                            .flex_none()
+                                            .cursor_pointer()
+                                            .text_color(rgb(Role::Accent))
+                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.take_side(side, cx)))
+                                            .child(label)
+                                    };
+                                    div()
+                                        .flex()
+                                        .gap_3()
+                                        .child(div().flex_none().child(format!("Conflict {at} of {of}:")))
+                                        .child(side("take-ours", "Take ours", git::Side::Ours))
+                                        .child(side("take-theirs", "Take theirs", git::Side::Theirs))
+                                        .child(side("take-both", "Take both", git::Side::Both))
+                                }
                                 // A problem comes with a way to hand it to the assistant.
                                 (None, Some((message, color))) => div()
                                     .flex()
@@ -1931,14 +4296,19 @@ impl Render for Workspace {
                                             .id("fix-with-ai")
                                             .flex_none()
                                             .cursor_pointer()
-                                            .text_color(rgb(0x61afef))
+                                            .text_color(rgb(Role::Accent))
                                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                                 this.fix_with_ai(&FixWithAi, window, cx)
                                             }))
                                             .child("Fix with AI"),
                                     )
                                     .child(div().truncate().text_color(rgb(color)).child(message)),
-                                (None, None) => div().truncate().child(status.0),
+                                (None, None) => div()
+                                    .flex()
+                                    .gap_4()
+                                    .overflow_hidden()
+                                    .child(div().flex_none().child(status.0))
+                                    .children(blame.map(|blame| div().truncate().text_color(rgb(TAB_TEXT)).child(blame))),
                             }),
                     )
                     .child(
@@ -1947,6 +4317,24 @@ impl Render for Workspace {
                             .flex()
                             .gap_4()
                             .child(status.1)
+                            .child(panel_switch("toggle-problems", problems_label, side_bar_shown && self.side_bar == SideBar::Problems).on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    if this.side_bar == SideBar::Problems && this.side_bar_visible {
+                                        this.toggle_panel(Panel::SideBar, window, cx);
+                                    } else {
+                                        this.show_problems(&ShowProblems, window, cx);
+                                    }
+                                }),
+                            ))
+                            .child(panel_switch("toggle-debug", "Debug", side_bar_shown && self.side_bar == SideBar::Debug).on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    if this.side_bar == SideBar::Debug && this.side_bar_visible {
+                                        this.toggle_panel(Panel::SideBar, window, cx);
+                                    } else {
+                                        this.show_debug(&ShowDebug, window, cx);
+                                    }
+                                }),
+                            ))
                             .child(panel_switch("toggle-terminal", "Terminal", terminal_shown).on_click(
                                 cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.toggle_panel(Panel::Terminal, window, cx)
@@ -1962,6 +4350,25 @@ impl Render for Workspace {
             .children(side_bar_shown.then(|| self.panel_edge(Panel::SideBar, cx)))
             .children(self.ai_panel_visible.then(|| self.panel_edge(Panel::Ai, cx)))
             .children(terminal_shown.then(|| self.panel_edge(Panel::Terminal, cx)))
+            .children(is_split.then(|| {
+                // The line between the panes, to drag; it ends where the terminal begins.
+                let terminal = if terminal_shown { self.terminal_height } else { px(0.) };
+                div()
+                    .id("split-edge")
+                    .absolute()
+                    .top_0()
+                    .bottom(px(STATUS_BAR_HEIGHT) + terminal)
+                    .left(tabs_left + first_width - px(3.))
+                    .w(px(6.))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|style| style.bg(rgba(RESIZE_HANDLE)))
+                    .when(self.resizing == Some(Panel::Split), |this| this.bg(rgba(RESIZE_HANDLE)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| this.press_panel_edge(Panel::Split, event, cx)),
+                    )
+            }))
+            .children(self.render_tab_menu(cx))
             .children(completion)
             .children(hover.map(|(origin, text)| {
                 div()
@@ -1973,13 +4380,40 @@ impl Render for Workspace {
                     .py_1()
                     .rounded_md()
                     .border_1()
-                    .border_color(rgb(0x3a3d44))
-                    .bg(rgb(0x232428))
+                    .border_color(rgb(Role::PopupBorder))
+                    .bg(rgb(Role::Popup))
                     .shadow_lg()
                     .font_family("Menlo")
                     .text_size(px(12.))
                     .text_color(rgb(ACTIVE_TAB_TEXT))
                     .child(text)
+            }))
+            // The signature of the call being typed, above the cursor, with
+            // the parameter the cursor is at picked out.
+            .children(signature.map(|(origin, signature)| {
+                let picked = gpui::HighlightStyle {
+                    color: Some(rgb(Role::Accent).into()),
+                    font_weight: Some(gpui::FontWeight::BOLD),
+                    ..Default::default()
+                };
+                let highlights: Vec<_> = signature.parameter.into_iter().map(|parameter| (parameter, picked)).collect();
+                div()
+                    .debug_selector(|| "signature".into())
+                    .absolute()
+                    .left(origin.x)
+                    .bottom(window.viewport_size().height - origin.y)
+                    .max_w(px(640.))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(Role::PopupBorder))
+                    .bg(rgb(Role::Popup))
+                    .shadow_lg()
+                    .font_family("Menlo")
+                    .text_size(px(12.))
+                    .text_color(rgb(ACTIVE_TAB_TEXT))
+                    .child(StyledText::new(signature.label).with_highlights(highlights))
             }))
             .children(self.picker.clone())
     }
@@ -1993,10 +4427,7 @@ mod tests {
     use crate::project::testing::TempProject;
 
     fn open(path: &Path, cx: &mut TestAppContext) -> WindowHandle<Workspace> {
-        cx.update(|cx| {
-            crate::editor::bind_keys(cx);
-            bind_keys(cx);
-        });
+        cx.update(crate::keys::bind_usual);
         let path = path.to_path_buf();
         let window = cx.add_window(|window, cx| Workspace::new(Some(path), window, cx));
         cx.run_until_parked();
@@ -2044,7 +4475,7 @@ mod tests {
         assert_eq!(tabs(window, &mut cx), ["[a.rs*]", "b.rs"]);
         cx.simulate_keystrokes("cmd-s");
         assert_eq!(tabs(window, &mut cx), ["[a.rs]", "b.rs"]);
-        assert_eq!(folder.read("a.rs"), "xfn a() {}");
+        assert_eq!(folder.read("a.rs"), "xfn a() {}\n");
 
         cx.simulate_keystrokes("cmd-w");
         assert_eq!(tabs(window, &mut cx), ["[b.rs]"]);
@@ -2053,6 +4484,274 @@ mod tests {
         // With no tab the shortcuts still reach the workspace.
         cx.simulate_keystrokes("cmd-n");
         assert_eq!(tabs(window, &mut cx), ["[untitled]"]);
+    }
+
+    #[gpui::test]
+    fn a_command_is_run_by_typing_part_of_its_name(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.rs", "one\ntwo\n"), ("b.rs", "")]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("a.rs"), window, cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        // A command of the editor's is carried out in the file that had the
+        // keyboard before the palette took it.
+        cx.simulate_keystrokes("cmd-shift-p");
+        cx.simulate_input("dupl");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(file_text(window, &mut cx), "one\none\ntwo\n");
+        assert!(window.update(&mut cx, |workspace, _, _| workspace.picker.is_none()).unwrap());
+        // The keyboard is back in the file, on the copy of the line.
+        cx.simulate_input("x");
+        assert_eq!(file_text(window, &mut cx), "one\nxone\ntwo\n");
+
+        // One of the window's own may open another pop-up in its turn.
+        cx.simulate_keystrokes("cmd-shift-p");
+        cx.simulate_input("gotofile");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.simulate_input("b.rs");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(tabs(window, &mut cx), ["a.rs*", "[b.rs]"]);
+
+        // Every row says which keys do the same, where there are any.
+        cx.update(|_, cx| {
+            let commands = palette::commands();
+            let keys = |name: &str| commands.iter().find(|command| command.name == name).unwrap().keys(cx);
+            assert_eq!(keys("Go to File…"), "⌘P");
+            assert_eq!(keys("Duplicate Line"), "⌥⇧↓");
+            assert_eq!(keys("Open File…"), "⌘O");
+        });
+    }
+
+    #[gpui::test]
+    fn tabs_are_shown_in_two_panes_side_by_side(cx: &mut TestAppContext) {
+        let state = TempProject::new(&[]);
+        let session_file = state.path("session.json");
+        let folder = TempProject::new(&[("a.rs", "a\n"), ("b.rs", "b\n"), ("c.rs", "c\n")]);
+        cx.update(|cx| {
+            crate::editor::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let (root, file) = (folder.root.clone(), session_file.clone());
+        let window = cx.add_window(|window, cx| Workspace::with_session(Some(root), Some(file), window, cx));
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(900.)));
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            window
+                .update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path(name), window, cx))
+                .unwrap();
+        }
+        // The tabs of each pane, the one on show in brackets and a star on
+        // those with unsaved changes, and the pane that has the keyboard.
+        let panes = |window: WindowHandle<Workspace>, cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            window
+                .update(cx, |workspace, _, cx| {
+                    let project = workspace.project.read(cx);
+                    let titles = |pane: Pane| -> String {
+                        let shown = project.shown_in(pane);
+                        let tabs = project.pane_tabs(pane).into_iter().map(|index| {
+                            let tab = &project.tabs()[index];
+                            let buffer = tab.read(cx).buffer();
+                            let title = format!("{}{}", tab_title(buffer), if buffer.is_dirty() { "*" } else { "" });
+                            if shown == Some(tab) { format!("[{title}]") } else { title }
+                        });
+                        tabs.collect::<Vec<_>>().join(" ")
+                    };
+                    (titles(Pane::First), titles(Pane::Second), project.active_pane())
+                })
+                .unwrap()
+        };
+        // Where the tab on show in each pane was drawn.
+        let drawn = |window: WindowHandle<Workspace>, cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            window
+                .update(cx, |workspace, _, cx| {
+                    let project = workspace.project.read(cx);
+                    let bounds = |pane: Pane| project.shown_in(pane).unwrap().read(cx).drawn_in().unwrap();
+                    (bounds(Pane::First), bounds(Pane::Second))
+                })
+                .unwrap()
+        };
+        let none = gpui::Modifiers::default();
+        assert_eq!(panes(window, &mut cx), ("a.rs b.rs [c.rs]".into(), "".into(), Pane::First));
+
+        // Cmd-Backslash moves the tab to a second pane beside the first.
+        cx.simulate_keystrokes("cmd-\\");
+        assert_eq!(panes(window, &mut cx), ("a.rs [b.rs]".into(), "[c.rs]".into(), Pane::Second));
+        let width = f32::from(window.update(&mut cx, |_, window, _| window.viewport_size().width).unwrap());
+        let (first, second) = drawn(window, &mut cx);
+        // The two share what is between the side panels, half each, with
+        // a line between them.
+        let tabs_width = width - SIDE_BAR_WIDTH - AI_PANEL_WIDTH;
+        assert_eq!(f32::from(first.left()), SIDE_BAR_WIDTH);
+        assert_eq!(f32::from(first.size.width), tabs_width / 2.);
+        assert_eq!(f32::from(second.left()), SIDE_BAR_WIDTH + tabs_width / 2. + 1.);
+        assert_eq!(f32::from(second.right()), width - AI_PANEL_WIDTH);
+        assert_eq!((first.top(), first.bottom()), (second.top(), second.bottom()));
+        assert!(first.size.height > px(400.));
+
+        // The keyboard is in the pane the tab went to, and goes to the
+        // other with Cmd-Alt-Backslash or a click.
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("cmd-alt-\\");
+        cx.simulate_input("y");
+        assert_eq!(panes(window, &mut cx), ("a.rs [b.rs*]".into(), "[c.rs*]".into(), Pane::First));
+        assert_eq!(folder.read("b.rs"), "b\n");
+        assert_eq!(file_text(window, &mut cx), "yb\n");
+        cx.simulate_click(second.center(), none);
+        assert_eq!(panes(window, &mut cx).2, Pane::Second);
+        assert_eq!(file_text(window, &mut cx), "xc\n");
+        // The click is a click in the text too: the cursor is where it was made.
+        cx.simulate_input("z");
+        assert_eq!(file_text(window, &mut cx), "xc\nz");
+        // A file that is open is shown where it is; the tabs are gone
+        // through, and counted, pane by pane.
+        window
+            .update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("a.rs"), window, cx))
+            .unwrap();
+        assert_eq!(panes(window, &mut cx), ("[a.rs] b.rs*".into(), "[c.rs*]".into(), Pane::First));
+        cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(panes(window, &mut cx), ("a.rs [b.rs*]".into(), "[c.rs*]".into(), Pane::First));
+        cx.simulate_keystrokes("cmd-1 cmd-alt-\\ cmd-1");
+        assert_eq!(panes(window, &mut cx), ("[a.rs] b.rs*".into(), "[c.rs*]".into(), Pane::Second));
+
+        // The line between the panes follows the pointer, as far as leaves
+        // both of use.
+        let left = SIDE_BAR_WIDTH;
+        let selected = selection(window, &mut cx);
+        cx.simulate_mouse_down(point(second.left(), px(300.)), MouseButton::Left, none);
+        cx.simulate_mouse_move(point(px(left + 300.), px(310.)), MouseButton::Left, none);
+        assert_eq!(f32::from(drawn(window, &mut cx).0.size.width), 300.);
+        cx.simulate_mouse_move(point(px(left + 20.), px(310.)), MouseButton::Left, none);
+        assert_eq!(f32::from(drawn(window, &mut cx).0.size.width), MIN_PANE_WIDTH);
+        cx.simulate_mouse_move(point(px(left + 400.), px(310.)), MouseButton::Left, none);
+        cx.simulate_mouse_up(point(px(left + 400.), px(310.)), MouseButton::Left, none);
+        cx.simulate_mouse_move(point(px(left + 500.), px(310.)), None, none);
+        let (first, second) = drawn(window, &mut cx);
+        assert_eq!((f32::from(first.size.width), f32::from(second.left())), (400., left + 401.));
+        // The text was not selected by the drag over it.
+        assert_eq!(selection(window, &mut cx), selected);
+
+        // The next launch has the same tabs in the same panes, each showing
+        // what it did.
+        cx.simulate_keystrokes("cmd-alt-\\ ctrl-tab cmd-alt-\\");
+        assert_eq!(panes(window, &mut cx), ("a.rs [b.rs*]".into(), "[c.rs*]".into(), Pane::Second));
+        let file = session_file.clone();
+        let again = cx.update(|_, cx| cx.open_window(Default::default(), |window, cx| {
+            cx.new(|cx| Workspace::with_session(None, Some(file), window, cx))
+        }))
+        .unwrap();
+        let mut second_cx = VisualTestContext::from_window(again.into(), &cx);
+        assert_eq!(panes(again, &mut second_cx), ("a.rs [b.rs]".into(), "[c.rs]".into(), Pane::Second));
+        let kept = again.update(&mut second_cx, |workspace, _, _| workspace.split).unwrap();
+        assert!((kept - 400. / tabs_width).abs() < 0.001, "{kept}");
+
+        // Closing the last tab of a pane closes the pane.
+        cx.simulate_keystrokes("cmd-z cmd-z cmd-w");
+        assert_eq!(panes(window, &mut cx), ("a.rs [b.rs*]".into(), "".into(), Pane::First));
+        let alone = window
+            .update(&mut cx, |workspace, _, cx| workspace.active_editor(cx).unwrap().read(cx).drawn_in().unwrap())
+            .unwrap();
+        assert_eq!(f32::from(alone.size.width), tabs_width);
+    }
+
+    #[gpui::test]
+    fn a_tab_is_dragged_to_another_place_or_pane(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.rs", "a\n"), ("b.rs", "b\n"), ("c.rs", "c\n")]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(900.)));
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            window
+                .update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path(name), window, cx))
+                .unwrap();
+        }
+        // The tabs of each pane, the one on show in brackets.
+        let panes = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            window
+                .update(cx, |workspace, _, cx| {
+                    let project = workspace.project.read(cx);
+                    let titles = |pane: Pane| -> String {
+                        let shown = project.shown_in(pane);
+                        let tabs = project.pane_tabs(pane).into_iter().map(|index| {
+                            let tab = &project.tabs()[index];
+                            let title = tab_title(tab.read(cx).buffer());
+                            if shown == Some(tab) { format!("[{title}]") } else { title }
+                        });
+                        tabs.collect::<Vec<_>>().join(" ")
+                    };
+                    format!("{} | {}", titles(Pane::First), titles(Pane::Second))
+                })
+                .unwrap()
+        };
+        let none = gpui::Modifiers::default();
+        // Presses on a tab, carries it to a point and lets go there.
+        let drag = |tab: &'static str, to: Point<Pixels>, cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            let from = cx.debug_bounds(tab).unwrap().center();
+            cx.simulate_mouse_down(from, MouseButton::Left, none);
+            cx.simulate_mouse_move(from + point(px(6.), px(0.)), MouseButton::Left, none);
+            cx.simulate_mouse_move(to, MouseButton::Left, none);
+            cx.simulate_mouse_up(to, MouseButton::Left, none);
+        };
+        let center_of = |tab: &'static str, cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.debug_bounds(tab).unwrap().center()
+        };
+        let editor_area = |pane: Pane, cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            window
+                .update(cx, |workspace, _, cx| workspace.project.read(cx).shown_in(pane).unwrap().read(cx).drawn_in().unwrap())
+                .unwrap()
+        };
+        assert_eq!(panes(&mut cx), "a.rs b.rs [c.rs] | ");
+
+        // Dropped on a tab, the dragged one goes in front of it and is shown.
+        let on_a = center_of("tab-a.rs", &mut cx);
+        drag("tab-c.rs", on_a, &mut cx);
+        assert_eq!(panes(&mut cx), "[c.rs] a.rs b.rs | ");
+        // Dropped past the last tab, it becomes the last.
+        let bar_end = point(on_a.x + px(600.), on_a.y);
+        drag("tab-c.rs", bar_end, &mut cx);
+        assert_eq!(panes(&mut cx), "a.rs b.rs [c.rs] | ");
+        // A press and release without moving is still a click.
+        let on_b = center_of("tab-b.rs", &mut cx);
+        cx.simulate_click(on_b, none);
+        assert_eq!(panes(&mut cx), "a.rs [b.rs] c.rs | ");
+
+        // Dropped on the left half of the file, a tab stays in its pane; on
+        // the right half it opens a second pane.
+        let area = editor_area(Pane::First, &mut cx);
+        drag("tab-a.rs", point(area.left() + area.size.width * 0.25, area.center().y), &mut cx);
+        assert_eq!(panes(&mut cx), "a.rs [b.rs] c.rs | ");
+        drag("tab-a.rs", point(area.left() + area.size.width * 0.75, area.center().y), &mut cx);
+        assert_eq!(panes(&mut cx), "[b.rs] c.rs | [a.rs]");
+        // The keyboard is with the tab that was dropped.
+        cx.simulate_input("x");
+        assert_eq!(file_text(window, &mut cx), "xa\n");
+
+        // With two panes, a tab goes to the pane it is dropped in: on a
+        // tab there, past its tabs, or on its file.
+        let on_a = center_of("tab-a.rs", &mut cx);
+        drag("tab-c.rs", on_a, &mut cx);
+        assert_eq!(panes(&mut cx), "[b.rs] | [c.rs] a.rs");
+        let first = editor_area(Pane::First, &mut cx);
+        drag("tab-a.rs", first.center(), &mut cx);
+        assert_eq!(panes(&mut cx), "b.rs [a.rs] | [c.rs]");
+        // The last tab of a pane, dragged away, takes the pane with it.
+        let on_b = center_of("tab-b.rs", &mut cx);
+        drag("tab-c.rs", on_b, &mut cx);
+        assert_eq!(panes(&mut cx), "[c.rs] b.rs a.rs | ");
+        // Let go where nothing takes it, a tab stays where it was.
+        drag("tab-b.rs", point(px(700.), px(895.)), &mut cx);
+        assert_eq!(panes(&mut cx), "[c.rs] b.rs a.rs | ");
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
     }
 
     #[gpui::test]
@@ -2089,6 +4788,133 @@ mod tests {
             })
             .unwrap();
         assert_eq!(position, (12, 3));
+    }
+
+    #[gpui::test]
+    fn files_and_pictures_come_in_from_outside(cx: &mut TestAppContext) {
+        use gpui::{ClipboardItem, ExternalPaths, FileDropEvent, Image, ImageFormat};
+
+        let folder = TempProject::new(&[("a.rs", "fn a() {}\n"), ("notes.md", "notes\n")]);
+        let outside = TempProject::new(&[("other.txt", "other\n")]);
+        let png = crate::pictures::testing::plain(64, 48, image::ImageFormat::Png);
+        std::fs::write(outside.root.join("shot.png"), &png).unwrap();
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(900.)));
+        cx.run_until_parked();
+        // Files held over a point of the window and let go there.
+        let drop = |paths: Vec<PathBuf>, at: Point<Pixels>, cx: &mut VisualTestContext| {
+            cx.simulate_event(FileDropEvent::Entered { position: at, paths: ExternalPaths::new(paths) });
+            cx.simulate_event(FileDropEvent::Pending { position: at });
+            cx.simulate_event(FileDropEvent::Submit { position: at });
+            cx.run_until_parked();
+        };
+        let chat = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            window
+                .update(cx, |workspace, _, cx| {
+                    let panel = workspace.ai_panel.read(cx);
+                    (panel.attachment_names(), panel.picture_sizes(), panel.prompt_and_message_count(cx).0)
+                })
+                .unwrap()
+        };
+
+        // Dropped where the files are shown, they open in tabs.
+        let over_files = window
+            .update(&mut cx, |workspace, window, cx| {
+                let (left, width) = workspace.tabs_span(window, cx);
+                point(left + width * 0.5, px(400.))
+            })
+            .unwrap();
+        drop(vec![folder.path("a.rs"), outside.root.join("other.txt")], over_files, &mut cx);
+        assert_eq!(tabs(window, &mut cx), ["a.rs", "[other.txt]"]);
+
+        // Dropped on the chat, they go along with the next message: a
+        // picture as a picture, another file as its text.
+        cx.simulate_keystrokes("cmd-l");
+        cx.run_until_parked();
+        let over_chat = cx.debug_bounds("ai-panel").unwrap().center();
+        drop(vec![folder.path("notes.md"), outside.root.join("shot.png")], over_chat, &mut cx);
+        assert_eq!(chat(&mut cx), (vec!["notes.md".to_string()], vec![(64, 48)], String::new()));
+        assert_eq!(tabs(window, &mut cx), ["a.rs", "[other.txt]"]);
+        // The picture is shown waiting, and a click takes it off.
+        let on_picture = cx.debug_bounds("picture-0").unwrap().center();
+        cx.simulate_click(on_picture, gpui::Modifiers::default());
+        assert_eq!(chat(&mut cx).1, []);
+
+        // A picture on the clipboard is pasted into the prompt as a picture,
+        // and text as text.
+        cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, png)));
+        cx.simulate_keystrokes("cmd-v");
+        assert_eq!(chat(&mut cx), (vec!["notes.md".to_string()], vec![(64, 48)], String::new()));
+        cx.write_to_clipboard(ClipboardItem::new_string("What is this?".to_string()));
+        cx.simulate_keystrokes("cmd-v");
+        assert_eq!(chat(&mut cx).2, "What is this?");
+
+        // A folder dropped alone becomes the open folder.
+        drop(vec![outside.root.clone()], over_files, &mut cx);
+        let root = window.update(&mut cx, |workspace, _, cx| workspace.project.read(cx).root().map(Path::to_path_buf)).unwrap();
+        assert_eq!(root, Some(outside.root.clone()));
+    }
+
+    #[gpui::test]
+    fn a_file_is_named_in_the_chat_by_typing_part_of_its_name(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("src/main.rs", ""), ("src/lib.rs", ""), ("README.md", "")]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let prompt = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            window
+                .update(cx, |workspace, _, cx| workspace.ai_panel.read(cx).prompt_and_message_count(cx))
+                .unwrap()
+        };
+        let menu = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            window
+                .update(cx, |workspace, _, cx| {
+                    let menu = workspace.ai_panel.read(cx).mention_menu(cx)?;
+                    Some((menu.rows.iter().map(|(label, _)| label.to_string()).collect::<Vec<_>>(), menu.selected))
+                })
+                .unwrap()
+        };
+
+        cx.simulate_keystrokes("cmd-l");
+        cx.simulate_input("Compare @");
+        assert_eq!(menu(&mut cx), Some((vec!["README.md".to_string(), "lib.rs".into(), "main.rs".into()], 0)));
+        // Enter takes the file the menu is on instead of sending the message.
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(prompt(&mut cx), ("Compare @src/lib.rs ".to_string(), 0));
+        assert_eq!(menu(&mut cx), None);
+        // Letters narrow the list as they are typed and taken back; Tab takes too.
+        cx.simulate_input("with @mai");
+        assert_eq!(menu(&mut cx), Some((vec!["main.rs".to_string()], 0)));
+        cx.simulate_keystrokes("backspace backspace");
+        assert_eq!(menu(&mut cx), Some((vec!["README.md".to_string(), "main.rs".into()], 0)));
+        cx.simulate_keystrokes("down tab");
+        assert_eq!(prompt(&mut cx), ("Compare @src/lib.rs with @src/main.rs ".to_string(), 0));
+        // Escape shuts the menu and leaves what was typed.
+        cx.simulate_input("@");
+        assert!(menu(&mut cx).is_some());
+        cx.simulate_keystrokes("escape");
+        assert_eq!(menu(&mut cx), None);
+        assert_eq!(prompt(&mut cx), ("Compare @src/lib.rs with @src/main.rs @".to_string(), 0));
+        // Each file named is listed under the messages, and a click there
+        // takes its name out of the prompt.
+        assert!(cx.debug_bounds("mention-src/main.rs").is_some());
+        let on_lib = cx.debug_bounds("mention-src/lib.rs").unwrap().center();
+        cx.simulate_click(on_lib, gpui::Modifiers::default());
+        assert_eq!(prompt(&mut cx), ("Compare with @src/main.rs @".to_string(), 0));
+    }
+
+    #[test]
+    fn a_menu_goes_over_its_line_where_there_is_no_room_under_it() {
+        let window = size(px(1000.), px(700.));
+        let menu = size(px(420.), px(178.));
+        // Room under the line: the menu hangs there.
+        assert_eq!(menu_origin(point(px(300.), px(200.)), px(18.), menu, window), point(px(300.), px(200.)));
+        // At the bottom of the window it sits on top of the line instead,
+        // and it is kept inside the right edge.
+        assert_eq!(menu_origin(point(px(800.), px(660.)), px(18.), menu, window), point(px(572.), px(464.)));
     }
 
     fn file_text(window: WindowHandle<Workspace>, cx: &mut TestAppContext) -> String {
@@ -2221,6 +5047,7 @@ mod tests {
 
     /// Lets the app run until `done` holds. Requests to the model go through
     /// a real socket, so the test executor alone cannot wait for them.
+    #[track_caller]
     fn wait_until(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
         for _ in 0..500 {
             cx.run_until_parked();
@@ -2326,6 +5153,137 @@ mod tests {
     }
 
     #[gpui::test]
+    fn saving_the_keys_file_gives_commands_other_keys(cx: &mut TestAppContext) {
+        let state = TempProject::new(&[]);
+        let folder = TempProject::new(&[("a.rs", "one\ntwo\n")]);
+        cx.update(|cx| cx.set_global(SettingsFile(state.path("settings.json"))));
+        let window = open(&folder.path("a.rs"), cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let error = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, _| workspace.error.clone()).unwrap().map(|error| error.to_string());
+        let write = |text: &str, cx: &mut VisualTestContext| {
+            window
+                .update(cx, |workspace, _, cx| {
+                    workspace.active_editor(cx).unwrap().update(cx, |editor, cx| {
+                        let all = 0..editor.text().len();
+                        editor.replace(all, text, cx);
+                    })
+                })
+                .unwrap();
+            cx.simulate_keystrokes("cmd-s");
+            cx.run_until_parked();
+        };
+
+        // The file is written out the first time it is asked for, with a
+        // word on how it is filled in and no keys in it.
+        cx.dispatch_action(OpenKeys);
+        assert_eq!(tabs(window, &mut cx), ["a.rs", "[keys.json]"]);
+        assert_eq!(file_text(window, &mut cx), crate::keys::STARTER);
+        assert_eq!(std::fs::read_to_string(state.path("keys.json")).unwrap(), crate::keys::STARTER);
+
+        // Saving it applies what can be understood, and says what cannot.
+        write("[{\"command\": \"Duplicate Line\", \"keys\": \"cmd-alt-d\"}, {\"command\": \"Fly\", \"keys\": \"f1\"}]\n", &mut cx);
+        assert_eq!(error(&mut cx).as_deref(), Some("Some keys were not applied: entry 2: there is no command called \"Fly\""));
+        cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(tabs(window, &mut cx), ["[a.rs]", "keys.json"]);
+        cx.simulate_keystrokes("cmd-alt-d");
+        assert_eq!(file_text(window, &mut cx), "one\none\ntwo\n");
+        // The keys the command came with are no longer its.
+        cx.simulate_keystrokes("alt-shift-down");
+        assert_eq!(file_text(window, &mut cx), "one\none\ntwo\n");
+        cx.update(|_, cx| {
+            let commands = palette::commands();
+            assert_eq!(commands.iter().find(|command| command.name == "Duplicate Line").unwrap().keys(cx), "⌥⌘D");
+        });
+
+        // An empty file gives every command its own keys back.
+        cx.simulate_keystrokes("ctrl-tab");
+        write("[]\n", &mut cx);
+        assert_eq!(error(&mut cx), None);
+        cx.simulate_keystrokes("ctrl-tab");
+        cx.simulate_keystrokes("cmd-alt-d");
+        assert_eq!(file_text(window, &mut cx), "one\none\ntwo\n");
+        cx.simulate_keystrokes("alt-shift-down");
+        assert_eq!(file_text(window, &mut cx), "one\none\none\ntwo\n");
+    }
+
+    #[gpui::test]
+    fn settings_are_changed_on_their_screen_from_the_keyboard(cx: &mut TestAppContext) {
+        let state = TempProject::new(&[]);
+        let folder = TempProject::new(&[("a.rs", "fn a() {}\n")]);
+        cx.update(|cx| cx.set_global(SettingsFile(state.path("settings.json"))));
+        let window = open(&folder.path("a.rs"), cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let lines = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, cx| workspace.settings_view.as_ref().map(|view| view.read(cx).lines(cx))).unwrap();
+        let saved = || serde_json::from_str::<serde_json::Value>(&state.read("settings.json")).unwrap();
+
+        cx.simulate_keystrokes("cmd-,");
+        let shown = lines(&mut cx).unwrap();
+        assert_eq!(shown[..4], ["> Theme: dark", "Font: Menlo", "Text size: 13", "Wrap long lines: Off"]);
+        // Enter turns a switch, and the file says so at once.
+        cx.simulate_keystrokes("down down down enter");
+        assert_eq!(lines(&mut cx).unwrap()[3], "> Wrap long lines: On");
+        assert!(cx.update(|_, cx| Settings::get(cx).soft_wrap));
+        assert_eq!(saved()["soft_wrap"], true);
+        // A number goes a step at a time, and a choice goes round.
+        cx.simulate_keystrokes("up right right left");
+        assert_eq!(lines(&mut cx).unwrap()[2], "> Text size: 14");
+        cx.simulate_keystrokes("up up left");
+        assert_eq!(lines(&mut cx).unwrap()[0], "> Theme: auto");
+        assert_eq!(saved()["theme"], "auto");
+
+        // One that is typed is asked for, and what the file would refuse is refused.
+        let fetch_row = |cx: &mut VisualTestContext| lines(cx).unwrap().iter().position(|line| line.contains("Ask git what is new every")).unwrap();
+        let row = fetch_row(&mut cx);
+        for _ in 0..row {
+            cx.simulate_keystrokes("down");
+        }
+        cx.simulate_keystrokes("enter");
+        assert!(window.update(&mut cx, |workspace, _, _| workspace.picker.is_some()).unwrap());
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("5000");
+        cx.simulate_keystrokes("enter");
+        let shown = lines(&mut cx).unwrap();
+        assert_eq!(shown.last().map(String::as_str), Some("! \"git_fetch_minutes\" must be a whole number from 0 (never) to 1440"));
+        assert_eq!(cx.update(|_, cx| Settings::get(cx).git_fetch_minutes), 5);
+        // The keys are back on the screen to try again.
+        cx.simulate_keystrokes("enter");
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("15");
+        cx.simulate_keystrokes("enter");
+        let shown = lines(&mut cx).unwrap();
+        assert_eq!(shown[row], "> Ask git what is new every: 15");
+        assert!(!shown.last().unwrap().starts_with('!'));
+        assert_eq!(saved()["git_fetch_minutes"], 15);
+        // What the file has that the screen does not show stays in it.
+        let mut with_more = saved();
+        with_more["keymap"] = serde_json::json!("mine");
+        std::fs::write(state.path("settings.json"), with_more.to_string()).unwrap();
+        for _ in 0..row {
+            cx.simulate_keystrokes("up");
+        }
+        cx.simulate_keystrokes("right");
+        assert_eq!((saved()["theme"].as_str(), saved()["keymap"].as_str()), (Some("dark"), Some("mine")));
+
+        // Escape puts the screen away and gives the keys back to the file.
+        cx.simulate_keystrokes("escape");
+        assert!(lines(&mut cx).is_none());
+        cx.simulate_input("x");
+        assert_eq!(file_text(window, &mut cx), "xfn a() {}\n");
+    }
+
+    #[gpui::test]
+    fn the_empty_window_says_what_there_is_to_do(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::keys::bind_usual(cx);
+            let tips = start_tips(false, cx);
+            assert_eq!(tips[0], ("Open Folder", "⇧⌘O".to_string()));
+            assert_eq!(tips.last().map(|(what, keys)| (*what, keys.as_str())), Some(("Every command, by name", "⇧⌘P")));
+            assert!(start_tips(true, cx).iter().any(|(what, _)| *what == "Go to File"));
+            assert!(start_tips(true, cx).iter().all(|(_, keys)| !keys.is_empty()), "{:?}", start_tips(true, cx));
+        });
+    }
+
+    #[gpui::test]
     fn saving_the_settings_file_applies_it(cx: &mut TestAppContext) {
         let state = TempProject::new(&[]);
         let folder = TempProject::new(&[("a.rs", "fn a() {}\n")]);
@@ -2334,7 +5292,7 @@ mod tests {
         let mut cx = VisualTestContext::from_window(window.into(), cx);
 
         // The file is written out with the defaults the first time it is opened.
-        cx.simulate_keystrokes("cmd-,");
+        cx.dispatch_action(OpenSettingsFile);
         assert_eq!(tabs(window, &mut cx), ["a.rs", "[settings.json]"]);
         assert_eq!(Settings::parse(&state.read("settings.json")), Ok(Settings::default()));
 
@@ -2590,6 +5548,552 @@ mod tests {
     }
 
     #[gpui::test]
+    fn changes_are_compared_and_discarded_and_branches_are_switched(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let folder = TempProject::new(&[("a.rs", "one\ntwo\nthree\n"), ("b.rs", "b\n")]);
+        crate::git::testing::init_repo(&folder);
+        crate::git::testing::set_author(&folder);
+        folder.write("a.rs", "one\nTWO\nthree\n");
+        folder.write("c.rs", "new\n");
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        // Tests remove for good instead of filling the Trash, and note
+        // what they were asked to remove.
+        let trashed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let noted = trashed.clone();
+        window
+            .update(&mut cx, |workspace, _, _| {
+                workspace.trash = Box::new(move |path| {
+                    noted.lock().unwrap().push(path.to_path_buf());
+                    std::fs::remove_file(path).map_err(|cause| cause.to_string())
+                });
+            })
+            .unwrap();
+        let panel = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, cx| workspace.changes_panel.read(cx).lines(cx)).unwrap();
+        let settled = |cx: &mut VisualTestContext, heading: &str| {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if window.update(cx, |workspace, _, cx| !workspace.changes_panel.read(cx).is_busy()).unwrap() && panel(cx)[0] == heading {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the panel never said {heading:?}: {:?}", panel(cx));
+        };
+        let diff = |cx: &mut VisualTestContext| {
+            wait_until(cx, |cx| window.update(cx, |workspace, _, cx| workspace.diff.as_ref().is_some_and(|diff| diff.read(cx).is_ready())).unwrap());
+            window.update(cx, |workspace, _, cx| workspace.diff.as_ref().unwrap().read(cx).lines()).unwrap()
+        };
+        let has_diff = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, _| workspace.diff.is_some()).unwrap();
+        let click = |selector: &'static str, cx: &mut VisualTestContext| {
+            let at = cx.debug_bounds(selector).unwrap_or_else(|| panic!("nothing called {selector} is on show")).center();
+            cx.simulate_click(at, gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+
+        cx.simulate_keystrokes("ctrl-shift-g");
+        settled(&mut cx, "trunk  ·  2 changed files");
+        assert_eq!(panel(&mut cx)[2..], ["[x] Modified a.rs", "[x] Added c.rs"]);
+
+        // A click on a changed file sets what it was against what it is.
+        click("change-0", &mut cx);
+        assert_eq!(diff(&mut cx), ["a.rs  ·  1 change since the last commit", "1 one = 1 one", "[x] 2 two | 2 TWO", "3 three = 3 three"]);
+        assert!(cx.debug_bounds("diff").is_some());
+        assert_eq!(tabs(window, &mut cx), Vec::<String>::new());
+        cx.simulate_keystrokes("escape");
+        assert!(!has_diff(&mut cx));
+        // Of a file that is new, all of it is new.
+        click("change-1", &mut cx);
+        assert_eq!(diff(&mut cx), ["c.rs  ·  1 change since the last commit", "[x]  | 1 new"]);
+        click("diff-close", &mut cx);
+        assert!(!has_diff(&mut cx));
+
+        // Of a file in a tab it is the text in the tab that is compared,
+        // and Enter goes to the file, at the first line that differs.
+        window
+            .update(&mut cx, |workspace, window, cx| {
+                workspace.open_path(&folder.path("a.rs"), window, cx);
+                workspace.active_editor(cx).unwrap().update(cx, |editor, cx| editor.go_to(3, 1, cx));
+            })
+            .unwrap();
+        cx.simulate_input("y");
+        cx.dispatch_action(ShowFileChanges);
+        assert_eq!(diff(&mut cx), ["a.rs  ·  1 change since the last commit", "1 one = 1 one", "2 two | 2 TWO", "3 three | 3 ythree"]);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!has_diff(&mut cx));
+        cx.simulate_input("z");
+        assert_eq!(file_text(window, &mut cx), "one\nzTWO\nythree\n");
+        assert_eq!(tabs(window, &mut cx), ["[a.rs*]"]);
+        // The same command puts the comparison away again.
+        cx.dispatch_action(ShowFileChanges);
+        assert!(has_diff(&mut cx));
+        cx.dispatch_action(ShowFileChanges);
+        assert!(!has_diff(&mut cx));
+
+        // Discarding asks first; then the file is what the last commit
+        // has, on disk and in its tab, unsaved typing and all.
+        click("discard-0", &mut cx);
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(folder.read("a.rs"), "one\nTWO\nthree\n");
+        assert_eq!(tabs(window, &mut cx), ["[a.rs*]"]);
+        click("discard-0", &mut cx);
+        cx.simulate_prompt_answer("Discard Changes");
+        settled(&mut cx, "trunk  ·  1 changed file");
+        assert_eq!(panel(&mut cx)[2..], ["Discarded the changes to a.rs.", "[x] Added c.rs"]);
+        assert_eq!(folder.read("a.rs"), "one\ntwo\nthree\n");
+        assert_eq!(file_text(window, &mut cx), "one\ntwo\nthree\n");
+        assert_eq!(tabs(window, &mut cx), ["[a.rs]"]);
+        // A new file has nothing to go back to: it goes to the Trash.
+        assert!(trashed.lock().unwrap().is_empty());
+        click("discard-0", &mut cx);
+        cx.simulate_prompt_answer("Move to Trash");
+        settled(&mut cx, "trunk  ·  nothing to commit");
+        assert_eq!(panel(&mut cx)[2..], ["Moved c.rs to the Trash."]);
+        assert_eq!(*trashed.lock().unwrap(), [folder.path("c.rs")]);
+        assert!(!folder.path("c.rs").exists());
+
+        // A click on the branch offers the branches; the first row starts
+        // a new one.
+        let picking = |cx: &mut VisualTestContext| {
+            wait_until(cx, |cx| window.update(cx, |workspace, _, _| workspace.picker.is_some() && matches!(workspace.choosing, Some(Choosing::Branch(_)))).unwrap());
+        };
+        click("branch", &mut cx);
+        picking(&mut cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.simulate_input("feature");
+        cx.simulate_keystrokes("enter");
+        settled(&mut cx, "feature  ·  nothing to commit");
+        assert_eq!(panel(&mut cx)[2..], ["Started feature and switched to it."]);
+        cx.dispatch_action(SwitchBranch);
+        picking(&mut cx);
+        cx.simulate_input("trunk");
+        cx.simulate_keystrokes("enter");
+        settled(&mut cx, "trunk  ·  nothing to commit");
+        assert_eq!(panel(&mut cx)[2..], ["Now on trunk."]);
+
+        // Sending commits where there is nowhere to send them says so.
+        cx.dispatch_action(GitPush);
+        wait_until(&mut cx, |cx| panel(cx).get(2).is_some_and(|said| said.contains("no other side")));
+    }
+
+    #[gpui::test]
+    fn problems_are_listed_in_the_side_bar_and_gone_to(cx: &mut TestAppContext) {
+        use crate::editor::Severity;
+        let folder = TempProject::new(&[("src/main.rs", "fn main() {\n    wrong();\n}\n"), ("src/lib.rs", "use nothing;\n")]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(&mut cx, |workspace, window, cx| {
+                workspace.open_path(&folder.path("src/lib.rs"), window, cx);
+                workspace.language_servers.update(cx, |servers, cx| {
+                    servers.set_problems(&folder.path("src/main.rs"), &[(2, 5, Severity::Error, "cannot find function `wrong`")], cx);
+                    servers.set_problems(&folder.path("src/lib.rs"), &[(1, 5, Severity::Warning, "unused import")], cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let shown = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, _| workspace.side_bar == SideBar::Problems && workspace.side_bar_visible).unwrap();
+        let in_panel = |cx: &mut VisualTestContext| window.update(cx, |workspace, window, cx| workspace.problems_panel.focus_handle(cx).is_focused(window)).unwrap();
+        let listed = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, cx| workspace.problems_panel.read(cx).lines()).unwrap();
+
+        // Cmd-Shift-M shows them with the keyboard in the list; again, and
+        // the keyboard is back in the file.
+        cx.simulate_keystrokes("cmd-shift-m");
+        assert!(shown(&mut cx) && in_panel(&mut cx));
+        assert_eq!(
+            listed(&mut cx),
+            ["1 error, 1 warning in 2 files", "src/lib.rs  ⚠ 1", "  ⚠ 1: unused import", "src/main.rs  ✕ 1", "  ✕ 2: cannot find function `wrong`"]
+        );
+        cx.simulate_keystrokes("cmd-shift-m");
+        assert!(shown(&mut cx) && !in_panel(&mut cx));
+        cx.simulate_keystrokes("cmd-shift-m");
+
+        // The arrows walk the list and Enter goes to the problem, in a
+        // file that was not open as well.
+        cx.simulate_keystrokes("down down down enter");
+        cx.run_until_parked();
+        assert_eq!(tabs(window, &mut cx), ["lib.rs", "[main.rs]"]);
+        assert_eq!(selection(window, &mut cx), 16..16);
+        assert!(!in_panel(&mut cx));
+        cx.simulate_input("x");
+        assert_eq!(file_text(window, &mut cx), "fn main() {\n    xwrong();\n}\n");
+        // A click does the same.
+        let on_problem = cx.debug_bounds("problem-1").expect("the problems are not on show").center();
+        cx.simulate_click(on_problem, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(tabs(window, &mut cx), ["[lib.rs]", "main.rs*"]);
+        assert_eq!(selection(window, &mut cx), 4..4);
+
+        // The switch in the status bar puts the list away and brings it
+        // back, and Escape in the list gives the keyboard to the file.
+        let on_switch = cx.debug_bounds("toggle-problems").expect("no switch for the problems").center();
+        cx.simulate_click(on_switch, gpui::Modifiers::default());
+        assert!(!shown(&mut cx));
+        cx.simulate_click(on_switch, gpui::Modifiers::default());
+        assert!(shown(&mut cx) && in_panel(&mut cx));
+        cx.simulate_keystrokes("escape");
+        assert!(shown(&mut cx) && !in_panel(&mut cx));
+    }
+
+    #[gpui::test]
+    fn single_changes_of_a_file_are_ticked_and_committed(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let folder = TempProject::new(&[("a.rs", "one\ntwo\nthree\nfour\nfive\n"), ("b.rs", "b\n")]);
+        crate::git::testing::init_repo(&folder);
+        crate::git::testing::set_author(&folder);
+        folder.write("a.rs", "one\nTWO\nthree\nfour\nFIVE\n");
+        folder.write("b.rs", "B\n");
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let panel = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, cx| workspace.changes_panel.read(cx).lines(cx)).unwrap();
+        let settled = |cx: &mut VisualTestContext, heading: &str| {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if window.update(cx, |workspace, _, cx| !workspace.changes_panel.read(cx).is_busy()).unwrap() && panel(cx)[0] == heading {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the panel never said {heading:?}: {:?}", panel(cx));
+        };
+        let diff = |cx: &mut VisualTestContext| {
+            wait_until(cx, |cx| window.update(cx, |workspace, _, cx| workspace.diff.as_ref().is_some_and(|diff| diff.read(cx).is_ready())).unwrap());
+            window.update(cx, |workspace, _, cx| workspace.diff.as_ref().unwrap().read(cx).lines()).unwrap()
+        };
+        let click = |selector: &'static str, cx: &mut VisualTestContext| {
+            let at = cx.debug_bounds(selector).unwrap_or_else(|| panic!("nothing called {selector} is on show")).center();
+            cx.simulate_click(at, gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        let committed = |name: &str| {
+            let shown = std::process::Command::new("git").arg("-C").arg(&folder.root).args(["show", &format!("HEAD:{name}")]).output().unwrap();
+            String::from_utf8(shown.stdout).unwrap()
+        };
+
+        cx.simulate_keystrokes("ctrl-shift-g");
+        settled(&mut cx, "trunk  ·  2 changed files");
+        // Each stretch that differs has a tick of its own.
+        click("change-0", &mut cx);
+        assert_eq!(
+            diff(&mut cx),
+            ["a.rs  ·  2 changes since the last commit", "1 one = 1 one", "[x] 2 two | 2 TWO", "3 three = 3 three", "4 four = 4 four", "[x] 5 five | 5 FIVE"]
+        );
+        // One that is unticked stays out of the commit, and the file is
+        // then marked as going in part.
+        click("hunk-1", &mut cx);
+        assert_eq!(diff(&mut cx)[0], "a.rs  ·  2 changes since the last commit  ·  1 of them to commit");
+        assert_eq!(diff(&mut cx)[5], "[ ] 5 five | 5 FIVE");
+        assert_eq!(panel(&mut cx)[1..], ["Commit 2 of 2, 1 in part", "[-] Modified a.rs", "[x] Modified b.rs"]);
+        // Space does the same for the stretch the view is at. With none
+        // ticked the file is left out, as if unticked in the list.
+        cx.simulate_keystrokes("space");
+        assert_eq!(panel(&mut cx)[1..], ["Commit 1 of 2", "[ ] Modified a.rs", "[x] Modified b.rs"]);
+        cx.simulate_keystrokes("space");
+        assert_eq!(panel(&mut cx)[1..], ["Commit 2 of 2, 1 in part", "[-] Modified a.rs", "[x] Modified b.rs"]);
+        // The choice is kept while the comparison is put away.
+        cx.simulate_keystrokes("escape");
+        click("change-0", &mut cx);
+        assert_eq!(diff(&mut cx)[5], "[ ] 5 five | 5 FIVE");
+
+        // The commit takes the ticked stretch and the other file whole;
+        // what was left out is still a change, shown against the new commit.
+        cx.simulate_keystrokes("ctrl-shift-g");
+        cx.simulate_input("First change");
+        cx.simulate_keystrokes("enter");
+        settled(&mut cx, "trunk  ·  1 changed file");
+        let said = panel(&mut cx);
+        assert!(said[2].starts_with("Committed ") && said[2].ends_with(" First change."), "{said:?}");
+        assert_eq!(said[1], "Commit all");
+        assert_eq!(said[3..], ["[x] Modified a.rs"]);
+        assert_eq!(committed("a.rs"), "one\nTWO\nthree\nfour\nfive\n");
+        assert_eq!(committed("b.rs"), "B\n");
+        assert_eq!(folder.read("a.rs"), "one\nTWO\nthree\nfour\nFIVE\n");
+        wait_until(&mut cx, |cx| diff(cx).len() == 6 && diff(cx)[0] == "a.rs  ·  1 change since the last commit");
+        assert_eq!(diff(&mut cx)[1..], ["1 one = 1 one", "2 TWO = 2 TWO", "3 three = 3 three", "4 four = 4 four", "[x] 5 five | 5 FIVE"]);
+        // The keyboard stayed in the message.
+        cx.simulate_input("Rest");
+        cx.simulate_keystrokes("enter");
+        settled(&mut cx, "trunk  ·  nothing to commit");
+        assert_eq!(committed("a.rs"), "one\nTWO\nthree\nfour\nFIVE\n");
+
+        // A text that is not saved is compared, but a commit would not
+        // take it: there is nothing to tick.
+        window.update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("a.rs"), window, cx)).unwrap();
+        cx.simulate_input("x");
+        cx.dispatch_action(ShowFileChanges);
+        assert_eq!(diff(&mut cx)[..2], ["a.rs  ·  1 change since the last commit", "1 one | 1 xone"]);
+        // Space, which ticks and unticks, has nothing to act on either.
+        cx.simulate_keystrokes("space");
+        assert_eq!(panel(&mut cx)[1], "Commit all");
+    }
+
+    #[gpui::test]
+    fn a_turn_that_edits_three_files_is_half_accepted_from_the_keyboard(cx: &mut TestAppContext) {
+        use crate::ai::testing::{serve, test_client, text_response, tool_response};
+        use crate::tools;
+        cx.executor().allow_parking();
+        let folder = TempProject::new(&[("a.txt", "a1\na2\na3\na4\na5\n"), ("b.txt", "b1\nb2\n")]);
+        let edit = |id: &str, path: &str, old: &str, new: &str| tool_response(id, tools::EDIT_FILE, serde_json::json!({"path": path, "old_text": old, "new_text": new}));
+        let (url, server) = serve(vec![
+            edit("t1", "a.txt", "a2", "A2"),
+            edit("t2", "a.txt", "a5", "A5"),
+            edit("t3", "b.txt", "b1", "B1"),
+            tool_response("t4", tools::CREATE_FILE, serde_json::json!({"path": "c.txt", "content": "c\n"})),
+            text_response("Done."),
+        ]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let panel = window.update(&mut cx, |workspace, _, _| workspace.ai_panel.clone()).unwrap();
+        panel.update(&mut cx, |panel, cx| {
+            panel.connect_with(move || Some(test_client(url.clone())));
+            panel.ask("Change them", cx);
+        });
+        // The turn runs while the test drives the window, not before.
+        wait_until(&mut cx, |cx| panel.update(cx, |panel, cx| panel.changes_to_review(cx).is_some()));
+        assert_eq!(server.join().unwrap().len(), 5);
+        let tab_text = |name: &str, cx: &mut VisualTestContext| {
+            let path = folder.path(name);
+            window
+                .update(cx, |workspace, _, cx| {
+                    let project = workspace.project.read(cx);
+                    project.tab_for_path(&path, cx).map(|tab| project.tabs()[tab].read(cx).text())
+                })
+                .unwrap()
+        };
+        assert_eq!(tab_text("c.txt", &mut cx).as_deref(), Some("c\n"));
+        let diff = |cx: &mut VisualTestContext| {
+            wait_until(cx, |cx| window.update(cx, |workspace, _, cx| workspace.diff.as_ref().is_some_and(|diff| diff.read(cx).is_ready())).unwrap());
+            window.update(cx, |workspace, _, cx| workspace.diff.as_ref().unwrap().read(cx).lines()).unwrap()
+        };
+
+        // The files come one by one, each against what it was before.
+        cx.simulate_keystrokes("cmd-shift-r");
+        assert_eq!(
+            diff(&mut cx),
+            ["a.txt  ·  2 changes by the assistant  ·  file 1 of 3", "1 a1 = 1 a1", "2 a2 | 2 A2", "3 a3 = 3 a3", "4 a4 = 4 a4", "5 a5 | 5 A5"]
+        );
+        // Y keeps the change the view is at; the next is then the first left.
+        cx.simulate_keystrokes("y");
+        assert_eq!(diff(&mut cx)[..3], ["a.txt  ·  1 change by the assistant  ·  file 1 of 3", "1 a1 = 1 a1", "2 A2 = 2 A2"]);
+        // U undoes it, in the tab, and a file with nothing left gives way
+        // to the next.
+        cx.simulate_keystrokes("u");
+        assert_eq!(tab_text("a.txt", &mut cx).as_deref(), Some("a1\nA2\na3\na4\na5\n"));
+        assert_eq!(diff(&mut cx), ["b.txt  ·  1 change by the assistant  ·  file 2 of 3", "1 b1 | 1 B1", "2 b2 = 2 b2"]);
+        // ] passes a file by for now; the file the assistant made, undone,
+        // is closed, never having been saved.
+        cx.simulate_keystrokes("]");
+        assert_eq!(diff(&mut cx)[0], "c.txt  ·  1 change by the assistant  ·  file 3 of 3");
+        cx.simulate_keystrokes("shift-u");
+        assert_eq!(tab_text("c.txt", &mut cx), None);
+        // What was passed by comes round again; Shift-Y keeps all of it.
+        assert_eq!(diff(&mut cx)[0], "b.txt  ·  1 change by the assistant  ·  file 2 of 3");
+        cx.simulate_keystrokes("shift-y");
+        let left = window.update(&mut cx, |workspace, _, cx| workspace.diff.as_ref().map(|diff| diff.read(cx).lines())).unwrap();
+        assert_eq!(left, None);
+        assert_eq!(tab_text("b.txt", &mut cx).as_deref(), Some("B1\nb2\n"));
+        let said = panel.read_with(&cx, |panel, _| panel.last_notice());
+        assert_eq!(said.as_deref(), Some("Review done: 2 changes kept, 2 changes undone. Nothing is saved yet."));
+        // Nothing was written: it is all in the tabs, to be saved or not.
+        assert_eq!((folder.read("a.txt"), folder.read("b.txt")), ("a1\na2\na3\na4\na5\n".to_string(), "b1\nb2\n".to_string()));
+        assert!(!folder.path("c.txt").exists());
+        // What was kept is not shown again.
+        cx.simulate_keystrokes("cmd-shift-r");
+        let error = window.update(&mut cx, |workspace, _, _| workspace.error.clone()).unwrap();
+        assert_eq!(error.as_ref().map(|error| error.as_ref()), Some("Nothing the assistant changed is left to go through."));
+    }
+
+    #[gpui::test]
+    fn a_single_change_of_ones_own_is_reverted_from_the_comparison(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let folder = TempProject::new(&[("a.txt", "one\ntwo\nthree\nfour\nfive\n")]);
+        crate::git::testing::init_repo(&folder);
+        folder.write("a.txt", "one\nTWO\nthree\nfour\nFIVE\n");
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        window.update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("a.txt"), window, cx)).unwrap();
+        let diff = |cx: &mut VisualTestContext| {
+            wait_until(cx, |cx| window.update(cx, |workspace, _, cx| workspace.diff.as_ref().is_some_and(|diff| diff.read(cx).is_ready())).unwrap());
+            window.update(cx, |workspace, _, cx| workspace.diff.as_ref().unwrap().read(cx).lines()).unwrap()
+        };
+        cx.dispatch_action(ShowFileChanges);
+        assert_eq!(diff(&mut cx)[0], "a.txt  ·  2 changes since the last commit");
+        // The second change goes back to what the commit has, the first stays.
+        cx.simulate_keystrokes("n u");
+        assert_eq!(file_text(window, &mut cx), "one\nTWO\nthree\nfour\nfive\n");
+        assert_eq!(
+            diff(&mut cx),
+            ["a.txt  ·  1 change since the last commit", "1 one = 1 one", "2 two | 2 TWO", "3 three = 3 three", "4 four = 4 four", "5 five = 5 five"]
+        );
+        // It is in the tab, unsaved, and Cmd-Z there brings it back.
+        assert_eq!(folder.read("a.txt"), "one\nTWO\nthree\nfour\nFIVE\n");
+        cx.simulate_keystrokes("escape cmd-z");
+        assert_eq!(file_text(window, &mut cx), "one\nTWO\nthree\nfour\nFIVE\n");
+    }
+
+    #[gpui::test]
+    fn a_pull_that_conflicts_is_resolved_and_committed_without_leaving(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let folder = TempProject::new(&[("a.txt", "one\ntwo\n")]);
+        let elsewhere = TempProject::new(&[]);
+        crate::git::testing::init_repo(&folder);
+        crate::git::testing::set_author(&folder);
+        let git = |at: &Path, args: &[&str]| {
+            let done = std::process::Command::new("git").arg("-C").arg(at).args(args).output().unwrap();
+            assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+            String::from_utf8(done.stdout).unwrap()
+        };
+        // Whatever the machine's own settings, a pull here merges.
+        git(&folder.root, &["config", "pull.rebase", "false"]);
+        let (far, other) = (elsewhere.root.join("far.git"), elsewhere.root.join("other"));
+        git(&elsewhere.root, &["init", "-q", "--bare", "-b", "trunk", far.to_str().unwrap()]);
+        git(&folder.root, &["remote", "add", "origin", far.to_str().unwrap()]);
+        git(&folder.root, &["push", "-q", "-u", "origin", "trunk"]);
+        // Somebody else changes the same line, and so does the user.
+        git(&elsewhere.root, &["clone", "-q", far.to_str().unwrap(), other.to_str().unwrap()]);
+        std::fs::write(other.join("a.txt"), "one\ntheirs\n").unwrap();
+        git(&other, &["-c", "user.name=other", "-c", "user.email=other@example.com", "commit", "-q", "-am", "Theirs"]);
+        git(&other, &["push", "-q", "origin", "trunk"]);
+        folder.write("a.txt", "one\nours\n");
+        git(&folder.root, &["commit", "-q", "-am", "Ours"]);
+
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let panel = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, cx| workspace.changes_panel.read(cx).lines(cx)).unwrap();
+        let settled = |cx: &mut VisualTestContext, said: &dyn Fn(&[String]) -> bool| {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                let lines = panel(cx);
+                if window.update(cx, |workspace, _, cx| !workspace.changes_panel.read(cx).is_busy()).unwrap() && said(&lines) {
+                    return lines;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the panel never said what was waited for: {:?}", panel(cx));
+        };
+        let diff = |cx: &mut VisualTestContext| {
+            wait_until(cx, |cx| window.update(cx, |workspace, _, cx| workspace.diff.as_ref().is_some_and(|diff| diff.read(cx).is_ready())).unwrap());
+            window.update(cx, |workspace, _, cx| workspace.diff.as_ref().unwrap().read(cx).lines()).unwrap()
+        };
+
+        // Every few minutes the other side is asked what is new, unasked.
+        settled(&mut cx, &|lines| lines[0] == "trunk ↑1  ·  nothing to commit");
+        for _ in 0..5 {
+            cx.executor().advance_clock(std::time::Duration::from_secs(60));
+            cx.run_until_parked();
+        }
+        settled(&mut cx, &|lines| lines[0] == "trunk ↑1 ↓1  ·  nothing to commit");
+
+        // The pull stops at the conflict and says what to do.
+        cx.dispatch_action(GitPull);
+        let lines = settled(&mut cx, &|lines| lines[0].contains("merging"));
+        assert_eq!(lines[..2], ["trunk ↑1 ↓1  ·  merging, 1 file with conflicts  ·  1 changed file", "Commit merge"]);
+        assert!(lines[2].starts_with("The pull stopped at conflicts in 1 file."), "{lines:?}");
+        assert_eq!(lines[3], "[x] Conflicted a.txt");
+
+        // Committing with the conflict still there is refused.
+        cx.simulate_keystrokes("ctrl-shift-g");
+        cx.simulate_keystrokes("enter");
+        let lines = settled(&mut cx, &|lines| lines[2].contains("still has conflicts"));
+        assert!(lines[2].starts_with("a.txt still has conflicts"), "{lines:?}");
+
+        // In the file, the cursor goes to the conflict, and both sides are taken.
+        window.update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("a.txt"), window, cx)).unwrap();
+        let editor = window.update(&mut cx, |workspace, _, cx| workspace.active_editor(cx).unwrap()).unwrap();
+        assert_eq!(editor.update(&mut cx, |editor, _| editor.conflict_at_cursor()), None);
+        cx.dispatch_action(NextConflict);
+        assert_eq!(editor.update(&mut cx, |editor, _| editor.conflict_at_cursor()), Some((1, 1)));
+        cx.dispatch_action(TakeBoth);
+        assert_eq!(file_text(window, &mut cx), "one\nours\ntheirs\n");
+        cx.dispatch_action(NextConflict);
+        let error = window.update(&mut cx, |workspace, _, _| workspace.error.clone()).unwrap().map(|error| error.to_string());
+        assert_eq!(error.as_deref(), Some("This file has no conflicts left by a merge."));
+        cx.simulate_keystrokes("cmd-s");
+
+        // The commit ends the merge, with the message git had ready.
+        cx.simulate_keystrokes("ctrl-shift-g");
+        cx.simulate_keystrokes("enter");
+        let lines = settled(&mut cx, &|lines| lines[0] == "trunk ↑2  ·  nothing to commit");
+        assert!(lines[2].starts_with("Committed ") && lines[2].contains("Merge branch"), "{lines:?}");
+        assert_eq!(git(&folder.root, &["log", "-1", "--format=%P"]).split_whitespace().count(), 2);
+        assert_eq!(folder.read("a.txt"), "one\nours\ntheirs\n");
+
+        // The history shows the merge first, and what it did to the file.
+        cx.dispatch_action(ShowHistory);
+        wait_until(&mut cx, |cx| window.update(cx, |workspace, _, _| workspace.picker.is_some()).unwrap());
+        cx.simulate_keystrokes("enter");
+        let lines = diff(&mut cx);
+        assert!(lines[0].starts_with("a.txt  ·  1 change in ") && lines[0].contains("Merge branch"), "{lines:?}");
+        assert_eq!(lines[1..], ["1 one = 1 one", "2 ours = 2 ours", " | 3 theirs"]);
+        // It is to be read, not changed.
+        cx.simulate_keystrokes("u");
+        assert_eq!(file_text(window, &mut cx), "one\nours\ntheirs\n");
+        cx.simulate_keystrokes("escape");
+        // The history of one file lists only the commits that changed it.
+        cx.dispatch_action(ShowFileHistory);
+        wait_until(&mut cx, |cx| window.update(cx, |workspace, _, _| workspace.picker.is_some()).unwrap());
+        let offered = window.update(&mut cx, |workspace, _, _| match &workspace.choosing {
+            Some(Choosing::Commit(commits, Some(_))) => commits.iter().map(|commit| commit.subject.clone()).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        }).unwrap();
+        // Following a file through renames, git leaves the merge out.
+        let mut offered = offered;
+        offered.sort();
+        assert_eq!(offered, ["Ours", "Theirs", "first"]);
+        cx.simulate_keystrokes("escape");
+
+        // A change is put aside and brought back.
+        folder.write("a.txt", "one\nours\ntheirs\nmore\n");
+        cx.dispatch_action(StashChanges);
+        cx.simulate_input("half done");
+        cx.simulate_keystrokes("enter");
+        let lines = settled(&mut cx, &|lines| lines[2].starts_with("Put the changes aside"));
+        assert_eq!(lines[2], "Put the changes aside as \"half done\".");
+        assert_eq!(folder.read("a.txt"), "one\nours\ntheirs\n");
+        cx.dispatch_action(Unstash);
+        wait_until(&mut cx, |cx| window.update(cx, |workspace, _, _| workspace.picker.is_some()).unwrap());
+        cx.simulate_keystrokes("enter");
+        let lines = settled(&mut cx, &|lines| lines[2].starts_with("Brought back"));
+        assert!(lines[2].ends_with("half done\"."), "{lines:?}");
+        assert_eq!(folder.read("a.txt"), "one\nours\ntheirs\nmore\n");
+    }
+
+    #[gpui::test]
+    fn source_control_says_when_there_is_no_repository(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let folder = TempProject::new(&[("a.rs", "one\n")]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let error = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, _| workspace.error.clone()).unwrap().map(|error| error.to_string());
+        for ask in 0..4 {
+            window.update(&mut cx, |workspace, _, _| workspace.error = None).unwrap();
+            match ask {
+                0 => cx.dispatch_action(SwitchBranch),
+                1 => cx.dispatch_action(NewBranch),
+                2 => cx.dispatch_action(GitPull),
+                _ => cx.dispatch_action(GitPush),
+            }
+            cx.run_until_parked();
+            assert_eq!(error(&mut cx).as_deref(), Some("The open folder is not a git repository."));
+            assert!(window.update(&mut cx, |workspace, _, _| workspace.picker.is_none()).unwrap());
+        }
+        // A file that was never saved has nothing to be compared with.
+        cx.simulate_keystrokes("cmd-n");
+        cx.dispatch_action(ShowFileChanges);
+        assert_eq!(error(&mut cx).as_deref(), Some("Only a saved file has a last commit to be compared with."));
+        // Outside a repository the comparison says why it is empty.
+        window.update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("a.rs"), window, cx)).unwrap();
+        cx.dispatch_action(ShowFileChanges);
+        wait_until(&mut cx, |cx| window.update(cx, |workspace, _, cx| workspace.diff.as_ref().is_some_and(|diff| diff.read(cx).is_ready())).unwrap());
+        let lines = window.update(&mut cx, |workspace, _, cx| workspace.diff.as_ref().unwrap().read(cx).lines()).unwrap();
+        assert!(lines[0].starts_with("a.rs  ·  ") && !lines[0].contains("change"), "{lines:?}");
+    }
+
+    #[gpui::test]
     fn the_terminal_opens_under_the_editor_and_takes_the_keyboard(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         cx.update(crate::terminal::bind_keys);
@@ -2742,6 +6246,465 @@ mod tests {
         assert!(recent_label(Path::new("/tmp/projects/app")).starts_with("app  —  /tmp/projects"));
     }
 
+    /// Not a test: times what geckon itself adds between the end of the
+    /// pause in typing and a suggestion on show, with a model that answers
+    /// at once from this machine. A real model's time comes on top. Run it
+    /// with `cargo test --release -- --ignored measure_suggestion --nocapture`.
+    #[gpui::test]
+    #[ignore]
+    fn measure_suggestion_overhead(cx: &mut TestAppContext) {
+        use crate::ai::testing::{serve, test_client, text_response};
+        use std::time::{Duration, Instant};
+        const RUNS: usize = 30;
+        cx.executor().allow_parking();
+        let folder = TempProject::new(&[("a.rs", &format!("fn main() {{\n    let total = 1;\n    \n}}\n{}", include_str!("editor.rs")))]);
+        let (url, _server) = serve((0..RUNS).map(|_| text_response("println!(\"{total}\");")).collect());
+        let window = open(&folder.path("a.rs"), cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let editor = window
+            .update(&mut cx, |workspace, _, cx| {
+                workspace
+                    ._ai_completions
+                    .update(cx, |completions, _| completions.enable_with(move || Some(test_client(url.clone()))));
+                workspace.active_editor(cx).unwrap()
+            })
+            .unwrap();
+        editor.update(&mut cx, |editor, cx| editor.go_to(3, 5, cx));
+        let mut times = Vec::new();
+        for run in 0..RUNS {
+            cx.simulate_input(if run % 2 == 0 { "p" } else { "r" });
+            // The pause itself passes on the test's clock, at once.
+            cx.executor().advance_clock(Duration::from_millis(351));
+            let start = Instant::now();
+            loop {
+                cx.run_until_parked();
+                if editor.read_with(&cx, |editor, _| editor.suggestion_text()).is_some() {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "no suggestion came");
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            times.push(start.elapsed());
+            cx.simulate_keystrokes("escape");
+        }
+        times.sort();
+        println!(
+            "\nfrom the end of the pause to a suggestion on show, a model on this machine: median {:.1} ms, slowest {:.1} ms, of {RUNS}; the pause is {} ms",
+            times[RUNS / 2].as_secs_f64() * 1000.,
+            times[RUNS - 1].as_secs_f64() * 1000.,
+            350
+        );
+    }
+
+    /// Not a test: times how long the window takes to lay out and paint a
+    /// frame, with a long file open and a folder of some size at the side.
+    /// Nothing is put on a screen, so it runs anywhere. Run it with
+    /// `cargo test --release -- --ignored frame_times --nocapture`.
+    #[gpui::test]
+    #[ignore]
+    fn frame_times(cx: &mut TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        let long_file = include_str!("workspace.rs").repeat(8);
+        let mut files: Vec<(String, &str)> = (0..400)
+            .map(|file| (format!("part_{:02}/file_{file}.rs", file / 20), "fn main() {}\n"))
+            .collect();
+        files.push(("long.rs".into(), &long_file));
+        let files: Vec<(&str, &str)> = files.iter().map(|(name, text)| (name.as_str(), *text)).collect();
+        let folder = TempProject::new(&files);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(900.)));
+        window
+            .update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("long.rs"), window, cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        // One frame, drawn whether or not anything changed.
+        fn frame(cx: &mut VisualTestContext) -> Duration {
+            cx.update(|window, cx| {
+                window.refresh();
+                let started = Instant::now();
+                window.draw(cx).clear();
+                started.elapsed()
+            })
+        }
+        fn report(name: &str, mut input: Vec<Duration>, mut frames: Vec<Duration>) {
+            let micros = |times: &mut Vec<Duration>, part: f64| {
+                times.sort();
+                times[((times.len() - 1) as f64 * part) as usize].as_micros()
+            };
+            println!(
+                "{name:28} the whole window drawn anew: median {:>5} us, 95% {:>5} us, slowest {:>6} us | \
+                 the step, with the frame it brings: median {:>5} us",
+                micros(&mut frames, 0.5),
+                micros(&mut frames, 0.95),
+                micros(&mut frames, 1.0),
+                micros(&mut input, 0.5),
+            );
+        }
+        // GECKON_FRAMES asks for more frames of each kind, and GECKON_ONLY for
+        // one kind alone, which is what a profiler wants.
+        let frames_wanted = std::env::var("GECKON_FRAMES").ok().and_then(|frames| frames.parse().ok());
+        let frames_wanted: usize = frames_wanted.unwrap_or(400);
+        let only = std::env::var("GECKON_ONLY").ok();
+        let middle = point(px(800.), px(450.));
+        let run = |name: &str, cx: &mut VisualTestContext, act: &mut dyn FnMut(usize, &mut VisualTestContext)| {
+            if only.as_deref().is_some_and(|only| only != name) {
+                return;
+            }
+            for step in 0..20 {
+                act(step, cx);
+                frame(cx);
+            }
+            let (mut input, mut frames) = (Vec::new(), Vec::new());
+            for step in 0..frames_wanted {
+                let started = Instant::now();
+                act(step, cx);
+                input.push(started.elapsed());
+                frames.push(frame(cx));
+            }
+            report(name, input, frames);
+        };
+
+        run("nothing changes", &mut cx, &mut |_, _| {});
+        run("pointer over the text", &mut cx, &mut |step, cx| {
+            cx.simulate_mouse_move(point(px(600. + (step % 200) as f32), px(450.)), None, gpui::Modifiers::default());
+        });
+        run("pointer over the files", &mut cx, &mut |step, cx| {
+            cx.simulate_mouse_move(point(px(90.), px(70. + (step % 300) as f32 * 2.)), None, gpui::Modifiers::default());
+        });
+        run("scrolling", &mut cx, &mut |_, cx| {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: middle,
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-24.))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+        });
+        run("typing", &mut cx, &mut |step, cx| {
+            if step % 40 == 39 {
+                cx.simulate_keystrokes("enter");
+            } else {
+                cx.simulate_input("e");
+            }
+        });
+        // One part of the window asks to be drawn again, as the assistant's
+        // panel does for every piece of an answer; the time is that of the
+        // frame this brings about, in which the other parts are kept.
+        let (editor, panel) = window
+            .update(&mut cx, |workspace, _, cx| (workspace.active_editor(cx).unwrap(), workspace.ai_panel.clone()))
+            .unwrap();
+        run("the text alone changes", &mut cx, &mut |_, cx| {
+            editor.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        });
+        run("the assistant alone changes", &mut cx, &mut |_, cx| {
+            panel.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        });
+    }
+
+    #[gpui::test]
+    fn a_program_is_debugged_from_the_window(cx: &mut TestAppContext) {
+        use crate::debugger::testing::{launch, play};
+        use serde_json::json;
+
+        let folder = TempProject::new(&[("main.rs", "fn main() {\n    let total = 5;\n    println!(\"{total}\");\n}\n"), ("other.rs", "")]);
+        let state = TempProject::new(&[]);
+        let session_file = state.path("session.json");
+        let main = folder.path("main.rs");
+        cx.update(|cx| {
+            crate::editor::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let start = |cx: &mut TestAppContext| {
+            let (path, session_file) = (folder.root.clone(), Some(session_file.clone()));
+            let window = cx.add_window(|window, cx| Workspace::with_session(Some(path), session_file, window, cx));
+            cx.run_until_parked();
+            window
+        };
+        let window = start(cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.executor().allow_parking();
+        let source = main.clone();
+        let debugger = window
+            .update(&mut cx, |workspace, window, cx| {
+                workspace.open_path(&main, window, cx);
+                workspace.debugger.update(cx, |debugger, _| {
+                    play(debugger, vec![launch("Debug app", &folder.root)], move |mut adapter| {
+                        let asked = adapter.begin(1);
+                        assert_eq!(asked[0]["breakpoints"], json!([{"line": 2}]));
+                        let mut line = 2;
+                        loop {
+                            adapter.event("stopped", json!({"reason": if line == 2 { "breakpoint" } else { "step" }, "threadId": 1}));
+                            let threads = adapter.expect("threads");
+                            adapter.reply(&threads, json!({"threads": [{"id": 1, "name": "main"}]}));
+                            let stack = adapter.expect("stackTrace");
+                            adapter.reply(&stack, json!({"stackFrames": [{"id": line, "name": "app::main", "source": {"path": source}, "line": line}]}));
+                            let scopes = adapter.expect("scopes");
+                            adapter.reply(&scopes, json!({"scopes": [{"name": "Locals", "variablesReference": 10 + line}]}));
+                            let locals = adapter.expect("variables");
+                            adapter.reply(&locals, json!({"variables": [{"name": "total", "value": "5", "type": "i32", "variablesReference": 0}]}));
+                            // Each step is to the next line, until the session is ended.
+                            loop {
+                                let message = adapter.0.receive();
+                                match message["command"].as_str() {
+                                    Some("next") => break,
+                                    Some("disconnect") => return adapter.reply(&message, json!({})),
+                                    _ => {}
+                                }
+                            }
+                            line += 1;
+                        }
+                    });
+                });
+                workspace.debugger.clone()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let editor = window.update(&mut cx, |workspace, _, cx| workspace.active_editor(cx).unwrap()).unwrap();
+
+        // F9 sets a breakpoint on the line of the cursor, and it is written
+        // down for the next launch.
+        editor.update(&mut cx, |editor, cx| editor.go_to(2, 5, cx));
+        cx.simulate_keystrokes("f9");
+        cx.run_until_parked();
+        assert_eq!(editor.read_with(&cx, |editor, _| editor.breakpoint_lines()), [1]);
+        assert_eq!(Session::load(&session_file).unwrap().breakpoints, [(main.clone(), vec![1])]);
+
+        // F5 starts the program; when it stops, the debugger is on show
+        // beside its file, and the keyboard is still in the code.
+        window.update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("other.rs"), window, cx)).unwrap();
+        cx.simulate_keystrokes("f5");
+        let stopped_with_variables = |cx: &mut VisualTestContext, line: usize| {
+            wait_until(cx, |cx| {
+                debugger.read_with(cx, |debugger, _| {
+                    debugger.state() == crate::debugger::State::Stopped
+                        && debugger.frames().first().is_some_and(|frame| frame.line == line)
+                        && debugger.variable_rows().len() == 2
+                })
+            });
+        };
+        stopped_with_variables(&mut cx, 2);
+        let shown = window
+            .update(&mut cx, |workspace, _, cx| {
+                assert!(workspace.side_bar == SideBar::Debug && workspace.side_bar_visible);
+                workspace.debug_panel.read(cx).lines(cx)
+            })
+            .unwrap();
+        assert_eq!(shown, [
+            "Debug app  ·  stopped",
+            "Continue | Step over | Step in | Step out | Restart | Stop",
+            "Stopped at a breakpoint.",
+            "frame app::main  main.rs:2",
+            "▾ Locals",
+            "    total = 5",
+            "[x] Stop on panics and errors",
+            "breakpoint main.rs:2",
+        ]);
+        assert_eq!(tabs(window, &mut cx), ["[main.rs]", "other.rs"]);
+        let editor = window.update(&mut cx, |workspace, _, cx| workspace.active_editor(cx).unwrap()).unwrap();
+        assert_eq!(editor.read_with(&cx, |editor, _| editor.stopped_line()), Some(1));
+        assert!(window.update(&mut cx, |_, window, cx| editor.focus_handle(cx).is_focused(window)).unwrap());
+
+        // A step by the link in the panel, and one by its key.
+        let step_over = cx.debug_bounds("debug-step-over").expect("no link to step with");
+        cx.simulate_click(step_over.center(), gpui::Modifiers::default());
+        stopped_with_variables(&mut cx, 3);
+        assert_eq!(editor.read_with(&cx, |editor, _| editor.stopped_line()), Some(2));
+        cx.simulate_keystrokes("f10");
+        stopped_with_variables(&mut cx, 4);
+
+        // Shift-F5 ends it.
+        cx.simulate_keystrokes("shift-f5");
+        wait_until(&mut cx, |cx| debugger.read_with(cx, |debugger, _| debugger.state() == crate::debugger::State::Idle));
+        let shown = window.update(&mut cx, |workspace, _, cx| workspace.debug_panel.read(cx).lines(cx)).unwrap();
+        assert_eq!(shown, ["Debug app  ·  not running", "Start | Configure…", "Debugging was stopped.", "[x] Stop on panics and errors", "breakpoint main.rs:2"]);
+        assert_eq!(editor.read_with(&cx, |editor, _| editor.stopped_line()), None);
+
+        // Shift-F9 asks what must be true for the breakpoint on the line of
+        // the cursor to stop the program, and that is written down too.
+        editor.update(&mut cx, |editor, cx| editor.go_to(2, 5, cx));
+        cx.simulate_keystrokes("shift-f9");
+        cx.simulate_input("total > 3");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let when = Terms { condition: Some("total > 3".to_string()), hits: None };
+        assert_eq!(editor.read_with(&cx, |editor, _| editor.breakpoint_terms()), [(1, when.clone())]);
+        assert_eq!(Session::load(&session_file).unwrap().conditions, [(main.clone(), 1, when.clone())]);
+        // The terms in the panel can be clicked to change them: emptied,
+        // they are none.
+        let terms = cx.debug_bounds("debug-breakpoint-terms-0").expect("the terms are not shown");
+        cx.simulate_click(terms.center(), gpui::Modifiers::default());
+        cx.simulate_keystrokes("cmd-a backspace enter");
+        cx.run_until_parked();
+        assert!(editor.read_with(&cx, |editor, _| editor.breakpoint_terms().is_empty()));
+        assert_eq!(editor.read_with(&cx, |editor, _| editor.breakpoint_lines()), [1]);
+        // How often the line must have been reached is asked by a command,
+        // and for a line without a breakpoint puts one there.
+        editor.update(&mut cx, |editor, cx| editor.go_to(3, 1, cx));
+        cx.dispatch_action(EditBreakpointHits);
+        cx.simulate_input("5");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let often = Terms { condition: None, hits: Some("5".to_string()) };
+        assert_eq!(editor.read_with(&cx, |editor, _| (editor.breakpoint_lines(), editor.breakpoint_terms())), (vec![1, 2], vec![(2, often.clone())]));
+        // Whether a program that panics is stopped is a click in the panel.
+        let errors = cx.debug_bounds("debug-stop-on-errors").expect("no switch for errors");
+        cx.simulate_click(errors.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let shown = window.update(&mut cx, |workspace, _, cx| workspace.debug_panel.read(cx).lines(cx)).unwrap();
+        assert_eq!(shown[3..], ["[ ] Stop on panics and errors", "breakpoint main.rs:2", "breakpoint main.rs:3 hit 5"]);
+        assert!(Session::load(&session_file).unwrap().pass_errors);
+
+        // The file of configurations is made with an example in it.
+        cx.dispatch_action(OpenDebugConfigurations);
+        cx.run_until_parked();
+        let written = std::fs::read_to_string(folder.path(".geckon/debug.json")).unwrap();
+        assert_eq!(written, crate::debugger::TEMPLATE);
+        assert!(tabs(window, &mut cx).contains(&"[debug.json]".to_string()));
+
+        // The next launch has the breakpoint where it was.
+        let again = cx.update(|_, cx| {
+            let (path, session_file) = (folder.root.clone(), Some(session_file.clone()));
+            cx.open_window(Default::default(), |window, cx| cx.new(|cx| Workspace::with_session(Some(path), session_file, window, cx))).unwrap()
+        });
+        cx.run_until_parked();
+        again.update(&mut cx, |workspace, window, cx| workspace.open_path(&main, window, cx)).unwrap();
+        cx.run_until_parked();
+        let (lines, terms, stops) = again
+            .update(&mut cx, |workspace, _, cx| {
+                let editor = workspace.active_editor(cx).unwrap();
+                let editor = editor.read(cx);
+                (editor.breakpoint_lines(), editor.breakpoint_terms(), workspace.debugger.read(cx).stops_on_errors())
+            })
+            .unwrap();
+        assert_eq!((lines, terms, stops), (vec![1, 2], vec![(2, often)], false));
+    }
+
+    #[gpui::test]
+    fn the_signature_of_a_call_is_shown_above_the_cursor(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.txt", "one\ntwo\nadd(1, )\n")]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        window.update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("a.txt"), window, cx)).unwrap();
+        cx.run_until_parked();
+        let editor = window.update(&mut cx, |workspace, _, cx| workspace.active_editor(cx).unwrap()).unwrap();
+        editor.update(&mut cx, |editor, cx| {
+            editor.go_to(3, 8, cx);
+            let cursor = editor.cursor();
+            let signature = crate::editor::Signature { label: "fn add(left: i32, right: i32)".into(), parameter: Some(18..28) };
+            editor.set_signature(cursor, Some(signature), cx);
+            // An answer for where the cursor no longer is changes nothing.
+            editor.set_signature(cursor + 1, None, cx);
+        });
+        cx.run_until_parked();
+        let popup = cx.debug_bounds("signature").expect("the signature is not on show");
+        let origin = editor.read_with(&cx, |editor, _| editor.signature_view().unwrap().0);
+        let near = |one: Pixels, other: Pixels| (one - other).abs() < px(1.);
+        assert!(near(popup.left(), origin.x) && near(popup.bottom(), origin.y) && popup.top() > px(0.), "{popup:?} over {origin:?}");
+        // Escape takes it away.
+        cx.simulate_keystrokes("escape");
+        assert!(editor.read_with(&cx, |editor, _| editor.signature_view().is_none()));
+    }
+
+    #[gpui::test]
+    fn tabs_are_reached_by_number_and_closed_in_bulk(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a", ""), ("b", ""), ("c", ""), ("d", "")]);
+        let state = TempProject::new(&[]);
+        cx.update(|cx| cx.set_global(SettingsFile(state.path("settings.json"))));
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(&mut cx, |workspace, window, cx| {
+                for name in ["a", "b", "c", "d"] {
+                    workspace.open_path(&folder.path(name), window, cx);
+                }
+            })
+            .unwrap();
+        cx.simulate_keystrokes("cmd-2");
+        assert_eq!(tabs(window, &mut cx), ["a", "[b]", "c", "d"]);
+        cx.simulate_keystrokes("cmd-9");
+        assert_eq!(tabs(window, &mut cx), ["a", "b", "c", "[d]"]);
+        // A number past the end is the last tab too.
+        cx.simulate_keystrokes("cmd-1 cmd-8");
+        assert_eq!(tabs(window, &mut cx), ["a", "b", "c", "[d]"]);
+
+        // Closing the others keeps the chosen tab, and any with unsaved work.
+        cx.simulate_keystrokes("cmd-1");
+        cx.simulate_input("x");
+        window
+            .update(&mut cx, |workspace, window, cx| {
+                let keep = workspace.project.read(cx).tabs()[2].clone();
+                workspace.close_tabs_except(Some(&keep), window, cx);
+            })
+            .unwrap();
+        assert_eq!(tabs(window, &mut cx), ["a*", "[c]"]);
+        window
+            .update(&mut cx, |workspace, window, cx| workspace.close_tabs_except(None, window, cx))
+            .unwrap();
+        assert_eq!(tabs(window, &mut cx), ["[a*]"]);
+
+        // The text size steps up and down, is kept in the settings, and
+        // goes back to the usual one on request.
+        let size = |cx: &mut VisualTestContext| cx.update(|_, cx| Settings::get(cx).font_size);
+        let usual = Settings::default().font_size;
+        cx.simulate_keystrokes("cmd-= cmd-=");
+        assert_eq!(size(&mut cx), usual + 2.);
+        assert_eq!(Settings::load(&state.path("settings.json")).0.font_size, usual + 2.);
+        cx.simulate_keystrokes("cmd--");
+        assert_eq!(size(&mut cx), usual + 1.);
+        cx.simulate_keystrokes("cmd-0");
+        assert_eq!(size(&mut cx), usual);
+
+        // The theme goes round dark, light and the system's, is kept in the
+        // settings, and gives the colours from the next frame on.
+        use crate::theme::{self, Choice, Role, Theme};
+        let switch = |cx: &mut VisualTestContext| {
+            cx.dispatch_action(SwitchTheme);
+            cx.run_until_parked();
+            (cx.update(|_, cx| Settings::get(cx).theme), theme::current())
+        };
+        assert_eq!((theme::current(), theme::rgb(Role::Background)), (Theme::Dark, gpui::rgb(0x1e1f22)));
+        assert_eq!(switch(&mut cx), (Choice::Light, Theme::Light));
+        assert_eq!(theme::rgb(Role::Background), gpui::rgb(0xfafafa));
+        assert_eq!(Settings::load(&state.path("settings.json")).0.theme, Choice::Light);
+        assert_eq!(switch(&mut cx).0, Choice::Auto);
+        assert_eq!(switch(&mut cx), (Choice::Dark, Theme::Dark));
+        // Wrapping long lines is switched the same way.
+        cx.simulate_keystrokes("alt-z");
+        assert!(cx.update(|_, cx| Settings::get(cx).soft_wrap));
+        assert!(Settings::load(&state.path("settings.json")).0.soft_wrap);
+        cx.simulate_keystrokes("alt-z");
+        assert!(!cx.update(|_, cx| Settings::get(cx).soft_wrap));
+        // And so are the hints of the language servers, which are on to begin with.
+        cx.dispatch_action(ToggleInlayHints);
+        assert!(!cx.update(|_, cx| Settings::get(cx).inlay_hints));
+        assert!(!Settings::load(&state.path("settings.json")).0.inlay_hints);
+        cx.dispatch_action(ToggleInlayHints);
+        assert!(cx.update(|_, cx| Settings::get(cx).inlay_hints));
+
+        // The file of MCP servers is kept beside the settings. It starts as
+        // an example that is switched off, and is read again when saved.
+        let mcp_lines = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            window.update(cx, |workspace, _, cx| workspace.ai_panel.read(cx).mcp_lines()).unwrap()
+        };
+        assert_eq!(mcp_lines(&mut cx), [] as [&str; 0]);
+        cx.dispatch_action(OpenMcpServers);
+        assert_eq!(std::fs::read_to_string(state.path("mcp.json")).unwrap(), crate::mcp::TEMPLATE);
+        assert_eq!(tabs(window, &mut cx).last().unwrap(), "[mcp.json]");
+        let editor = window.update(&mut cx, |workspace, _, cx| workspace.active_editor(cx).unwrap()).unwrap();
+        assert_eq!(editor.read_with(&cx, |editor, _| editor.text()), crate::mcp::TEMPLATE);
+        editor.update(&mut cx, |editor, cx| {
+            let all = 0..editor.text().len();
+            editor.replace(all, r#"{"mcpServers": {"notes": {"url": "https://example.com"}, "off": {"command": "x", "disabled": true}}}"#, cx);
+        });
+        cx.simulate_keystrokes("cmd-s");
+        assert_eq!(mcp_lines(&mut cx), ["notes: servers reached at an address are not supported, only those started by a command"]);
+    }
+
     #[gpui::test]
     fn closing_a_changed_tab_asks_first(cx: &mut TestAppContext) {
         let folder = TempProject::new(&[("a.rs", "one")]);
@@ -2760,7 +6723,7 @@ mod tests {
         cx.simulate_prompt_answer("Save");
         cx.run_until_parked();
         assert_eq!(tabs(window, &mut cx), Vec::<String>::new());
-        assert_eq!(folder.read("a.rs"), "xone");
+        assert_eq!(folder.read("a.rs"), "xone\n");
     }
 
     #[gpui::test]
@@ -2780,6 +6743,305 @@ mod tests {
         assert_eq!(tabs(window, &mut cx), ["[a.rs*]", "b.rs*"]);
         cx.simulate_keystrokes("cmd-alt-s");
         assert_eq!(tabs(window, &mut cx), ["[a.rs]", "b.rs"]);
-        assert_eq!((folder.read("a.rs"), folder.read("b.rs")), ("2a".into(), "1b".into()));
+        assert_eq!((folder.read("a.rs"), folder.read("b.rs")), ("2a\n".into(), "1b\n".into()));
+    }
+
+    #[gpui::test]
+    fn saving_tidies_a_file_unless_the_settings_say_not_to(cx: &mut TestAppContext) {
+        let untidy = "fn a() {  \n    1  \n}\n\n\n";
+        let folder = TempProject::new(&[("a.rs", untidy), ("notes.md", "one  \ntwo"), ("b.rs", "b  ")]);
+        let window = open(&folder.root, cx);
+        let show = |name: &str, cx: &mut VisualTestContext| {
+            window
+                .update(cx, |workspace, window, cx| workspace.open_path(&folder.path(name), window, cx))
+                .unwrap();
+        };
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        // Blanks at line ends and the empty lines at the end go, and what
+        // was selected still is.
+        show("a.rs", &mut cx);
+        window
+            .update(&mut cx, |workspace, _, cx| {
+                workspace.active_editor(cx).unwrap().update(cx, |editor, cx| editor.select_range(15..16, cx));
+            })
+            .unwrap();
+        cx.simulate_keystrokes("cmd-s");
+        assert_eq!(folder.read("a.rs"), "fn a() {\n    1\n}\n");
+        assert_eq!(file_text(window, &mut cx), "fn a() {\n    1\n}\n");
+        assert_eq!(selection(window, &mut cx), 13..14);
+        assert_eq!(tabs(window, &mut cx), ["[a.rs]"]);
+        // It is one step to take back.
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(file_text(window, &mut cx), untidy);
+        assert_eq!(tabs(window, &mut cx), ["[a.rs*]"]);
+
+        // Markdown breaks a line with two blanks, so there they stay.
+        show("notes.md", &mut cx);
+        cx.simulate_keystrokes("cmd-s");
+        assert_eq!(folder.read("notes.md"), "one  \ntwo\n");
+
+        cx.update(|_, cx| cx.set_global(Settings { tidy_on_save: false, ..Settings::default() }));
+        show("b.rs", &mut cx);
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("cmd-s");
+        assert_eq!(folder.read("b.rs"), "xb  ");
+    }
+
+    /// Lets the time between two looks at the unsaved text and the disk pass.
+    fn a_moment_passes(cx: &mut TestAppContext) {
+        cx.executor().advance_clock(HOUSEKEEPING);
+        cx.run_until_parked();
+    }
+
+    fn error_of(window: WindowHandle<Workspace>, cx: &mut TestAppContext) -> Option<String> {
+        window.update(cx, |workspace, _, _| workspace.error.clone()).unwrap().map(|error| error.to_string())
+    }
+
+    #[gpui::test]
+    fn unsaved_text_comes_back_after_a_run_that_was_killed(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.rs", "fn a() {}\n"), ("b.rs", "fn b() {}\n"), ("gone.rs", "")]);
+        let state = TempProject::new(&[]);
+        let session_file = state.path("session.json");
+        let launch = |path: Option<PathBuf>, cx: &mut TestAppContext| {
+            cx.update(crate::keys::bind_usual);
+            let session_file = Some(session_file.clone());
+            let window = cx.add_window(|window, cx| Workspace::with_session(path, session_file, window, cx));
+            cx.run_until_parked();
+            window
+        };
+        let records = || std::fs::read_dir(state.path("unsaved")).map(|records| records.count()).unwrap_or(0);
+
+        let first = launch(Some(folder.root.clone()), cx);
+        {
+            let mut cx = VisualTestContext::from_window(first.into(), cx);
+            for name in ["b.rs", "gone.rs", "a.rs"] {
+                first.update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path(name), window, cx)).unwrap();
+                cx.simulate_input("// kept\n");
+            }
+            // What is saved has no need of a record.
+            first.update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("b.rs"), window, cx)).unwrap();
+            cx.simulate_keystrokes("cmd-s");
+            cx.simulate_keystrokes("cmd-n");
+            cx.simulate_input("notes with \"quotes\"");
+            assert_eq!(tabs(first, &mut cx), ["b.rs", "gone.rs*", "a.rs*", "[untitled*]"]);
+            // A save looks after the other tabs while it is at it; what is
+            // typed is otherwise written down a moment later, not at the
+            // keystroke.
+            assert_eq!(records(), 2);
+            a_moment_passes(&mut cx);
+            assert_eq!(records(), 3);
+            // A record follows its text.
+            cx.simulate_input("!");
+            a_moment_passes(&mut cx);
+            assert_eq!(records(), 3);
+            // A file may have gone by the time its text is brought back.
+            std::fs::remove_file(folder.path("gone.rs")).unwrap();
+            // The run ends without a question asked or an answer given.
+            first.update(&mut cx, |_, window, _| window.remove_window()).unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(folder.read("a.rs"), "fn a() {}\n");
+
+        // The next run has the text again, each in its tab, still unsaved.
+        let second = launch(None, cx);
+        {
+            let mut cx = VisualTestContext::from_window(second.into(), cx);
+            assert_eq!(tabs(second, &mut cx), ["b.rs", "a.rs*", "gone.rs*", "[untitled*]"]);
+            assert_eq!(file_text(second, &mut cx), "notes with \"quotes\"!");
+            assert_eq!(error_of(second, &mut cx).unwrap(), "geckon did not close as it should have last time. The unsaved text of 3 tabs has been brought back.");
+            second.update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("a.rs"), window, cx)).unwrap();
+            assert_eq!(file_text(second, &mut cx), "// kept\nfn a() {}\n");
+            // It is kept aside by this run from the start, in place of the
+            // records it was found in.
+            assert_eq!(records(), 3);
+            // Undoing what was brought back gives the file as it is on disk.
+            cx.simulate_keystrokes("cmd-z");
+            assert_eq!(file_text(second, &mut cx), "fn a() {}\n");
+            assert_eq!(tabs(second, &mut cx), ["b.rs", "[a.rs]", "gone.rs*", "untitled*"]);
+            cx.simulate_keystrokes("cmd-shift-z");
+            // Saved text and text given up leave no record.
+            cx.simulate_keystrokes("cmd-s");
+            assert_eq!(folder.read("a.rs"), "// kept\nfn a() {}\n");
+            assert_eq!(records(), 2);
+            second.update(&mut cx, |workspace, _, cx| workspace.project.update(cx, |project, cx| project.activate(3, cx))).unwrap();
+            cx.simulate_keystrokes("cmd-w");
+            cx.simulate_prompt_answer("Discard");
+            cx.run_until_parked();
+            assert_eq!(tabs(second, &mut cx), ["b.rs", "a.rs", "[gone.rs*]"]);
+            a_moment_passes(&mut cx);
+            assert_eq!(records(), 1);
+            // Giving up everything that is unsaved gives up its records.
+            second.update(&mut cx, |workspace, window, cx| workspace.confirm_discard_all(window, cx, |_, window, _| window.remove_window())).unwrap();
+            cx.simulate_prompt_answer("Discard");
+            cx.run_until_parked();
+            assert_eq!(records(), 0);
+        }
+
+        // A run that ended as it should have leaves nothing to bring back.
+        let third = launch(None, cx);
+        assert_eq!(tabs(third, cx), ["b.rs", "[a.rs]"]);
+        assert_eq!(error_of(third, cx), None);
+    }
+
+    #[gpui::test]
+    fn files_changed_on_disk_are_read_again_and_unsaved_ones_ask(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.rs", "fn a() {}\n"), ("b.rs", "fn b() {}\n"), ("sub/c.rs", "")]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let revision = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, cx| workspace.project.read(cx).revision()).unwrap();
+        let files = |cx: &mut VisualTestContext| {
+            let files = window.update(cx, |workspace, _, cx| workspace.project.read(cx).files()).unwrap();
+            files.iter().map(|file| file.display().to_string()).collect::<Vec<String>>()
+        };
+        for name in ["b.rs", "a.rs"] {
+            window.update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path(name), window, cx)).unwrap();
+        }
+        window.update(&mut cx, |_, window, _| window.activate_window()).unwrap();
+        cx.run_until_parked();
+        a_moment_passes(&mut cx);
+
+        // With nothing changed, looking at the disk changes nothing.
+        let before = revision(&mut cx);
+        a_moment_passes(&mut cx);
+        a_moment_passes(&mut cx);
+        assert_eq!(revision(&mut cx), before);
+
+        // A file written to by something else is read again within a moment.
+        folder.write("a.rs", "fn changed() {}\n");
+        a_moment_passes(&mut cx);
+        assert_eq!(file_text(window, &mut cx), "fn changed() {}\n");
+        assert_eq!(tabs(window, &mut cx), ["b.rs", "[a.rs]"]);
+        // A file written to with what it already said is taken note of
+        // once, not read again every time.
+        a_moment_passes(&mut cx);
+        folder.write("a.rs", "fn changed() {}\n");
+        let before = revision(&mut cx);
+        a_moment_passes(&mut cx);
+        let after = revision(&mut cx);
+        assert!(after > before);
+        a_moment_passes(&mut cx);
+        a_moment_passes(&mut cx);
+        assert_eq!(revision(&mut cx), after);
+
+        // A file made in a folder shows up in the list of files, and so
+        // does one that is removed.
+        folder.write("sub/d.rs", "");
+        a_moment_passes(&mut cx);
+        assert_eq!(files(&mut cx), ["a.rs", "b.rs", "sub/c.rs", "sub/d.rs"]);
+        a_moment_passes(&mut cx);
+        a_moment_passes(&mut cx);
+        a_moment_passes(&mut cx);
+        std::fs::remove_file(folder.path("sub/c.rs")).unwrap();
+        a_moment_passes(&mut cx);
+        assert_eq!(files(&mut cx), ["a.rs", "b.rs", "sub/d.rs"]);
+
+        // Unsaved changes are never replaced by what is on disk: the user
+        // is told, once, and asked when the file is saved.
+        cx.simulate_input("mine ");
+        folder.write("a.rs", "theirs\n");
+        a_moment_passes(&mut cx);
+        assert_eq!(file_text(window, &mut cx), "mine fn changed() {}\n");
+        assert_eq!(error_of(window, &mut cx).unwrap(), "a.rs has changed on disk while it has unsaved changes here. Saving it will ask which to keep.");
+        window.update(&mut cx, |workspace, _, _| workspace.error = None).unwrap();
+        a_moment_passes(&mut cx);
+        assert_eq!(error_of(window, &mut cx), None);
+        // Saving everything leaves that file for its own question.
+        let saved = window.update(&mut cx, |workspace, _, cx| workspace.save_all_tabs(cx)).unwrap();
+        assert!(!saved);
+        assert!(error_of(window, &mut cx).unwrap().ends_with("a.rs has changed on disk: save it on its own to say which text to keep."));
+        assert_eq!(folder.read("a.rs"), "theirs\n");
+        cx.simulate_keystrokes("cmd-s");
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(folder.read("a.rs"), "theirs\n");
+        assert_eq!(tabs(window, &mut cx), ["b.rs", "[a.rs*]"]);
+        cx.simulate_keystrokes("cmd-s");
+        cx.simulate_prompt_answer("Overwrite");
+        cx.run_until_parked();
+        assert_eq!(folder.read("a.rs"), "mine fn changed() {}\n");
+        assert_eq!(tabs(window, &mut cx), ["b.rs", "[a.rs]"]);
+        // What was saved here is not a change by something else.
+        a_moment_passes(&mut cx);
+        cx.simulate_input("more ");
+        cx.simulate_keystrokes("cmd-s");
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(folder.read("a.rs"), "mine more fn changed() {}\n");
+
+        // The other answer takes the file as it is on disk.
+        cx.simulate_input("mine ");
+        folder.write("a.rs", "theirs again\n");
+        cx.simulate_keystrokes("cmd-s");
+        cx.simulate_prompt_answer("Reload from Disk");
+        cx.run_until_parked();
+        assert_eq!(file_text(window, &mut cx), "theirs again\n");
+        assert_eq!(tabs(window, &mut cx), ["b.rs", "[a.rs]"]);
+        assert_eq!(folder.read("a.rs"), "theirs again\n");
+
+        // A window that is not the one in front leaves the disk alone
+        // until it comes to the front again.
+        cx.deactivate_window();
+        folder.write("a.rs", "while away\n");
+        a_moment_passes(&mut cx);
+        assert_eq!(file_text(window, &mut cx), "theirs again\n");
+        window.update(&mut cx, |_, window, _| window.activate_window()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(file_text(window, &mut cx), "while away\n");
+    }
+
+    #[gpui::test]
+    fn files_are_saved_on_their_own_when_that_is_asked_for(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.rs", ""), ("b.rs", "")]);
+        let state = TempProject::new(&[("settings.json", "{}")]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|_, cx| cx.set_global(SettingsFile(state.path("settings.json"))));
+        window.update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("a.rs"), window, cx)).unwrap();
+        window.update(&mut cx, |_, window, _| window.activate_window()).unwrap();
+        cx.run_until_parked();
+
+        // Not unless it is asked for.
+        cx.simulate_input("a  ");
+        a_moment_passes(&mut cx);
+        a_moment_passes(&mut cx);
+        assert_eq!((folder.read("a.rs").as_str(), tabs(window, &mut cx)), ("", vec!["[a.rs*]".to_string()]));
+
+        cx.update(|_, cx| cx.set_global(Settings { auto_save: true, ..Settings::default() }));
+        // A text still being typed is left alone; one left alone for a
+        // moment is written as it is, blanks at the ends of lines and all.
+        cx.simulate_input("b  ");
+        a_moment_passes(&mut cx);
+        assert_eq!(folder.read("a.rs"), "");
+        a_moment_passes(&mut cx);
+        assert_eq!(folder.read("a.rs"), "a  b  ");
+        assert_eq!(tabs(window, &mut cx), ["[a.rs]"]);
+        // A save that is asked for tidies as before.
+        cx.simulate_input("c  ");
+        cx.simulate_keystrokes("cmd-s");
+        assert_eq!(folder.read("a.rs"), "a  b  c\n");
+        // Turning to another window saves at once: what is run there is to
+        // find the file as it is here.
+        cx.simulate_input("d ");
+        cx.deactivate_window();
+        assert_eq!(folder.read("a.rs"), "a  b  c\nd ");
+        assert_eq!(tabs(window, &mut cx), ["[a.rs]"]);
+        window.update(&mut cx, |_, window, _| window.activate_window()).unwrap();
+        cx.run_until_parked();
+
+        // A file changed by something else is not written over, a tab
+        // without a name has nowhere to go, and the settings take effect
+        // only when they are saved by hand.
+        cx.simulate_input("mine ");
+        folder.write("a.rs", "theirs\n");
+        cx.simulate_keystrokes("cmd-n");
+        cx.simulate_input("notes");
+        window.update(&mut cx, |workspace, window, cx| workspace.open_path(&state.path("settings.json"), window, cx)).unwrap();
+        cx.simulate_input(" ");
+        for _ in 0..3 {
+            a_moment_passes(&mut cx);
+        }
+        assert_eq!(tabs(window, &mut cx), ["a.rs*", "untitled*", "[settings.json*]"]);
+        assert_eq!((folder.read("a.rs"), state.read("settings.json")), ("theirs\n".to_string(), "{}".to_string()));
     }
 }

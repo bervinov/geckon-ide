@@ -4,7 +4,7 @@
 //! capitalization, and one with a capital letter in it is taken literally.
 //! A query can also be a regular expression.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -157,6 +157,9 @@ pub struct FileMatches {
 /// the current text of files that are open with changes not yet on disk; it
 /// is searched instead of the stale copy on disk. The search gives up early
 /// when `cancelled` is set.
+///
+/// One file at a time: reading them on several threads at once was tried,
+/// and on an Apple-silicon Mac it took twice as long (see `ROADMAP.md`).
 pub fn search_files(
     root: &Path,
     files: &[PathBuf],
@@ -202,6 +205,69 @@ pub fn search_files(
         }
     }
     found
+}
+
+/// The one edit that puts `replacement` in place of every one of
+/// `matches`, which are in order and apart: what to replace, from the first
+/// match to the last, and the text to put there, with what lies between the
+/// matches carried over. `None` if there is nothing to replace.
+pub fn replacing(text: &str, matches: &[Range<usize>], replacement: &str) -> Option<(Range<usize>, String)> {
+    let (first, last) = (matches.first()?, matches.last()?);
+    let mut replaced = String::new();
+    let mut copied_to = first.start;
+    for range in matches {
+        replaced.push_str(&text[copied_to..range.start]);
+        replaced.push_str(replacement);
+        copied_to = range.end;
+    }
+    Some((first.start..last.end, replaced))
+}
+
+/// What replacing across files came to.
+#[derive(Debug, Default, PartialEq)]
+pub struct Replaced {
+    /// How many matches were replaced, in how many files.
+    pub matches: usize,
+    pub files: usize,
+    /// The files that could not be written, and why.
+    pub failed: Vec<(PathBuf, String)>,
+}
+
+/// Replaces every match of `query` in `files`, given relative to `root`,
+/// with `replacement`, writing each changed file back to disk. The files
+/// in `open` are left alone: they are changed in the editor instead, where
+/// the change can be undone. Stops early when `cancelled` is set.
+pub fn replace_in_files(
+    root: &Path,
+    files: &[PathBuf],
+    open: &HashSet<PathBuf>,
+    query: &Matcher,
+    replacement: &str,
+    cancelled: &AtomicBool,
+) -> Replaced {
+    let mut done = Replaced::default();
+    for path in files.iter().filter(|path| !open.contains(*path)) {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        let file = root.join(path);
+        let Some(text) = read_text(&file) else {
+            continue;
+        };
+        let matches = query.find_all(&text, usize::MAX);
+        let Some((span, replaced)) = replacing(&text, &matches, replacement) else {
+            continue;
+        };
+        let new_text = format!("{}{replaced}{}", &text[..span.start], &text[span.end..]);
+        match fs::write(&file, new_text) {
+            Ok(()) => {
+                done.matches += matches.len();
+                done.files += 1;
+            }
+            Err(cause) => done.failed.push((path.clone(), cause.to_string())),
+        }
+    }
+    done
 }
 
 /// The text of a file, unless it is too large, binary or not UTF-8.

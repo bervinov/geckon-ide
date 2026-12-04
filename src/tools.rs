@@ -16,6 +16,9 @@ pub const READ_FILE: &str = "read_file";
 pub const LIST_FILES: &str = "list_files";
 pub const SEARCH_FILES: &str = "search_files";
 pub const RUN_COMMAND: &str = "run_command";
+pub const PROBLEMS: &str = "problems";
+pub const FIND_DEFINITION: &str = "find_definition";
+pub const FIND_REFERENCES: &str = "find_references";
 
 /// The largest file handed to the model whole. Beyond this one read would
 /// cost tens of thousands of tokens.
@@ -24,6 +27,10 @@ pub const MAX_READ_BYTES: usize = 300_000;
 const MAX_LISTED_FILES: usize = 1000;
 /// How many matches `search_files` asks for.
 pub const MAX_SEARCH_MATCHES: usize = 200;
+/// How many problems the model is told of at once.
+pub const MAX_TOLD_PROBLEMS: usize = 100;
+/// How many lines of a definition are handed over with where it is.
+const DEFINITION_LINES: usize = 30;
 
 /// The tool definitions, as the API expects them. Without an open folder
 /// there is only the file on screen to work on.
@@ -165,7 +172,146 @@ pub fn definitions(has_folder: bool) -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": PROBLEMS,
+            "description": "List the errors and warnings the language servers of the editor \
+                report right now, as path:line: severity: message. They are found in the \
+                text as it is in the editor, unsaved changes included, without building \
+                anything, so this is the quick way to check your own edits and to see what \
+                is broken before you start. After each of your edits the new problems are \
+                handed to you with the result anyway; call this to see all of them, or \
+                those of one file. A server looks most closely at files that are open in \
+                the editor, and some checks only run in a full build: an empty list is a \
+                good sign, not a proof.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Only the problems of this file or folder, relative \
+                            to the project root. Leave it out for the whole project."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        symbol_tool(
+            FIND_DEFINITION,
+            "Find where a function, type, variable or other name is defined, by asking the \
+             language server, which knows what the name refers to at that place: it tells \
+             apart two things of the same name, and follows imports and methods, which a \
+             text search cannot. Returns the file and line of the definition with the \
+             lines that follow it. Point at any place where the name is used. If no \
+             language server covers the file, the answer says so; fall back on \
+             search_files then.",
+        ),
+        symbol_tool(
+            FIND_REFERENCES,
+            "Find every place a function, type, variable or other name is used, by asking \
+             the language server: the real uses of that one thing, not other things that \
+             happen to share its name, and not mentions in comments or strings. Returns \
+             path:line: text for each use, the definition included. Call this before you \
+             change what a function takes or returns, or rename or remove something, so \
+             that every caller can be brought in line. If no language server covers the \
+             file, the answer says so; fall back on search_files then.",
+        ),
     ]
+}
+
+/// The definition of a tool that asks about a name at a place in a file.
+fn symbol_tool(name: &str, description: &str) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "A file in which the name appears, relative to the project root."
+                },
+                "name": {
+                    "type": "string",
+                    "description": "The name itself, as written in the code, without \
+                        brackets or arguments: parse_header, not parse_header(input)."
+                },
+                "line": {
+                    "type": "integer",
+                    "description": "The line of that file the name appears on, counted \
+                        from one. Leave it out to take the first place the name appears \
+                        in the file."
+                }
+            },
+            "required": ["path", "name"],
+            "additionalProperties": false
+        }
+    })
+}
+
+/// Where in `text` the name the model pointed at begins: on the line it
+/// gave, or on the nearest line that has the name if that line does not,
+/// since line numbers are easily off by one or two; or at the name's first
+/// appearance if no line was given.
+pub fn place_of_name(text: &str, name: &str, line: Option<usize>, shown_as: &str) -> Result<usize, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("The name is empty.".to_string());
+    }
+    let is_part_of_name = |character: char| character.is_alphanumeric() || character == '_';
+    // The places the name stands as a whole word.
+    let places: Vec<usize> = text
+        .match_indices(name)
+        .filter(|(at, _)| {
+            let before = text[..*at].chars().next_back();
+            let after = text[at + name.len()..].chars().next();
+            !before.is_some_and(is_part_of_name) && !after.is_some_and(is_part_of_name)
+        })
+        .map(|(at, _)| at)
+        .collect();
+    let Some(first) = places.first().copied() else {
+        return Err(format!("{name} does not appear in {shown_as}."));
+    };
+    let Some(line) = line else {
+        return Ok(first);
+    };
+    let line_of = |at: usize| text[..at].matches('\n').count() + 1;
+    let nearest = places.iter().copied().min_by_key(|at| line_of(*at).abs_diff(line)).unwrap_or(first);
+    if line_of(nearest).abs_diff(line) > 3 {
+        let lines: Vec<String> = places.iter().take(8).map(|at| line_of(*at).to_string()).collect();
+        return Err(format!("{name} is not on line {line} of {shown_as}, nor near it. It appears on line {}.", lines.join(", ")));
+    }
+    Ok(nearest)
+}
+
+/// The result of `problems`: one line per problem, the errors of each file
+/// before its warnings left as they come, down the file.
+pub fn problems_listing(problems: &[(String, usize, &str, String)], scope: Option<&str>) -> String {
+    if problems.is_empty() {
+        return match scope {
+            Some(scope) => format!("No problems are reported in {scope}."),
+            None => "No problems are reported.".to_string(),
+        };
+    }
+    let mut result = String::new();
+    for (path, line, severity, message) in problems.iter().take(MAX_TOLD_PROBLEMS) {
+        // A message of several lines is told as one.
+        let message: Vec<&str> = message.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        result.push_str(&format!("{path}:{line}: {severity}: {}\n", message.join(" / ")));
+    }
+    if problems.len() > MAX_TOLD_PROBLEMS {
+        result.push_str(&format!("({} more are not shown. Pass a path to see those of one file or folder.)\n", problems.len() - MAX_TOLD_PROBLEMS));
+    }
+    result
+}
+
+/// What the model is told of a definition: where it is, and the lines of
+/// the file from there on, numbered.
+pub fn definition_excerpt(shown_as: &str, line: usize, text: &str) -> String {
+    let mut result = format!("{shown_as}:{line}\n");
+    for (index, content) in text.lines().enumerate().skip(line.saturating_sub(1)).take(DEFINITION_LINES) {
+        result.push_str(&format!("{:>5}  {content}\n", index + 1));
+    }
+    result
 }
 
 /// Whether `path`, a file under `root`, is excluded by a `.gitignore` in
@@ -282,8 +428,55 @@ mod tests {
         assert_eq!(names(false), [EDIT_FILE]);
         assert_eq!(
             names(true),
-            [EDIT_FILE, CREATE_FILE, READ_FILE, LIST_FILES, SEARCH_FILES, RUN_COMMAND]
+            [EDIT_FILE, CREATE_FILE, READ_FILE, LIST_FILES, SEARCH_FILES, RUN_COMMAND, PROBLEMS, FIND_DEFINITION, FIND_REFERENCES]
         );
+    }
+
+    #[test]
+    fn a_name_is_found_where_the_model_points() {
+        let text = "fn area(w: u32) -> u32 {\n    w\n}\n\nfn main() {\n    let areas = 1;\n    area(2);\n}\n";
+        let at = |line| place_of_name(text, "area", line, "a.rs");
+        // Without a line, where the name first stands as a word of its own.
+        assert_eq!(at(None), Ok(3));
+        let call = text.find("area(2)").unwrap();
+        assert_eq!(at(Some(7)), Ok(call));
+        // A line that is a little off still finds the nearest one; `areas`
+        // is another name.
+        assert_eq!(at(Some(6)), Ok(call));
+        assert_eq!(at(Some(2)), Ok(3));
+        assert_eq!(place_of_name(text, " area ", Some(1), "a.rs"), Ok(3));
+        // Far off, the model is told where the name is.
+        let far = "x\n".repeat(20) + text;
+        assert_eq!(
+            place_of_name(&far, "area", Some(3), "a.rs"),
+            Err("area is not on line 3 of a.rs, nor near it. It appears on line 21, 27.".to_string())
+        );
+        assert_eq!(place_of_name(text, "volume", None, "a.rs"), Err("volume does not appear in a.rs.".to_string()));
+        assert_eq!(place_of_name(text, "  ", None, "a.rs"), Err("The name is empty.".to_string()));
+    }
+
+    #[test]
+    fn problems_and_definitions_are_worded_for_the_model() {
+        assert_eq!(problems_listing(&[], None), "No problems are reported.");
+        assert_eq!(problems_listing(&[], Some("src")), "No problems are reported in src.");
+        let problems = vec![
+            ("src/a.rs".to_string(), 3, "error", "mismatched types\n  expected u32\n\n  found &str".to_string()),
+            ("src/b.rs".to_string(), 10, "warning", "unused variable: x".to_string()),
+        ];
+        assert_eq!(
+            problems_listing(&problems, None),
+            "src/a.rs:3: error: mismatched types / expected u32 / found &str\nsrc/b.rs:10: warning: unused variable: x\n"
+        );
+        let many: Vec<(String, usize, &str, String)> = (0..MAX_TOLD_PROBLEMS + 2).map(|line| ("a.rs".to_string(), line, "error", "no".to_string())).collect();
+        let listing = problems_listing(&many, None);
+        assert_eq!(listing.lines().count(), MAX_TOLD_PROBLEMS + 1);
+        assert!(listing.ends_with("(2 more are not shown. Pass a path to see those of one file or folder.)\n"));
+
+        let text: String = (1..=50).map(|line| format!("line {line}\n")).collect();
+        let excerpt = definition_excerpt("src/a.rs", 12, &text);
+        assert!(excerpt.starts_with("src/a.rs:12\n   12  line 12\n   13  line 13\n"));
+        assert_eq!(excerpt.lines().count(), 1 + DEFINITION_LINES);
+        assert_eq!(definition_excerpt("a.rs", 50, &text), "a.rs:50\n   50  line 50\n");
     }
 
     #[test]

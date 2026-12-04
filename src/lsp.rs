@@ -13,6 +13,7 @@ use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use serde_json::{Value, json};
 
 use crate::buffer::Buffer;
+use crate::editor::{InlayHint, Signature};
 
 /// A language server geckon knows how to start.
 #[derive(Debug, PartialEq)]
@@ -63,7 +64,7 @@ pub fn server_for(language: &str) -> Option<(&'static ServerKind, &'static str)>
 /// The `PATH` of the user's login shell. geckon started from the Dock has
 /// only the system's bare one, in which neither the servers nor the
 /// compilers they call are found.
-fn login_path() -> &'static str {
+pub(crate) fn login_path() -> &'static str {
     static PATH: OnceLock<String> = OnceLock::new();
     PATH.get_or_init(|| {
         let inherited = std::env::var("PATH").unwrap_or_default();
@@ -82,7 +83,7 @@ fn login_path() -> &'static str {
 }
 
 /// The full path of a program, searched for in the login shell's `PATH`.
-fn find_program(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
     std::env::split_paths(login_path())
         .map(|folder| folder.join(name))
         .find(|candidate| candidate.is_file())
@@ -346,6 +347,14 @@ pub fn initialize_params(folder: &Path) -> Value {
                 "formatting": {},
                 "rename": {},
                 "references": {},
+                "inlayHint": {},
+                "signatureHelp": {
+                    "signatureInformation": {
+                        "parameterInformation": {"labelOffsetSupport": true},
+                        "activeParameterSupport": true
+                    }
+                },
+                "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
                 // Fixes are wanted as edits, which the editor can apply
                 // itself, rather than as commands for the server to run.
                 "codeAction": {
@@ -366,9 +375,184 @@ pub fn initialize_params(folder: &Path) -> Value {
                     }
                 }
             },
-            "workspace": {"workspaceFolders": true, "configuration": true}
+            "workspace": {
+                "workspaceFolders": true,
+                "configuration": true,
+                "inlayHint": {"refreshSupport": true}
+            }
         }
     })
+}
+
+/// A signature longer than this many bytes is cut short.
+const MAX_SIGNATURE_BYTES: usize = 400;
+
+/// The signature in an answer to `textDocument/signatureHelp`: the one the
+/// server takes the call for, and the parameter the cursor is at in it.
+pub fn signature(answer: &Value) -> Option<Signature> {
+    let signatures = answer["signatures"].as_array()?;
+    let chosen = answer["activeSignature"].as_u64().unwrap_or(0) as usize;
+    let signature = signatures.get(chosen).or_else(|| signatures.first())?;
+    // A line break takes as many bytes as the blank put in its place, so
+    // that places in the label stay where they are.
+    let mut label = signature["label"].as_str()?.replace(['\n', '\r', '\t'], " ");
+    if label.trim().is_empty() {
+        return None;
+    }
+    let active = signature["activeParameter"].as_u64().or_else(|| answer["activeParameter"].as_u64()).unwrap_or(0) as usize;
+    let parameters = signature["parameters"].as_array().map(Vec::as_slice).unwrap_or_default();
+    // A parameter is given as its place in the label, counted as UTF-16,
+    // or as its text, which is looked for after those before it.
+    let utf16_to_byte = |units: u64| {
+        let mut left = units as usize;
+        label
+            .char_indices()
+            .find(|(_, ch)| {
+                let here = left == 0;
+                left = left.saturating_sub(ch.len_utf16());
+                here
+            })
+            .map_or(label.len(), |(index, _)| index)
+    };
+    let mut from = 0;
+    let mut parameter = None;
+    for (index, given) in parameters.iter().enumerate().take(active + 1) {
+        let place = match &given["label"] {
+            Value::Array(ends) => match (ends.first().and_then(Value::as_u64), ends.get(1).and_then(Value::as_u64)) {
+                (Some(start), Some(end)) if start <= end => Some(utf16_to_byte(start)..utf16_to_byte(end)),
+                _ => None,
+            },
+            Value::String(text) if !text.is_empty() => {
+                label[from..].find(text.as_str()).map(|at| from + at..from + at + text.len())
+            }
+            _ => None,
+        };
+        if let Some(place) = &place {
+            from = place.end;
+        }
+        if index == active {
+            parameter = place;
+        }
+    }
+    if label.len() > MAX_SIGNATURE_BYTES {
+        let mut end = MAX_SIGNATURE_BYTES;
+        while !label.is_char_boundary(end) {
+            end -= 1;
+        }
+        label.truncate(end);
+        label.push('…');
+        parameter = parameter.filter(|parameter| parameter.end <= end);
+    }
+    Some(Signature { label, parameter })
+}
+
+/// A hint longer than this many characters is cut short.
+const MAX_HINT_CHARS: usize = 48;
+
+/// The hints in an answer to `textDocument/inlayHint`, in the editor's terms.
+pub fn inlay_hints(encoding: Encoding, buffer: &Buffer, answer: &Value) -> Vec<InlayHint> {
+    let hints = answer.as_array().map(Vec::as_slice).unwrap_or_default();
+    hints
+        .iter()
+        .filter_map(|hint| {
+            // The label is a text, or parts of one that each could be gone to.
+            let label = match &hint["label"] {
+                Value::String(label) => label.clone(),
+                Value::Array(parts) => parts.iter().filter_map(|part| part["value"].as_str()).collect(),
+                _ => return None,
+            };
+            let label: String = label.split_whitespace().collect::<Vec<_>>().join(" ");
+            if label.is_empty() || !hint["position"].is_object() {
+                return None;
+            }
+            let mut text = String::new();
+            if hint["paddingLeft"] == true {
+                text.push(' ');
+            }
+            if label.chars().count() > MAX_HINT_CHARS {
+                text.extend(label.chars().take(MAX_HINT_CHARS - 1));
+                text.push('…');
+            } else {
+                text.push_str(&label);
+            }
+            if hint["paddingRight"] == true {
+                text.push(' ');
+            }
+            Some(InlayHint {
+                offset: encoding.offset(buffer, &hint["position"]),
+                text,
+                // The name of a parameter belongs with the argument after it.
+                leads: hint["kind"] == 2,
+            })
+        })
+        .collect()
+}
+
+/// What kind of thing a symbol is, in a word, from the protocol's number.
+pub fn symbol_kind(kind: u64) -> &'static str {
+    match kind {
+        2 | 3 | 4 => "module",
+        5 => "class",
+        6 => "method",
+        7 | 8 => "field",
+        9 => "constructor",
+        10 => "enum",
+        11 => "interface",
+        12 => "fn",
+        13 => "var",
+        14 => "const",
+        22 => "variant",
+        23 => "struct",
+        26 => "type",
+        _ => "",
+    }
+}
+
+/// A named thing in the code and where it is: the start of its name, as
+/// the server gave it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SymbolPlace {
+    /// What to show: the kind, the name, and what it is inside of.
+    pub label: String,
+    /// The file, if the answer named one; otherwise the file asked about.
+    pub uri: Option<String>,
+    /// The `{line, character}` its name starts at.
+    pub start: Value,
+}
+
+/// The symbols in a server's answer. An outline of one file comes as a tree,
+/// which is flattened with the nesting shown by indentation; a search
+/// across the project comes as a flat list with a file for each entry.
+pub fn symbols(answer: &Value) -> Vec<SymbolPlace> {
+    fn add(symbol: &Value, depth: usize, places: &mut Vec<SymbolPlace>) {
+        let Some(name) = symbol["name"].as_str() else {
+            return;
+        };
+        let kind = symbol_kind(symbol["kind"].as_u64().unwrap_or(0));
+        let named = if kind.is_empty() { name.to_string() } else { format!("{kind} {name}") };
+        // A tree entry says where its name is; a flat entry has a location,
+        // and names what it is inside of.
+        let location = &symbol["location"];
+        let (uri, start, label) = if location.is_null() {
+            let range = if symbol["selectionRange"].is_null() { &symbol["range"] } else { &symbol["selectionRange"] };
+            (None, range["start"].clone(), format!("{}{named}", "  ".repeat(depth)))
+        } else {
+            let label = match symbol["containerName"].as_str().filter(|container| !container.is_empty()) {
+                Some(container) => format!("{named}  —  {container}"),
+                None => named,
+            };
+            (location["uri"].as_str().map(str::to_string), location["range"]["start"].clone(), label)
+        };
+        places.push(SymbolPlace { label, uri, start });
+        for child in symbol["children"].as_array().into_iter().flatten() {
+            add(child, depth + 1, places);
+        }
+    }
+    let mut places = Vec::new();
+    for symbol in answer.as_array().into_iter().flatten() {
+        add(symbol, 0, &mut places);
+    }
+    places
 }
 
 /// The text of a hover answer, whose `contents` is a string, an object with
@@ -521,6 +705,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_signature_is_read_with_the_parameter_the_cursor_is_at() {
+        // Parameters given by their text are looked for one after another.
+        let answer = json!({
+            "signatures": [
+                {"label": "fn other()"},
+                {"label": "fn add(left: i32, right: i32) -> i32",
+                    "parameters": [{"label": "left: i32"}, {"label": "right: i32"}]},
+            ],
+            "activeSignature": 1,
+            "activeParameter": 1,
+        });
+        let read = signature(&answer).unwrap();
+        assert_eq!(read.label, "fn add(left: i32, right: i32) -> i32");
+        assert_eq!(&read.label[read.parameter.unwrap()], "right: i32");
+        // Given as places, they are counted as UTF-16; the signature's own
+        // say of which is the active one wins.
+        let answer = json!({
+            "signatures": [{"label": "печать(\n\tчто: str, 🙂: int)", "activeParameter": 1,
+                "parameters": [{"label": [9, 17]}, {"label": [19, 26]}]}],
+            "activeParameter": 0,
+        });
+        let read = signature(&answer).unwrap();
+        assert_eq!(read.label, "печать(  что: str, 🙂: int)");
+        assert_eq!(&read.label[read.parameter.unwrap()], "🙂: int");
+        // The same name twice is two parameters, and one past the last is none.
+        let twice = |active: u64| {
+            let answer = json!({"signatures": [{"label": "f(x, x)", "parameters": [{"label": "x"}, {"label": "x"}]}], "activeParameter": active});
+            signature(&answer).unwrap().parameter
+        };
+        assert_eq!((twice(0), twice(1), twice(2)), (Some(2..3), Some(5..6), None));
+        // A long one is cut short, and with it a parameter beyond the cut.
+        let long = format!("f({}, last)", "a".repeat(500));
+        let read = signature(&json!({"signatures": [{"label": long, "parameters": [{"label": "a"}, {"label": "last"}]}], "activeParameter": 1})).unwrap();
+        assert!(read.label.ends_with('…') && read.label.len() < 410 && read.parameter.is_none());
+        // Nothing to show.
+        assert_eq!(signature(&Value::Null), None);
+        assert_eq!(signature(&json!({"signatures": []})), None);
+        assert_eq!(signature(&json!({"signatures": [{"label": " "}]})), None);
+    }
+
+    #[test]
+    fn hints_are_read_from_an_answer() {
+        let buffer = Buffer::from_text("fn main() {\n    let total = add(1, 2);\n}\n");
+        let answer = json!([
+            {"position": {"line": 1, "character": 13}, "label": [{"value": ": "}, {"value": "i32"}], "kind": 1},
+            {"position": {"line": 1, "character": 20}, "label": "left:", "kind": 2, "paddingRight": true},
+            {"position": {"line": 2, "character": 1}, "label": "fn main", "paddingLeft": true},
+            {"position": {"line": 0, "character": 0}, "label": "a\n  b ".repeat(30)},
+            // Nothing to show, and nowhere to show it.
+            {"position": {"line": 0, "character": 0}, "label": ""},
+            {"label": "lost"},
+        ]);
+        let hints = inlay_hints(Encoding::Utf8, &buffer, &answer);
+        let read: Vec<(usize, &str, bool)> = hints.iter().map(|hint| (hint.offset, hint.text.as_str(), hint.leads)).collect();
+        assert_eq!(read[..3], [(25, ": i32", false), (32, "left: ", true), (40, " fn main", false)]);
+        // A long one is cut short, and is one line whatever it was.
+        assert_eq!((hints.len(), hints[3].text.chars().count()), (4, MAX_HINT_CHARS));
+        assert!(hints[3].text.starts_with("a b a b") && hints[3].text.ends_with('…'));
+        assert!(inlay_hints(Encoding::Utf8, &buffer, &Value::Null).is_empty());
+    }
+
+    #[test]
     fn messages_are_framed_by_their_length() {
         let mut wire = Vec::new();
         write_message(&mut wire, &json!({"id": 1, "text": "привет"})).unwrap();
@@ -609,6 +855,28 @@ mod tests {
         let by_list = json!({"documentChanges": [{"textDocument": {"uri": "file:///b.rs", "version": 3}, "edits": []}]});
         assert_eq!(workspace_edits(&by_map), [(PathBuf::from("/a.rs"), json!([{"newText": "x"}]))]);
         assert_eq!(workspace_edits(&by_list), [(PathBuf::from("/b.rs"), json!([]))]);
+    }
+
+    #[test]
+    fn symbols_come_as_a_tree_or_as_a_list() {
+        let at = |line: u64| json!({"start": {"line": line, "character": 4}, "end": {"line": line, "character": 9}});
+        let outline = json!([{"name": "Shape", "kind": 23, "range": at(0), "selectionRange": at(1), "children": [
+            {"name": "area", "kind": 6, "range": at(3), "selectionRange": at(4)},
+        ]}, {"name": "main", "kind": 12, "range": at(9)}]);
+        let read = symbols(&outline);
+        let labels: Vec<&str> = read.iter().map(|place| place.label.as_str()).collect();
+        assert_eq!(labels, ["struct Shape", "  method area", "fn main"]);
+        // The name's own place is preferred to the whole definition's.
+        assert_eq!(read[0].start, json!({"line": 1, "character": 4}));
+        assert_eq!(read[2].start, json!({"line": 9, "character": 4}));
+        assert_eq!(read[0].uri, None);
+
+        let found = json!([{"name": "area", "kind": 6, "containerName": "Shape",
+            "location": {"uri": "file:///src/shape.rs", "range": at(4)}}]);
+        let read = symbols(&found);
+        assert_eq!(read[0].label, "method area  —  Shape");
+        assert_eq!(read[0].uri.as_deref(), Some("file:///src/shape.rs"));
+        assert_eq!(symbols(&Value::Null), []);
     }
 
     #[test]

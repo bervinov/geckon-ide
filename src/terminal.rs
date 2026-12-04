@@ -29,37 +29,23 @@ use gpui::{
     GlobalElementId, KeyBinding, KeyDownEvent, Keystroke, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollWheelEvent, ShapedLine,
     SharedString, Size, Style, Task, TextRun, UnderlineStyle, Window, actions, div, fill, point,
-    prelude::*, px, relative, rgb, rgba, size,
+    prelude::*, px, relative, size,
 };
+use crate::theme::{self, Role, rgb, rgba};
 
 use crate::settings::Settings;
 
-const BACKGROUND: Rgb = Rgb { r: 0x17, g: 0x18, b: 0x1a };
-const FOREGROUND: Rgb = Rgb { r: 0xd7, g: 0xda, b: 0xe0 };
-const CURSOR: u32 = 0x61afefb0;
-const CURSOR_UNFOCUSED: u32 = 0x61afef50;
-const SELECTION: Rgb = Rgb { r: 0x2f, g: 0x4f, b: 0x7c };
+const BACKGROUND: Role = Role::TerminalBackground;
+const FOREGROUND: Role = Role::TerminalForeground;
+const CURSOR: Role = Role::TerminalCursor;
+const CURSOR_UNFOCUSED: Role = Role::TerminalCursorUnfocused;
+const SELECTION: Role = Role::TerminalSelection;
 
-/// The sixteen colours programs ask for by name: the eight ordinary ones,
-/// then their bright versions.
-const ANSI: [Rgb; 16] = [
-    Rgb { r: 0x3f, g: 0x44, b: 0x51 },
-    Rgb { r: 0xe0, g: 0x6c, b: 0x75 },
-    Rgb { r: 0x98, g: 0xc3, b: 0x79 },
-    Rgb { r: 0xe5, g: 0xc0, b: 0x7b },
-    Rgb { r: 0x61, g: 0xaf, b: 0xef },
-    Rgb { r: 0xc6, g: 0x78, b: 0xdd },
-    Rgb { r: 0x56, g: 0xb6, b: 0xc2 },
-    Rgb { r: 0xd7, g: 0xda, b: 0xe0 },
-    Rgb { r: 0x5c, g: 0x63, b: 0x70 },
-    Rgb { r: 0xe0, g: 0x6c, b: 0x75 },
-    Rgb { r: 0x98, g: 0xc3, b: 0x79 },
-    Rgb { r: 0xe5, g: 0xc0, b: 0x7b },
-    Rgb { r: 0x61, g: 0xaf, b: 0xef },
-    Rgb { r: 0xc6, g: 0x78, b: 0xdd },
-    Rgb { r: 0x56, g: 0xb6, b: 0xc2 },
-    Rgb { r: 0xff, g: 0xff, b: 0xff },
-];
+/// A colour of the theme in force, as the terminal counts colours.
+fn themed(role: Role) -> Rgb {
+    let (r, g, b) = role.channels();
+    Rgb { r, g, b }
+}
 
 /// How many lines of output are kept to scroll back through.
 const HISTORY_LINES: usize = 10_000;
@@ -493,6 +479,26 @@ fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     keystroke.key_char.as_ref().map(|typed| typed.as_bytes().to_vec())
 }
 
+/// Dropped files as they are written on a command line: each path in
+/// single quotes if it has anything in it a shell would take to mean
+/// something, a blank after each.
+fn dropped_paths(paths: &[std::path::PathBuf]) -> String {
+    let plain = |ch: char| ch.is_alphanumeric() || "/._-+,:@%".contains(ch);
+    let mut line = String::new();
+    for path in paths {
+        let path = path.to_string_lossy();
+        if !path.is_empty() && path.chars().all(plain) {
+            line.push_str(&path);
+        } else {
+            line.push('\'');
+            line.push_str(&path.replace('\'', "'\\''"));
+            line.push('\'');
+        }
+        line.push(' ');
+    }
+    line
+}
+
 /// What pasting `text` sends. A program that asked for "bracketed paste" is
 /// told where the paste starts and ends, so it does not run it line by line.
 fn pasted_bytes(text: &str, bracketed: bool) -> Vec<u8> {
@@ -505,12 +511,17 @@ fn pasted_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
+/// A colour made fainter: a third of the way to the ground it is on, which
+/// is towards black in the dark theme and towards white in the light one.
 fn dim(color: Rgb) -> Rgb {
-    let two_thirds = |value: u8| (u16::from(value) * 2 / 3) as u8;
+    let fainter = |value: u8| match theme::current() {
+        theme::Theme::Dark => (u16::from(value) * 2 / 3) as u8,
+        theme::Theme::Light => (u16::from(value) * 2 / 3 + 85) as u8,
+    };
     Rgb {
-        r: two_thirds(color.r),
-        g: two_thirds(color.g),
-        b: two_thirds(color.b),
+        r: fainter(color.r),
+        g: fainter(color.g),
+        b: fainter(color.b),
     }
 }
 
@@ -518,7 +529,8 @@ fn dim(color: Rgb) -> Rgb {
 /// or one of the special colours numbered after it.
 fn indexed(index: usize) -> Rgb {
     match index {
-        0..=15 => ANSI[index],
+        // The sixteen colours programs ask for by name.
+        0..=15 => themed(Role::ANSI[index]),
         // A cube of six levels each of red, green and blue.
         16..=231 => {
             let level = |step: usize| if step == 0 { 0 } else { (55 + 40 * step) as u8 };
@@ -534,13 +546,13 @@ fn indexed(index: usize) -> Rgb {
             let grey = (8 + 10 * (index - 232)) as u8;
             Rgb { r: grey, g: grey, b: grey }
         }
-        index if index == NamedColor::Background as usize => BACKGROUND,
-        index if index == NamedColor::Cursor as usize => Rgb { r: 0x61, g: 0xaf, b: 0xef },
+        index if index == NamedColor::Background as usize => themed(BACKGROUND),
+        index if index == NamedColor::Cursor as usize => themed(Role::Cursor),
         index if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&index) => {
-            dim(ANSI[index - NamedColor::DimBlack as usize])
+            dim(themed(Role::ANSI[index - NamedColor::DimBlack as usize]))
         }
-        index if index == NamedColor::DimForeground as usize => dim(FOREGROUND),
-        _ => FOREGROUND,
+        index if index == NamedColor::DimForeground as usize => dim(themed(FOREGROUND)),
+        _ => themed(FOREGROUND),
     }
 }
 
@@ -554,7 +566,7 @@ fn resolve(color: Color, colors: &Colors) -> Rgb {
 }
 
 fn hsla(color: Rgb) -> gpui::Hsla {
-    rgb((u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)).into()
+    gpui::rgb((u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)).into()
 }
 
 impl Render for Terminal {
@@ -577,6 +589,13 @@ impl Render for Terminal {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            // Files dropped here are named on the command line, as other
+            // terminals do, and not opened.
+            .on_drop(cx.listener(|this, dropped: &gpui::ExternalPaths, window, cx| {
+                let bracketed = this.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+                this.typed(pasted_bytes(&dropped_paths(dropped.paths()), bracketed), cx);
+                window.focus(&this.focus_handle);
+            }))
             .child(TerminalElement {
                 terminal: cx.entity(),
             })
@@ -659,7 +678,7 @@ impl Element for TerminalElement {
         let plain = |len: usize| TextRun {
             len,
             font: font.clone(),
-            color: hsla(FOREGROUND),
+            color: rgb(FOREGROUND).into(),
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -709,10 +728,10 @@ impl Element for TerminalElement {
                     foreground = dim(foreground);
                 }
                 if content.selection.is_some_and(|selection| selection.contains(indexed.point)) {
-                    background = SELECTION;
+                    background = themed(SELECTION);
                 }
                 let is_wide = indexed.flags.contains(Flags::WIDE_CHAR);
-                if background != BACKGROUND {
+                if background != themed(BACKGROUND) {
                     let width = cell.width * if is_wide { 2. } else { 1. };
                     backgrounds.push(fill(Bounds::new(place(line, column), size(width, cell.height)), hsla(background)));
                 }
@@ -806,7 +825,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.paint_quad(fill(bounds, hsla(BACKGROUND)));
+        window.paint_quad(fill(bounds, rgb(BACKGROUND)));
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
             for background in frame.backgrounds.drain(..) {
                 window.paint_quad(background);
@@ -866,6 +885,16 @@ mod tests {
     }
 
     #[test]
+    fn dropped_files_are_named_as_a_shell_reads_them() {
+        let paths = |names: &[&str]| names.iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(dropped_paths(&paths(&["/src/main.rs", "/tmp/a-b_c.txt"])), "/src/main.rs /tmp/a-b_c.txt ");
+        assert_eq!(dropped_paths(&paths(&["/My Files/shot 1.png"])), "'/My Files/shot 1.png' ");
+        assert_eq!(dropped_paths(&paths(&["/it's $HOME; rm"])), "'/it'\\''s $HOME; rm' ");
+        assert_eq!(dropped_paths(&paths(&["/tmp/файл.txt"])), "/tmp/файл.txt ");
+        assert_eq!(dropped_paths(&[]), "");
+    }
+
+    #[test]
     fn pastes_are_bracketed_when_the_program_asks() {
         assert_eq!(pasted_bytes("a\nb\r\nc", false), b"a\rb\rc");
         assert_eq!(pasted_bytes("a\nb", true), b"\x1b[200~a\nb\x1b[201~");
@@ -875,14 +904,14 @@ mod tests {
 
     #[test]
     fn numbered_colours_follow_the_shared_palette() {
-        assert_eq!(indexed(1), ANSI[1]);
+        assert_eq!(indexed(1), themed(Role::ANSI[1]));
         assert_eq!(indexed(16), Rgb { r: 0, g: 0, b: 0 });
         assert_eq!(indexed(196), Rgb { r: 255, g: 0, b: 0 });
         assert_eq!(indexed(231), Rgb { r: 255, g: 255, b: 255 });
         assert_eq!(indexed(232), Rgb { r: 8, g: 8, b: 8 });
-        assert_eq!(indexed(NamedColor::Foreground as usize), FOREGROUND);
-        assert_eq!(indexed(NamedColor::Background as usize), BACKGROUND);
-        assert_eq!(indexed(NamedColor::DimRed as usize), dim(ANSI[1]));
+        assert_eq!(indexed(NamedColor::Foreground as usize), themed(FOREGROUND));
+        assert_eq!(indexed(NamedColor::Background as usize), themed(BACKGROUND));
+        assert_eq!(indexed(NamedColor::DimRed as usize), dim(themed(Role::ANSI[1])));
     }
 
     /// Lets the app and the shell run until `done` holds.
