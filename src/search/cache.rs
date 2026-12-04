@@ -14,7 +14,7 @@
 //! a file and spreads over a few threads, since no file is opened. While a
 //! watcher keeps the cache current (`set_watched`), even that is skipped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::Read;
 use std::ops::Range;
@@ -216,34 +216,64 @@ impl TextCache {
     }
 
     /// Lets go of what is kept of each of `paths`, absolute, and of
-    /// everything under the ones that are folders. A watcher calls this
-    /// for whatever it is told has changed.
+    /// everything under each of them. A watcher calls this for whatever it
+    /// is told was made, removed or renamed. Something may be kept under a
+    /// path that is kept as a file too: a file made a folder before the
+    /// folder was watched leaves what was kept of the file behind.
     pub fn forget(&self, paths: &[PathBuf]) {
+        self.let_go(paths, true);
+    }
+
+    /// Lets go of what is kept of each of `files`, absolute, which were
+    /// written to in place: they are files, and were before, so nothing
+    /// kept under them can be in use. Cheaper than `forget`, which looks
+    /// through everything kept for what is under each path.
+    pub fn forget_written(&self, files: &[PathBuf]) {
+        self.let_go(files, false);
+    }
+
+    fn let_go(&self, paths: &[PathBuf], with_inside: bool) {
         let mut state = self.state();
         self.forgotten.fetch_add(1, Ordering::SeqCst);
         for (root, folder) in &mut state.folders {
-            let mut under = Vec::new();
+            let mut under = HashSet::new();
             for path in paths {
                 let Ok(relative) = path.strip_prefix(root) else {
                     continue;
                 };
-                if folder.files.contains_key(relative) {
+                let kept = folder.files.contains_key(relative);
+                if kept {
                     folder.remove(relative);
-                } else {
-                    under.push(relative);
+                }
+                if with_inside || !kept {
+                    under.insert(relative);
                 }
             }
             if !under.is_empty() {
+                // Each kept path's folders are looked up, rather than each
+                // path compared with each of `under`: a checkout tells of
+                // a thousand paths at once.
                 let gone: Vec<PathBuf> = folder
                     .files
                     .keys()
-                    .filter(|path| under.iter().any(|folder| path.starts_with(folder)))
+                    .filter(|path| path.ancestors().skip(1).any(|folder| under.contains(folder)))
                     .cloned()
                     .collect();
                 for path in gone {
                     folder.remove(&path);
                 }
             }
+        }
+    }
+
+    /// Has every text kept of `root` checked against the disk once more
+    /// before it is used, as when the folder was first watched, if it is
+    /// watched: the watcher may not have told of every change before now,
+    /// as when what is ignored, which it does not tell of, changed.
+    pub fn check_again(&self, root: &Path) {
+        let mut rounds = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(round) = rounds.get_mut(root) {
+            *round = self.rounds.fetch_add(1, Ordering::SeqCst) + 1;
         }
     }
 

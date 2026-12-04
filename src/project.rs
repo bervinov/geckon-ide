@@ -84,6 +84,8 @@ pub struct Project {
     shown: HashMap<EntityId, TabState>,
     /// The watcher of the open folder, if there is one.
     watching: Option<outside::Watching>,
+    /// Folders the watcher told of being listed.
+    listings: outside::Listings,
 }
 
 /// What the rest of the window shows of a tab, or acts on: its text, where
@@ -140,6 +142,7 @@ impl Project {
             revision: 0,
             shown: HashMap::new(),
             watching: None,
+            listings: outside::Listings::default(),
         }
     }
 
@@ -815,6 +818,40 @@ pub mod testing {
     impl Drop for TempProject {
         fn drop(&mut self) {
             fs::remove_dir_all(Path::new(&self.root)).ok();
+        }
+    }
+
+    /// Numbers random enough for a test, and the same ones for the same
+    /// seed, so that a failure can be run again (xorshift64*).
+    pub struct Random(u64);
+
+    impl Random {
+        pub fn new(seed: u64) -> Self {
+            // Never zero, which would give zeros for ever.
+            Self((seed ^ 0x9e37_79b9_7f4a_7c15) | 1)
+        }
+
+        pub fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        /// A number from 0 up to, not including, `count`, which is not 0.
+        pub fn below(&mut self, count: usize) -> usize {
+            (self.next() % count as u64) as usize
+        }
+
+        /// True once in `times`, on average.
+        pub fn one_in(&mut self, times: usize) -> bool {
+            self.below(times) == 0
+        }
+
+        pub fn pick<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
+            (!items.is_empty()).then(|| &items[self.below(items.len())])
         }
     }
 }

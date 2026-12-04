@@ -37,6 +37,11 @@ pub struct Batch {
     pub rules: bool,
     /// Something git keeps changed: the branch, the index, a ref.
     pub git: bool,
+    /// The watcher no longer hears of everything that is listed: a folder
+    /// the system was asked to leave out, as ignored, is not ignored any
+    /// more. It is to be started again; until then, what it tells is not
+    /// all there is.
+    pub restart: bool,
     /// Something ignored was made or removed right in a folder that is not
     /// ignored, `target/` in the open folder for one: the list of files
     /// does not change, but the tree shows it.
@@ -66,7 +71,7 @@ pub enum Now {
 
 impl Batch {
     pub fn is_empty(&self) -> bool {
-        !self.rescan && !self.rules && !self.git && !self.tree && self.changes.is_empty()
+        !self.rescan && !self.rules && !self.git && !self.restart && !self.tree && self.changes.is_empty()
     }
 
     /// Takes in a batch that came after this one. A path is kept once,
@@ -75,6 +80,7 @@ impl Batch {
         self.rescan |= later.rescan;
         self.rules |= later.rules;
         self.git |= later.git;
+        self.restart |= later.restart;
         self.tree |= later.tree;
         for change in later.changes {
             match self.changes.iter_mut().find(|known| known.path == change.path) {
@@ -259,11 +265,14 @@ pub struct Sorter {
     root: PathBuf,
     git_folders: Vec<PathBuf>,
     ignores: Ignores,
+    /// The folders the system was asked to leave out. It tells of
+    /// everything that is listed only while they stay ignored.
+    left_out: Vec<PathBuf>,
 }
 
 impl Sorter {
     pub fn new(root: &Path, git_folders: Vec<PathBuf>) -> Self {
-        Self { root: root.to_path_buf(), git_folders, ignores: Ignores::new(root) }
+        Self { root: root.to_path_buf(), git_folders, ignores: Ignores::new(root), left_out: Vec::new() }
     }
 
     /// The folders right in the open folder that are ignored, `target/`
@@ -282,6 +291,7 @@ impl Sorter {
             .collect();
         folders.sort();
         folders.truncate(8);
+        self.left_out = folders.clone();
         folders
     }
 
@@ -310,6 +320,12 @@ impl Sorter {
                 continue;
             }
             if relative.starts_with(".git") {
+                if relative == Path::new(".git/info/exclude") {
+                    // What git excludes is listed as `.gitignore` is.
+                    self.ignores.forget();
+                    batch.rules = true;
+                    continue;
+                }
                 // `.git` is a file in a worktree: what it points to moved.
                 batch.git |= relative == Path::new(".git") || is_git_state(relative.strip_prefix(".git").unwrap_or(relative));
                 continue;
@@ -320,20 +336,29 @@ impl Sorter {
                 batch.rules = true;
             }
             let moved = flags & (ITEM_CREATED | ITEM_REMOVED | ITEM_RENAMED) != 0;
-            match self.ignores.ignored(relative, flags & ITEM_IS_DIR != 0) {
-                None => {}
-                // What is ignored is not listed, but the tree shows the
-                // topmost of it.
-                Some(false) => {
-                    batch.tree |= moved;
-                    continue;
-                }
-                Some(true) => continue,
+            let is_dir = flags & ITEM_IS_DIR != 0;
+            if self.drop_ignored(relative, is_dir, moved, &mut batch) {
+                continue;
             }
-            let now = match std::fs::symlink_metadata(path) {
+            let found = std::fs::symlink_metadata(path);
+            let now = match &found {
                 Ok(found) if found.is_file() => Now::File,
                 Ok(found) if found.is_dir() => Now::Folder,
                 _ => Now::Gone,
+            };
+            // The list of files, and the search's cache, know a file by
+            // the name it has on disk; the system tells of a change by the
+            // name it was made through, which on most Macs may be spelled
+            // with other capitals, or with its accents composed otherwise.
+            let spelled = spelled_on_disk(path, now == Now::Gone);
+            let relative = match spelled.strip_prefix(&self.root) {
+                Ok(spelled) if spelled != relative => {
+                    if self.drop_ignored(spelled, is_dir, moved, &mut batch) {
+                        continue;
+                    }
+                    spelled
+                }
+                _ => relative,
             };
             match seen.get(relative) {
                 Some(&at) => batch.changes[at].moved |= moved,
@@ -343,8 +368,39 @@ impl Sorter {
                 }
             }
         }
+        if batch.rules {
+            let Self { root, ignores, left_out, .. } = self;
+            batch.restart = left_out
+                .iter()
+                .any(|folder| folder.strip_prefix(&*root).is_ok_and(|name| ignores.ignored(name, true).is_none()));
+        }
         batch
     }
+
+    /// Whether `relative` is ignored, and so not told of; notes what the
+    /// tree shows of it.
+    fn drop_ignored(&mut self, relative: &Path, is_dir: bool, moved: bool, batch: &mut Batch) -> bool {
+        match self.ignores.ignored(relative, is_dir) {
+            None => false,
+            // What is ignored is not listed, but the tree shows the
+            // topmost of it.
+            Some(false) => {
+                batch.tree |= moved;
+                true
+            }
+            Some(true) => true,
+        }
+    }
+}
+
+/// `path`, which is absolute, as the disk spells it. The last part of a
+/// path that is gone, or is a link, is left as it is: there is nothing to
+/// ask about, or asking would follow the link.
+fn spelled_on_disk(path: &Path, gone_or_link: bool) -> PathBuf {
+    let whole = if gone_or_link { None } else { std::fs::canonicalize(path).ok() };
+    whole
+        .or_else(|| Some(std::fs::canonicalize(path.parent()?).ok()?.join(path.file_name()?)))
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// A stream of FSEvents on a folder, sorted into batches that go to the
@@ -617,6 +673,53 @@ mod tests {
         let added = std::process::Command::new("git").arg("-C").arg(&main.root).args(["worktree", "add", "-q"]).arg(&tree).output().unwrap();
         assert!(added.status.success());
         assert_eq!(git_folders(&tree), [main.path(".git/worktrees/tree"), main.path(".git")]);
+    }
+
+    /// Sorts events as the system would tell of them, each with the
+    /// flags of a file written in place, or a folder's.
+    fn sort_written(sorter: &mut Sorter, paths: &[PathBuf]) -> Batch {
+        sorter.sort(paths.iter().map(|path| (path.as_path(), flag::ITEM_MODIFIED | if path.is_dir() { flag::ITEM_IS_DIR } else { 0 })))
+    }
+
+    #[test]
+    fn a_file_written_through_its_name_in_other_capitals_is_told_by_its_own() {
+        // Most Macs' disks hold one file for "a.rs" and "A.RS", and the
+        // system tells of a write by the name it was written through.
+        let folder = TempProject::new(&[("Sub/abc.rs", ""), ("Sub/caf\u{e9}.rs", "")]);
+        if !folder.path("SUB/ABC.RS").exists() {
+            return;
+        }
+        let mut sorter = Sorter::new(&folder.root, Vec::new());
+        let batch = sort_written(&mut sorter, &[folder.path("SUB/ABC.RS"), folder.path("sub/cafe\u{301}.rs")]);
+        let told: Vec<&Path> = batch.changes.iter().map(|change| change.path.as_path()).collect();
+        assert_eq!(told, [Path::new("Sub/abc.rs"), Path::new("Sub/caf\u{e9}.rs")]);
+    }
+
+    #[test]
+    fn a_change_to_what_git_excludes_changes_the_rules() {
+        let folder = TempProject::new(&[("a.rs", ""), (".git/info/exclude", "a.rs\n")]);
+        let mut sorter = Sorter::new(&folder.root, Vec::new());
+        assert!(sort_written(&mut sorter, &[folder.path("a.rs")]).changes.is_empty());
+        folder.write(".git/info/exclude", "");
+        let batch = sort_written(&mut sorter, &[folder.path(".git/info/exclude"), folder.path("a.rs")]);
+        assert!(batch.rules);
+        assert_eq!(batch.changes.iter().map(|change| change.path.as_path()).collect::<Vec<_>>(), [Path::new("a.rs")]);
+    }
+
+    #[test]
+    fn a_folder_left_out_that_is_no_longer_ignored_asks_for_a_new_watcher() {
+        let folder = TempProject::new(&[(".gitignore", "target/\n*.log\n"), ("target/a.rs", ""), ("a.rs", "")]);
+        let mut sorter = Sorter::new(&folder.root, Vec::new());
+        assert_eq!(sorter.left_out(), [folder.path("target")]);
+        // Other rules change: what is left out is still ignored.
+        folder.write(".gitignore", "target/\n");
+        assert!(!sort_written(&mut sorter, &[folder.path(".gitignore")]).restart);
+        // It is not any more: the system would not tell of what is
+        // written in it, so the watcher is no longer to be trusted.
+        folder.write(".gitignore", "");
+        let batch = sort_written(&mut sorter, &[folder.path(".gitignore")]);
+        assert!(batch.rules && batch.restart);
+        assert!(!batch.is_empty());
     }
 
     #[test]

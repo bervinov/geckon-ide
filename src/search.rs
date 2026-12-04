@@ -301,7 +301,7 @@ pub fn replace_in_files(
         let written = fs::write(&file, new_text);
         // Whatever came of it, what was kept of the file may be out of
         // date now.
-        text_cache().forget(std::slice::from_ref(&file));
+        text_cache().forget_written(std::slice::from_ref(&file));
         match written {
             Ok(()) => {
                 done.matches += matches.len();

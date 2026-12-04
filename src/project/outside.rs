@@ -36,6 +36,17 @@ pub struct DiskChanges {
     pub everything: bool,
 }
 
+/// The folders whose files are being listed off the main thread, each
+/// with the number of its latest listing. Only the latest answer for a
+/// folder is taken, and only if nothing changed in the folder since that
+/// listing began: a listing that read the disk before a change the
+/// watcher has told of since would put back what the change took away.
+#[derive(Default)]
+pub(super) struct Listings {
+    next: u64,
+    pending: HashMap<PathBuf, u64>,
+}
+
 /// The watcher of the open folder, and the work that follows what it tells.
 pub(super) struct Watching {
     /// The folder watched, as the search's cache of text knows it.
@@ -96,6 +107,7 @@ impl Project {
     /// Starts watching the open folder, in place of any folder watched before.
     pub(super) fn watch(&mut self, cx: &mut Context<Self>) {
         self.watching = None;
+        self.listings = Listings::default();
         let Some(root) = self.root.clone().filter(|_| watching_wanted(cx)) else {
             return;
         };
@@ -165,6 +177,11 @@ impl Project {
         let Some(root) = self.root.clone() else {
             return;
         };
+        if batch.restart {
+            // A folder the system was told to leave out is no longer
+            // ignored: a new watcher is told of everything listed now.
+            self.watch(cx);
+        }
         if batch.rescan {
             self.read_tabs_again(cx);
             self.relist(cx);
@@ -194,10 +211,24 @@ impl Project {
             self.relist(cx);
             true
         } else {
+            // A folder being listed in which something changed since is
+            // listed again: the listing under way may have read it before.
+            let mut to_list: Vec<PathBuf> = self
+                .listings
+                .pending
+                .keys()
+                .filter(|folder| batch.changes.iter().any(|change| change.path.starts_with(folder) || folder.starts_with(&change.path)))
+                .cloned()
+                .collect();
             let followed = follow(&mut self.files, &batch.changes);
             paths.extend(followed.removed.iter().map(|file| root.join(file)));
             let listed = followed.added || !followed.removed.is_empty() || !followed.to_list.is_empty();
-            self.list_folders(followed.to_list, cx);
+            for folder in followed.to_list {
+                if !to_list.contains(&folder) {
+                    to_list.push(folder);
+                }
+            }
+            self.list_folders(to_list, cx);
             listed
         };
         if listed || batch.tree {
@@ -219,6 +250,8 @@ impl Project {
     /// when it is done. So a long burst of changes keeps at most one
     /// listing going, and one waiting.
     fn relist(&mut self, cx: &mut Context<Self>) {
+        // The whole listing takes in whatever the folders being listed hold.
+        self.listings.pending.clear();
         match &mut self.watching {
             Some(watching) if self.indexing.is_some() => watching.relist = true,
             _ => self.reindex(cx),
@@ -278,13 +311,25 @@ impl Project {
         let Some(root) = self.root.clone().filter(|_| !folders.is_empty()) else {
             return;
         };
+        let folders: Vec<(PathBuf, u64)> = folders
+            .into_iter()
+            .map(|folder| {
+                self.listings.next += 1;
+                self.listings.pending.insert(folder.clone(), self.listings.next);
+                (folder, self.listings.next)
+            })
+            .collect();
         let listing_root = root.clone();
         let listed = cx.background_spawn(async move {
             folders
                 .into_iter()
-                .map(|folder| {
-                    let files: Vec<PathBuf> = walk(&root.join(&folder)).into_iter().map(|file| folder.join(file)).collect();
-                    (folder, files)
+                .map(|(folder, number)| {
+                    // A folder that has become a file meanwhile lists as
+                    // the file itself, by an empty name: it is told of
+                    // apart, as a file.
+                    let files: Vec<PathBuf> =
+                        walk(&root.join(&folder)).into_iter().filter(|file| !file.as_os_str().is_empty()).map(|file| folder.join(file)).collect();
+                    (folder, number, files)
                 })
                 .collect::<Vec<_>>()
         });
@@ -295,9 +340,13 @@ impl Project {
                 if this.root.as_ref() != Some(&listing_root) {
                     return;
                 }
-                let files = Arc::make_mut(&mut this.files);
                 let mut changed = false;
-                for (folder, found) in listed {
+                for (folder, number, found) in listed {
+                    if this.listings.pending.get(&folder) != Some(&number) {
+                        continue;
+                    }
+                    this.listings.pending.remove(&folder);
+                    let files = Arc::make_mut(&mut this.files);
                     let at = under(files, &folder);
                     if files[at.clone()] != found[..] {
                         files.splice(at, found);
@@ -426,13 +475,34 @@ fn follow(files: &mut Arc<Vec<PathBuf>>, changes: &[Change]) -> Followed {
 /// Lets the search's cache of text go of whatever `batch` says changed
 /// under `root`; of all of the folder if the system lost track.
 fn forget_kept_text(cache: &crate::search::TextCache, root: &Path, batch: &Batch) {
+    if batch.restart {
+        // The watcher no longer hears of every listed file: until a new
+        // one runs, every kept text is checked against the disk.
+        cache.set_watched(root, false);
+    } else if batch.rules {
+        // While a file was ignored the watcher did not tell of what was
+        // written to it, and now it may be listed again.
+        cache.check_again(root);
+    }
     if batch.rescan {
         cache.forget(&[root.to_path_buf()]);
     } else if !batch.changes.is_empty() {
-        let paths: Vec<PathBuf> = batch.changes.iter().map(|change| root.join(&change.path)).collect();
-        cache.forget(&paths);
+        // A file written in place cannot have had anything kept inside
+        // it; anything else may have.
+        let (written, moved): (Vec<&Change>, Vec<&Change>) = batch.changes.iter().partition(|change| change.now == Now::File && !change.moved);
+        for (changes, inside) in [(written, false), (moved, true)] {
+            let paths: Vec<PathBuf> = changes.iter().map(|change| root.join(&change.path)).collect();
+            match (paths.is_empty(), inside) {
+                (true, _) => {}
+                (false, true) => cache.forget(&paths),
+                (false, false) => cache.forget_written(&paths),
+            }
+        }
     }
 }
+
+#[cfg(test)]
+mod stress;
 
 #[cfg(test)]
 mod tests {
@@ -518,5 +588,97 @@ mod tests {
         cache.fill(&folder.root, &files, || false);
         forget_kept_text(&cache, &folder.root, &Batch { rescan: true, ..Batch::default() });
         assert_eq!(cache.held().files, 0);
+    }
+
+    #[gpui::test(iterations = 30)]
+    fn a_folder_listed_while_its_files_change_is_listed_as_it_ends_up(cx: &mut gpui::TestAppContext) {
+        use crate::project::testing::TempProject;
+        let folder = TempProject::new(&[("a.rs", "")]);
+        let project = cx.new(|_| Project::new());
+        project.update(cx, |project, cx| project.set_root(&folder.root, cx).unwrap());
+        cx.run_until_parked();
+        let files = |cx: &mut gpui::TestAppContext| project.read_with(cx, |project, _| project.files.iter().map(|file| file.display().to_string()).collect::<Vec<_>>());
+        assert_eq!(files(cx), ["a.rs"]);
+
+        // A folder is moved in, and its files are listed off the main
+        // thread. Meanwhile, at a moment of the executor's choosing, one
+        // of them goes, another comes, and the watcher tells of both.
+        folder.write("n/x.rs", "");
+        folder.write("n/y.rs", "");
+        project.update(cx, |project, cx| project.outside_changes(Batch { changes: vec![change("n", Now::Folder, true)], ..Batch::default() }, cx));
+        let (root, changing) = (folder.root.clone(), project.downgrade());
+        cx.spawn(|mut cx| async move {
+            std::fs::remove_file(root.join("n/x.rs")).unwrap();
+            std::fs::write(root.join("n/z.rs"), "").unwrap();
+            let told = Batch { changes: vec![change("n/x.rs", Now::Gone, true), change("n/z.rs", Now::File, true)], ..Batch::default() };
+            changing.update(&mut cx, |project, cx| project.outside_changes(told, cx)).unwrap();
+        })
+        .detach();
+        cx.run_until_parked();
+        assert_eq!(files(cx), ["a.rs", "n/y.rs", "n/z.rs"]);
+    }
+
+    /// A cache that a watcher keeps current, as the window's is, and a
+    /// way to read one file through it as a search would.
+    fn watched_cache(folder: &crate::project::testing::TempProject) -> crate::search::TextCache {
+        let cache = crate::search::TextCache::new(crate::search::cache::DEFAULT_CAP_BYTES, std::time::Duration::ZERO);
+        cache.set_watched(&folder.root, true);
+        cache
+    }
+
+    fn text_of(cache: &crate::search::TextCache, folder: &crate::project::testing::TempProject, path: &str) -> Option<String> {
+        let files = [PathBuf::from(path)];
+        cache.reader(&folder.root, &files).text(0).map(|text| text.to_string())
+    }
+
+    #[test]
+    fn a_file_written_while_it_was_ignored_is_read_again_when_the_rules_change() {
+        use crate::project::testing::TempProject;
+        let folder = TempProject::new(&[(".gitignore", ""), ("a.rs", "one")]);
+        let cache = watched_cache(&folder);
+        assert_eq!(text_of(&cache, &folder, "a.rs").as_deref(), Some("one"));
+        // Ignored for a while, during which the watcher does not tell of
+        // what is written to it; then listed again.
+        folder.write(".gitignore", "a.rs\n");
+        folder.write("a.rs", "two");
+        folder.write(".gitignore", "");
+        forget_kept_text(&cache, &folder.root, &Batch { rules: true, changes: vec![change(".gitignore", Now::File, false)], ..Batch::default() });
+        assert_eq!(text_of(&cache, &folder, "a.rs").as_deref(), Some("two"));
+        // Checked once, it is trusted again.
+        assert!(cache.is_watched(&folder.root));
+    }
+
+    #[test]
+    fn a_watcher_that_no_longer_hears_of_everything_is_not_trusted() {
+        use crate::project::testing::TempProject;
+        let folder = TempProject::new(&[("target/a.rs", "one")]);
+        let cache = watched_cache(&folder);
+        assert_eq!(text_of(&cache, &folder, "target/a.rs").as_deref(), Some("one"));
+        forget_kept_text(&cache, &folder.root, &Batch { rules: true, restart: true, ..Batch::default() });
+        assert!(!cache.is_watched(&folder.root));
+        folder.write("target/a.rs", "two");
+        assert_eq!(text_of(&cache, &folder, "target/a.rs").as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn what_is_kept_inside_a_folder_goes_with_it_whatever_else_was_kept_by_its_name() {
+        use crate::project::testing::TempProject;
+        let folder = TempProject::new(&[("a", "a file")]);
+        // Kept as a file before the folder was watched, and then made a
+        // folder: what was kept of the file stays, out of date, as nobody
+        // asks for it again.
+        let cache = crate::search::TextCache::new(crate::search::cache::DEFAULT_CAP_BYTES, std::time::Duration::ZERO);
+        assert_eq!(text_of(&cache, &folder, "a").as_deref(), Some("a file"));
+        std::fs::remove_file(folder.path("a")).unwrap();
+        folder.write("a/b.rs", "one");
+        cache.set_watched(&folder.root, true);
+        assert_eq!(text_of(&cache, &folder, "a/b.rs").as_deref(), Some("one"));
+        // The folder is moved away and another moved in by the same name,
+        // which the system tells as one change to the folder.
+        std::fs::rename(folder.path("a"), folder.path("gone")).unwrap();
+        folder.write("c/b.rs", "two");
+        std::fs::rename(folder.path("c"), folder.path("a")).unwrap();
+        forget_kept_text(&cache, &folder.root, &Batch { changes: vec![change("a", Now::Folder, true), change("c", Now::Gone, true)], ..Batch::default() });
+        assert_eq!(text_of(&cache, &folder, "a/b.rs").as_deref(), Some("two"));
     }
 }
