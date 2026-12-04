@@ -225,8 +225,10 @@ struct Folder {
     files: Arc<Vec<PathBuf>>,
     /// Whether `files` is in the order the listing gives and written as it
     /// writes paths, so that a file is found in it by halving. It always is
-    /// in the editor.
-    sorted: bool,
+    /// in the editor. Found out only when it is needed: going through
+    /// 100,000 paths takes a few milliseconds, which a search need not wait
+    /// for.
+    sorted: Option<bool>,
     /// One for each of `files`, or none while nothing is kept.
     slots: Vec<Slot>,
     pieces: Vec<Option<Piece>>,
@@ -242,7 +244,7 @@ struct Folder {
 impl Folder {
     fn new(files: Arc<Vec<PathBuf>>) -> Self {
         Self {
-            sorted: is_sorted(&files),
+            sorted: None,
             files,
             slots: Vec::new(),
             pieces: Vec::new(),
@@ -251,6 +253,10 @@ impl Folder {
             bytes: 0,
             used: Instant::now(),
         }
+    }
+
+    fn sorted(&mut self) -> bool {
+        *self.sorted.get_or_insert_with(|| is_sorted(&self.files))
     }
 
     /// Lets go of what `slot` holds; the slot itself is left as it is.
@@ -285,15 +291,16 @@ impl Folder {
         if Arc::ptr_eq(&self.files, files) {
             return;
         }
+        let was_sorted = self.kept > 0 && self.sorted();
         let old_files = std::mem::replace(&mut self.files, files.clone());
         let old_slots = std::mem::take(&mut self.slots);
-        let was_sorted = std::mem::replace(&mut self.sorted, is_sorted(files));
+        self.sorted = None;
         if self.kept == 0 {
             return;
         }
         let mut slots = vec![NO_SLOT; files.len()];
         let kept = old_slots.into_iter().enumerate().filter(|(_, slot)| slot.is_kept());
-        if was_sorted && self.sorted {
+        if was_sorted && self.sorted() {
             // Both lists in the same order: one pass over each.
             let mut at = 0;
             for (old, slot) in kept {
@@ -327,7 +334,8 @@ impl Folder {
             return;
         }
         let files = self.files.clone();
-        let exact = if self.sorted {
+        let sorted = self.sorted();
+        let exact = if sorted {
             files.binary_search_by(|file| compare_paths(file, path)).ok()
         } else {
             files.iter().position(|file| file == path)
@@ -338,7 +346,7 @@ impl Folder {
             // goes. In a sorted list that is all in one run, which starts
             // where the path itself would be; a change of many new files
             // would otherwise look through the whole list for each.
-            None if self.sorted && is_plain(path) => {
+            None if sorted && is_plain(path) => {
                 let first = files.partition_point(|file| compare_paths(file, path).is_lt());
                 for (at, file) in files.iter().enumerate().skip(first) {
                     if !file.starts_with(path) {
