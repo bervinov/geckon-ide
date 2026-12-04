@@ -19,6 +19,7 @@ pub const RUN_COMMAND: &str = "run_command";
 pub const PROBLEMS: &str = "problems";
 pub const FIND_DEFINITION: &str = "find_definition";
 pub const FIND_REFERENCES: &str = "find_references";
+pub const DEBUG: &str = "debug";
 
 /// The largest file handed to the model whole. Beyond this one read would
 /// cost tens of thousands of tokens.
@@ -215,7 +216,75 @@ pub fn definitions(has_folder: bool) -> Vec<Value> {
              that every caller can be brought in line. If no language server covers the \
              file, the answer says so; fall back on search_files then.",
         ),
+        debug_tool(),
     ]
+}
+
+/// The tool that runs the project's program under the debugger.
+fn debug_tool() -> Value {
+    json!({
+        "name": DEBUG,
+        "description": "Run the project's program under the debugger and look into it where it \
+            stops, instead of guessing or adding prints. Use it when a program or a test \
+            gives a wrong result or crashes and reading the code has not shown why. \
+            action start builds the program and runs it with the breakpoints you give; the \
+            user is asked to allow that first, as with run_command. Every action returns \
+            once the program stops or ends, and says where it stopped, the code around \
+            that line, the calls that led there, the local variables, and what it printed. \
+            Then continue, step_over, step_into and step_out let it go on to the next stop; \
+            evaluate works out an expression where it stands, such as a field, an element, \
+            a length or a call; wait waits longer for a program that has not stopped yet; \
+            pause stops it where it is; stop ends the session and takes away the \
+            breakpoints you set, so call it when you are done. Breakpoints can be given \
+            with any action. A panic or an uncaught error stops the program where it \
+            happens. The user watches all of it in the debug panel. What is debugged comes \
+            from .geckon/debug.json, or in a Cargo project from its programs; where there \
+            are several, name one in configuration (the answer lists them if you do not). \
+            The program is built from the files on disk: your edits are not in it until \
+            the user saves them.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["start", "continue", "step_over", "step_into", "step_out", "evaluate", "wait", "pause", "stop"]
+                },
+                "breakpoints": {
+                    "type": "array",
+                    "description": "Lines to stop at, added to those already set.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "The file, relative to the project root."
+                            },
+                            "line": {
+                                "type": "integer",
+                                "description": "The line, counted from one. Choose a line with code on it."
+                            },
+                            "condition": {
+                                "type": "string",
+                                "description": "Stop only when this expression, in the program's language, is true there."
+                            }
+                        },
+                        "required": ["path", "line"],
+                        "additionalProperties": false
+                    }
+                },
+                "configuration": {
+                    "type": "string",
+                    "description": "For start: the name of what to debug, where there are several."
+                },
+                "expression": {
+                    "type": "string",
+                    "description": "For evaluate: the expression to work out."
+                }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        }
+    })
 }
 
 /// The definition of a tool that asks about a name at a place in a file.
@@ -428,7 +497,7 @@ mod tests {
         assert_eq!(names(false), [EDIT_FILE]);
         assert_eq!(
             names(true),
-            [EDIT_FILE, CREATE_FILE, READ_FILE, LIST_FILES, SEARCH_FILES, RUN_COMMAND, PROBLEMS, FIND_DEFINITION, FIND_REFERENCES]
+            [EDIT_FILE, CREATE_FILE, READ_FILE, LIST_FILES, SEARCH_FILES, RUN_COMMAND, PROBLEMS, FIND_DEFINITION, FIND_REFERENCES, DEBUG]
         );
     }
 

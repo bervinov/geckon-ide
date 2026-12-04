@@ -28,6 +28,8 @@ use crate::editor::{Editor, EditorEvent, Terms};
 use crate::lsp::{self, Connection};
 use crate::project::Project;
 
+mod agent;
+
 /// How long a build may take before it is given up.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// A start that has taken this long is probably waiting for the user: the
@@ -633,6 +635,12 @@ pub struct Debugger {
     output: Vec<OutputLine>,
     /// Whether the last line of the output is still being added to.
     output_open: bool,
+    /// How many lines of output there have been in all, those dropped
+    /// from the start included: a mark to tell what is new since.
+    output_total: usize,
+    /// Whether all there is to show of the stop the program is at has come
+    /// in: the stack, and the variables of the frame shown.
+    looked_into: bool,
     /// What the adapter said of its own setting up, before the program
     /// ran. It is worth reading only if the start comes to nothing.
     setup_notes: String,
@@ -699,6 +707,8 @@ impl Debugger {
             output_open: false,
             setup_notes: String::new(),
             exit_code: None,
+            output_total: 0,
+            looked_into: false,
             start_adapter,
             find_launches,
         };
@@ -1463,6 +1473,7 @@ impl Debugger {
         let Some(session) = self.session.clone() else {
             return;
         };
+        self.looked_into = false;
         let run = self.run;
         let threads = session.request("threads", json!({}));
         self.loading_variables.clear();
@@ -1548,7 +1559,10 @@ impl Debugger {
                 let shown = this.frames.iter().position(readable).or((!this.frames.is_empty()).then_some(0));
                 match shown {
                     Some(frame) => this.select_frame(frame, cx),
-                    None => cx.notify(),
+                    None => {
+                        this.looked_into = true;
+                        cx.notify()
+                    }
                 }
             })
             .ok();
@@ -1610,6 +1624,7 @@ impl Debugger {
         let run = self.run;
         self.variables.clear();
         self.loading_variables.clear();
+        self.looked_into = false;
         let asked = session.request("scopes", json!({"frameId": frame}));
         let task = cx.spawn(async move |this, cx| {
             let Ok(answer) = asked.await else {
@@ -1650,6 +1665,13 @@ impl Debugger {
                     loading.await;
                 }
             }
+            this.update(cx, |this, cx| {
+                if this.run == run {
+                    this.looked_into = true;
+                    cx.notify();
+                }
+            })
+            .ok();
         });
         self.loading_variables.push(task);
     }
@@ -1847,6 +1869,7 @@ impl Debugger {
         self.frames.clear();
         self.frame = None;
         self.variables.clear();
+        self.looked_into = false;
         self.unmark(cx);
         cx.notify();
     }
@@ -1952,6 +1975,7 @@ impl Debugger {
         self.left = None;
         self.at_breakpoint = false;
         self.input = None;
+        self.looked_into = false;
         self.unmark(cx);
     }
 
@@ -1977,15 +2001,22 @@ impl Debugger {
     /// Works out an expression where the program stands, and shows what it
     /// comes to with the output.
     pub fn evaluate(&mut self, expression: &str, cx: &mut Context<Self>) {
+        self.work_out(expression, cx).detach();
+    }
+
+    /// Works out an expression in the frame on show, shows what it comes
+    /// to with the output, and gives it, or why it could not be worked out.
+    pub fn work_out(&mut self, expression: &str, cx: &mut Context<Self>) -> Task<Result<String, String>> {
         let expression = expression.trim();
         if expression.is_empty() {
-            return;
+            return Task::ready(Err("The expression is empty.".to_string()));
         }
         self.add_output(OutputKind::Asked, &format!("> {expression}\n"));
         let Some(session) = self.session.clone().filter(|_| self.state == State::Stopped) else {
-            self.note("Nothing can be worked out unless the program is stopped.");
+            let reason = "Nothing can be worked out unless the program is stopped.";
+            self.note(reason);
             cx.notify();
-            return;
+            return Task::ready(Err(reason.to_string()));
         };
         let mut arguments = json!({"expression": expression, "context": "repl"});
         if let Some(frame) = self.frame.and_then(|frame| self.frames.get(frame)) {
@@ -1993,26 +2024,28 @@ impl Debugger {
         }
         let run = self.run;
         let asked = session.request("evaluate", arguments);
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let Ok(answer) = asked.await else {
-                return;
-            };
+            let ended = || "The session ended before the answer came.".to_string();
+            let answer = asked.await.map_err(|_| ended())?;
             this.update(cx, |this, cx| {
                 if this.run != run {
-                    return;
+                    return Err(ended());
                 }
-                if answer["success"] == false {
-                    this.add_output(OutputKind::Error, &format!("{}\n", failure(&answer)));
+                let outcome = if answer["success"] == false {
+                    let reason = failure(&answer);
+                    this.add_output(OutputKind::Error, &format!("{reason}\n"));
+                    Err(reason)
                 } else {
-                    let result = answer["body"]["result"].as_str().unwrap_or_default();
-                    this.add_output(OutputKind::Note, &format!("{}\n", shortened(result)));
-                }
+                    let result = shortened(answer["body"]["result"].as_str().unwrap_or_default());
+                    this.add_output(OutputKind::Note, &format!("{result}\n"));
+                    Ok(result)
+                };
                 cx.notify();
+                outcome
             })
-            .ok();
+            .map_err(|_| ended())?
         })
-        .detach();
-        cx.notify();
     }
 
     /// The pointer rests on a name in a tab: if the program stands in that
@@ -2094,7 +2127,10 @@ impl Debugger {
             let piece = piece.strip_suffix('\r').unwrap_or(piece);
             match self.output.last_mut().filter(|_| self.output_open) {
                 Some(last) => last.text.push_str(piece),
-                None => self.output.push(OutputLine { kind, text: piece.to_string() }),
+                None => {
+                    self.output.push(OutputLine { kind, text: piece.to_string() });
+                    self.output_total += 1;
+                }
             }
             self.output_open = false;
         }

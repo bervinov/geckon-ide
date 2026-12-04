@@ -4,15 +4,17 @@ Written 2026-12-04, after the git, debugger, problems and keys work. It covers
 roughly the next six working sessions. It is a plan, not a promise: each stage
 ends with a check, and what the check finds may reorder what follows.
 
-Status, 2026-12-04, end of day: stages 1 to 4 are done, in code and under
-test; of stages 5 and 6, what needs neither the screen nor an Apple account is
-done. What is left is yours: stage 0 (commits, a remote, a look at the
-screen), the on-screen benchmark and a day of use (stage 5), and signing and
-updates (stage 6). Everything since commit `a2ee743` is still uncommitted.
+Status, 2026-12-04, late: stages 1 to 4 are done, in code and under test; of
+stages 5 and 6, what needs neither the screen nor an Apple account is done.
+Everything is committed and on GitHub (`bervinov/geckon-ide`, MIT). What is
+left is yours: the walk through the app (`docs/walkthrough.md`), the
+on-screen benchmark and a day of use (stage 5), and signing and updates
+(stage 6). Of stage 7, the agent's debugger is done; the speed and file
+watching items after it are next.
 
 ## Where geckon stands
 
-About 44,000 lines of Rust on GPUI, 285 tests, and 14 more that are run by
+About 44,600 lines of Rust on GPUI, 287 tests, and 14 more that are run by
 hand: the ones that need a real language server or debugger, and the
 measurements.
 
@@ -22,17 +24,16 @@ measurements.
 | Languages | tree-sitter colours for 14 languages; LSP for Rust, Go, C/C++, Python, TypeScript: completion, hover, rename, format, quick fixes, references, problems list | language extensions |
 | Git | changes, side-by-side diff, commit of files or single changes, discard or revert one change, branches, push/pull/fetch and fetch in the background, blame, history of the branch and of a file, merge conflicts, stash | rebase, a graph of branches |
 | Debugging | DAP with LLDB: breakpoints with conditions and hit counts, stepping, variables, run to cursor, stdin | other adapters tested for real |
-| AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching | the agent using the debugger, checks against a real model |
+| AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching | checks against a real model |
 | App | settings file and screen, start screen, own keys, themes, session, terminal, benchmark harness, headless measurements, recovery of unsaved text, crash log, optional auto-save | updates, signing |
 
 ## What the survey found
 
 Four things matter more than any missing feature.
 
-1. **Most of the work is not committed.** The repository has 6 commits. On top
-   of them sit, at the end of 2026-12-04, about 14,000 changed lines in
-   tracked files and 28 files, some 11,700 lines, git has never seen, with no
-   remote. One wrong command loses weeks.
+1. **Most of the work was not committed.** The repository had 6 commits, and
+   on top of them about 14,000 changed lines and 28 files git had never seen,
+   with no remote. Since late 2026-12-04 all of it is committed and pushed.
 2. **Nobody has looked at it.** Every check so far reads state: what a panel
    would say, where the cursor is. No check looks at pixels, and screen access
    was declined, so layout, colour and clipping defects are unknown, not absent.
@@ -61,14 +62,16 @@ then fill the gaps that hurt in daily use, then measure.
 
 ## Stages
 
-### 0. Safe ground (half a session, partly yours)
+### 0. Safe ground (mostly done 2026-12-04; the walk is yours)
 
-- Commit what exists, in a handful of commits by area. Yours to say.
-- A remote, if you want one. Yours to set up.
-- A 30-minute walk through the app with a checklist I write, so the visual
-  defects become a list.
+- Done: committed in three commits (the vendored GPUI alone, then the rest of
+  the code, then this roadmap; by area did not build commit by commit, the
+  files lean on one another too much), author email moved to GitHub's
+  noreply address, pushed to `github.com/bervinov/geckon-ide`, MIT licence.
+- Left: a 30-minute walk through the app, `docs/walkthrough.md`, so the
+  visual defects become a list.
 
-Done when: `git status` is clean, and there is a list of what looked wrong.
+Done when: there is a list of what looked wrong.
 
 ### 1. Never lose text (done 2026-12-04)
 
@@ -276,6 +279,63 @@ Done:
 
 Left, and why: signing and notarisation need an Apple developer account, and
 updates need a signed app and somewhere to publish it. Both are yours.
+
+### 7. The agent checks its work with the debugger (first part done 2026-12-04)
+
+Why: "The direction" above says geckon's edge is an agent wired to the
+editor's own tools. It had the problems list and the terminal; the debugger,
+which exists and is under test, it could not touch. An agent that can stop a
+program where it misbehaves and read the values, instead of adding prints and
+guessing, is what neither a plugin nor a cloud agent gets.
+
+Done:
+
+- One tool, `debug`, with actions start, continue, step_over, step_into,
+  step_out, evaluate, wait, pause and stop, and breakpoints (file, line,
+  optional condition) with any of them. One tool rather than nine keeps the
+  toolbox, which is sent with every request, small. The code is in
+  `src/ai_panel/debugging.rs` and `src/debugger/agent.rs`.
+- Every action returns once the program has come to rest, or after a minute:
+  how it stopped, where, with the code around the line, the calls that led
+  there, the local variables, and what it printed since the last report.
+  A program still building or running after a minute is said to be so, and
+  wait, pause or stop are offered.
+- Starting needs the user's leave, as a shell command does; the card says
+  what is built and run and where it will stop. Steps after that need none.
+  What to debug is found as for F5; with several ways and none named, the
+  model is given their names.
+- It is the window's own debugger: the user sees the session in the debug
+  panel, the line in the editor, and the breakpoints in the gutter, and can
+  stop it. Stop takes away the breakpoints the assistant set, not the
+  user's.
+- Under test with the fake model and the fake adapter: a program that
+  averages wrongly is stopped at the division, the variables and an
+  evaluated divisor show the bug, it runs to the end, the session is
+  stopped, and the code is fixed. The test is
+  `the_assistant_finds_a_bug_with_the_debugger_and_fixes_it`.
+
+What the check found, and what is left:
+
+- Not yet tried with a real model, nor with the real LLDB adapter driven by
+  the assistant (the debugger's own real-LLDB tests pass, and run by hand).
+  Whether a model reaches for the tool unprompted, and how many steps it
+  takes, is the next thing to watch in your day of use.
+- The program is built from the files on disk, so the assistant's unsaved
+  edits are not in it. The model is told; a way for it to save its own
+  edits first would close the loop from a fix to a rerun, and is the
+  obvious follow-up if use shows it is missed.
+
+Then, in order, each for the reason given:
+
+1. Find in files faster, work-stealing over the files: the one measured slow
+   spot (1.9–2.5 s over 100,000 files); the batch version was slower.
+2. Outside changes through FSEvents instead of polling: they show at once,
+   not when the window is next in front.
+3. Review of more than the last turn: a review left half way is lost when
+   another turn changes files.
+
+The first part was done when, in a test, the agent was given a program with
+a bug, set a breakpoint, read a wrong value, and fixed the code: it was.
 
 ## Left out on purpose
 

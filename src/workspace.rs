@@ -622,7 +622,10 @@ impl Workspace {
 
         let ai_panel = cx.new(|cx| AiPanel::new(project.clone(), cx));
         // The assistant is told what the language servers know.
-        ai_panel.update(cx, |panel, _| panel.set_language_servers(language_servers.clone()));
+        ai_panel.update(cx, |panel, _| {
+            panel.set_language_servers(language_servers.clone());
+            panel.set_debugger(debugger.clone());
+        });
         // The servers of more tools the user has set up are started now,
         // so that they are up by the time the assistant is asked something.
         if let Some(file) = cx.try_global::<SettingsFile>().map(SettingsFile::mcp_servers) {

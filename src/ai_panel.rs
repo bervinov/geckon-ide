@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use crate::ai::{self, Client, Response, StreamEvent, ToolCall};
 use crate::buffer::Buffer;
 use crate::command;
+use crate::debugger::Debugger;
 use crate::editor::{Completion, CompletionView, Editor, EditorEvent, Severity};
 use crate::language_servers::LanguageServers;
 use crate::edits::{DiffLine, EditRequest, diff_lines, difference, locate};
@@ -45,6 +46,8 @@ use crate::settings::Settings;
 use crate::search::{Matcher, search_files};
 use crate::syntax::{self, Language, Token};
 use crate::tools;
+
+mod debugging;
 
 const PANEL: Role = Role::Panel;
 const BORDER: Role = Role::Border;
@@ -169,6 +172,12 @@ or run its tests. The user has to allow each command and sees it first, so run w
 needs and no more. Commands see the files on disk, not the unsaved edits in the editor: if you \
 have just changed files, ask the user to save them before you run something that depends on \
 the change.
+
+When a program does the wrong thing and the code does not show why, the debug tool runs it under \
+the editor's debugger: set breakpoints where the cause may be, start it, and read the values \
+where it stops, stepping or evaluating expressions as you go, instead of guessing or adding \
+prints. Like a command, starting it needs the user's leave; they watch it in the debug panel. \
+Stop the session when you have what you need.
 
 The user may have set up MCP servers, which give you more tools; theirs are the ones named \
 mcp__server__tool. Use them when the task calls for what they do. The user sees each call and \
@@ -542,6 +551,12 @@ pub struct AiPanel {
     /// The tools the user said may be called without asking, until geckon
     /// is closed.
     mcp_allowed: HashSet<String>,
+    /// The window's debugger, which the assistant may run the program
+    /// under; the breakpoints it set there itself; and a mark in the
+    /// program's output up to which it has been told.
+    debugger: Option<Entity<Debugger>>,
+    debug_breakpoints: Vec<(PathBuf, usize)>,
+    debug_mark: usize,
 }
 
 impl EventEmitter<AiPanelEvent> for AiPanel {}
@@ -617,6 +632,9 @@ impl AiPanel {
             mcp_starting: Vec::new(),
             mcp_generation: 0,
             mcp_allowed: HashSet::new(),
+            debugger: None,
+            debug_breakpoints: Vec::new(),
+            debug_mark: 0,
         };
         panel.follow_folder(cx);
         panel
@@ -1670,6 +1688,13 @@ impl AiPanel {
                 Ok(lookup) => return ToolRun::Later(lookup),
                 Err(refusal) => Err(refusal),
             },
+            tools::DEBUG => match self.debug(input, cx) {
+                Ok(debugging) => {
+                    cx.notify();
+                    return ToolRun::Later(debugging);
+                }
+                Err(refusal) => Err(refusal),
+            },
             name if name.starts_with("mcp__") => match self.call_mcp_tool(name, input, cx) {
                 Ok(call) => {
                     cx.notify();
@@ -2664,6 +2689,7 @@ impl AiPanel {
 
     fn render_command(&self, index: usize, card: &CommandCard, cx: &mut Context<Self>) -> gpui::Div {
         let (status, output): (SharedString, Option<&str>) = match &card.state {
+            CommandState::Asking(_) if card.tool.as_ref().is_some_and(|tool| tool.api_name.is_empty()) => ("Allow this?".into(), None),
             CommandState::Asking(_) if card.tool.is_some() => ("Call this tool?".into(), None),
             CommandState::Asking(_) => ("Run this command?".into(), None),
             CommandState::Running => ("Running…".into(), None),
@@ -2678,7 +2704,7 @@ impl AiPanel {
                 .child(link(("allow-command", index), "Allow").on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| this.answer_command(index, true, cx),
                 )))
-                .when(card.tool.is_some(), |this| {
+                .when(card.tool.as_ref().is_some_and(|tool| !tool.api_name.is_empty()), |this| {
                     this.child(link(("always-allow-tool", index), "Always allow").on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| this.always_allow_tool(index, cx),
                     )))
@@ -4080,7 +4106,7 @@ mod tests {
         let requests = bodies(server);
         assert_eq!(requests.len(), 8);
         // With a folder open the model is told about it and gets every tool.
-        assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 10);
         let blocks = requests[0]["messages"][0]["content"].as_array().unwrap();
         assert_eq!(
             blocks[0]["text"],
@@ -4422,6 +4448,154 @@ mod tests {
                 })
                 .collect();
             assert_eq!(states, ["The command succeeded.", "refused"]);
+        });
+    }
+
+    #[gpui::test]
+    fn the_assistant_finds_a_bug_with_the_debugger_and_fixes_it(cx: &mut TestAppContext) {
+        use crate::debugger::State;
+        use crate::debugger::testing::{launch, play};
+        use crate::project::testing::TempProject;
+
+        cx.executor().allow_parking();
+        let program = "fn average(values: &[i32]) -> i32 {\n    let total: i32 = values.iter().sum();\n    total / (values.len() as i32 + 1)\n}\n\nfn main() {\n    println!(\"{}\", average(&[2, 4, 6]));\n}\n";
+        let folder = TempProject::new(&[("main.rs", program)]);
+        let main = folder.path("main.rs");
+        let debug = |id: &str, input: Value| tool_call(id, tools::DEBUG, input);
+        let (url, server) = serve(vec![
+            // Stepping before there is anything to step is refused.
+            debug("t0", json!({"action": "step_over"})),
+            debug("t1", json!({"action": "start", "breakpoints": [{"path": "main.rs", "line": 3}]})),
+            debug("t2", json!({"action": "evaluate", "expression": "values.len() as i32 + 1"})),
+            debug("t3", json!({"action": "continue"})),
+            debug("t4", json!({"action": "stop"})),
+            tool_call("t5", tools::EDIT_FILE, json!({"path": "main.rs", "old_text": "values.len() as i32 + 1", "new_text": "values.len() as i32"})),
+            answer("The divisor counted one value too many; it is fixed."),
+        ]);
+        let project = cx.new(|_| Project::new());
+        project.update(cx, |project, cx| project.set_root(&folder.root, cx).unwrap());
+        let source = main.clone();
+        let debugger = cx.new(|cx| {
+            let mut debugger = Debugger::new(project.clone(), cx);
+            play(&mut debugger, vec![launch("Debug app", &folder.root)], move |mut adapter| {
+                let asked = adapter.begin(1);
+                assert_eq!(asked[0]["breakpoints"], json!([{"line": 3}]));
+                adapter.event("output", json!({"category": "stdout", "output": "starting\n"}));
+                adapter.event("stopped", json!({"reason": "breakpoint", "threadId": 1}));
+                let threads = adapter.expect("threads");
+                adapter.reply(&threads, json!({"threads": [{"id": 1, "name": "main"}]}));
+                let stack = adapter.expect("stackTrace");
+                adapter.reply(&stack, json!({"stackFrames": [
+                    {"id": 1, "name": "app::average", "source": {"path": source}, "line": 3},
+                    {"id": 2, "name": "app::main", "source": {"path": source}, "line": 7},
+                ]}));
+                let scopes = adapter.expect("scopes");
+                adapter.reply(&scopes, json!({"scopes": [{"name": "Locals", "variablesReference": 10}]}));
+                let locals = adapter.expect("variables");
+                adapter.reply(&locals, json!({"variables": [
+                    {"name": "values", "value": "size=3", "type": "&[i32]", "variablesReference": 11},
+                    {"name": "total", "value": "12", "type": "i32", "variablesReference": 0},
+                ]}));
+                let evaluate = adapter.expect("evaluate");
+                assert_eq!(evaluate["arguments"]["frameId"], 1);
+                adapter.reply(&evaluate, json!({"result": "4"}));
+                let go_on = adapter.expect("continue");
+                adapter.reply(&go_on, json!({}));
+                adapter.event("output", json!({"category": "stdout", "output": "3\n"}));
+                adapter.event("exited", json!({"exitCode": 0}));
+                adapter.event("terminated", json!({}));
+                let goodbye = adapter.expect("disconnect");
+                adapter.reply(&goodbye, json!({}));
+            });
+            debugger
+        });
+        let panel = cx.new(|cx| {
+            let mut panel = AiPanel::new(project.clone(), cx);
+            panel.connect = Box::new(move || Some(test_client(url.clone())));
+            panel.set_debugger(debugger.clone());
+            panel
+        });
+        panel.update(cx, |panel, cx| {
+            panel.input.update(cx, |input, cx| input.set_text("main prints 3, not 4. Why?", cx));
+            panel.submit(cx);
+        });
+
+        // Nothing runs until the user allows it, and they are shown what
+        // will be run and where it will stop.
+        let asking = |panel: &AiPanel| panel.entries.iter().position(|entry| matches!(entry, Entry::Command(card) if matches!(card.state, CommandState::Asking(_))));
+        wait_for(&panel, cx, |panel| asking(panel).is_some());
+        assert_eq!(debugger.read_with(cx, |debugger, _| debugger.state()), State::Idle);
+        let card = panel.read_with(cx, |panel, _| {
+            let card = asking(panel).unwrap();
+            let Entry::Command(CommandCard { command, tool: Some(tool), .. }) = &panel.entries[card] else {
+                unreachable!()
+            };
+            assert_eq!(command, "Debugger  ›  Debug app");
+            assert_eq!(tool.arguments, "run: app\nbreakpoints: main.rs:3");
+            card
+        });
+        panel.update(cx, |panel, cx| panel.answer_command(card, true, cx));
+        wait_for(&panel, cx, |panel| panel.pending.is_none());
+
+        let requests = bodies(server);
+        assert_eq!(requests.len(), 7);
+        let (refusal, is_error) = tool_result(&requests, 1);
+        assert!(is_error && refusal.starts_with("Nothing is being debugged."), "{refusal}");
+        let (stop, is_error) = tool_result(&requests, 2);
+        assert!(!is_error);
+        assert_eq!(
+            stop,
+            "Stopped at a breakpoint.\n\
+             \n\
+             It stands in app::average at main.rs:3.\n \
+             \x20   1  fn average(values: &[i32]) -> i32 {\n \
+             \x20   2      let total: i32 = values.iter().sum();\n\
+             >    3      total / (values.len() as i32 + 1)\n \
+             \x20   4  }\n \
+             \x20   5  \n \
+             \x20   6  fn main() {\n \
+             \x20   7      println!(\"{}\", average(&[2, 4, 6]));\n\
+             \n\
+             Calls, innermost first:\n\
+             > app::average  main.rs:3\n \
+             \x20app::main  main.rs:7\n\
+             \n\
+             Locals:\n \
+             \x20values: &[i32] = size=3\n \
+             \x20total: i32 = 12\n\
+             (To see inside a value, evaluate an expression such as a field, an element or a length.)\n\
+             \n\
+             What the program printed since the last report:\n\
+             starting\n"
+        );
+        assert_eq!(tool_result(&requests, 3), ("values.len() as i32 + 1 = 4".to_string(), false));
+        assert_eq!(tool_result(&requests, 4), ("The program finished.\n\nWhat the program printed since the last report:\n3\n".to_string(), false));
+        assert_eq!(tool_result(&requests, 5), ("The program had already ended. The breakpoint you set was taken away.".to_string(), false));
+        assert!(!tool_result(&requests, 6).1);
+
+        // The breakpoint is gone, the user's view of the session is as if
+        // they had run it, and the fix is in the tab, unsaved.
+        assert_eq!(debugger.read_with(cx, |debugger, _| debugger.breakpoints()), []);
+        let shown = debugger.read_with(cx, |debugger, _| debugger.output().iter().map(|line| line.text.clone()).collect::<Vec<_>>());
+        assert_eq!(shown, ["starting", "> values.len() as i32 + 1", "4", "3"]);
+        let tab = project.read_with(cx, |project, cx| project.tab_for_path(&main, cx).map(|tab| project.tabs()[tab].clone())).unwrap();
+        assert!(file_text(&tab, cx).contains("total / (values.len() as i32)\n"));
+        assert_eq!(folder.read("main.rs"), program);
+        panel.read_with(cx, |panel, _| {
+            let cards: Vec<(&str, &str)> = panel
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Command(CommandCard { command, state: CommandState::Finished { status, .. }, .. }) => Some((command.as_str(), status.as_str())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(cards, [
+                ("Debugger  ›  Debug app", "Stopped at a breakpoint."),
+                ("Debugger  ›  evaluate values.len() as i32 + 1", "values.len() as i32 + 1 = 4"),
+                ("Debugger  ›  continue", "The program finished."),
+                ("Debugger  ›  stop", "The program had already ended. The breakpoint you set was taken away."),
+            ]);
         });
     }
 

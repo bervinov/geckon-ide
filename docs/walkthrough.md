@@ -1,0 +1,102 @@
+# A walk through geckon on screen
+
+About 30 minutes. Every automated check reads geckon's state; none looks at
+pixels. This walk is for what only eyes find: text cut off, things that
+overlap, colours that cannot be read, focus that goes somewhere odd, a
+flicker, a pause.
+
+Before you start:
+
+- Build the app: `scripts/bundle.sh`, then open `dist/Geckon Code.app`.
+- Make a scratch copy to break things in, so that nothing here touches real
+  work: `git clone . /tmp/geckon-walk` (or any folder of your own).
+- Keep a note open. For each thing that looks wrong, write the step number,
+  what you saw and, if you can, take a screenshot (Cmd-Shift-4). Rough is fine.
+
+Each step says what to do, then what to look at. Keys are the defaults.
+
+## 1. First look (3 min)
+
+1. Open geckon with no folder. **Look:** the start screen. Is every line
+   readable, are the keys shown next to each thing right, is anything cut off
+   at the window's edge? Make the window narrow, then wide.
+2. Cmd-Shift-O and open `/tmp/geckon-walk`. **Look:** the file
+   tree, the empty editor area, the status bar. Anything misaligned?
+3. Cmd-Shift-P, type `theme`, switch the theme a few times. **Look:** does
+   any text become hard to read in one of them? Panels that keep the old
+   colour?
+
+## 2. Editing (6 min)
+
+4. Cmd-P, open `src/workspace.rs` (7,000 lines). **Look:** how long it takes
+   to appear, the colours, the line numbers, the sticky header at the top as
+   you scroll.
+5. Scroll fast with the trackpad top to bottom and back. **Look:** stutter,
+   blank frames, the scrollbar.
+6. Type a few lines, Cmd-D a word a few times, type over all the cursors.
+   **Look:** do all cursors blink and move together, is the selection colour
+   visible?
+7. Cmd-Alt-[ to fold a function, Cmd-Alt-] to unfold. **Look:** the fold
+   marker in the gutter, what the folded line shows.
+8. Cmd-F, search `fn `; then Cmd-Alt-F. **Look:** the find bar over the
+   text, the match highlights, the count.
+9. Alt-Z for line wrap, Cmd-= three times, Cmd-0. **Look:** wrapped lines,
+   the gutter at a bigger size.
+10. Cmd-\ to move the tab to a second pane. **Look:** both panes, the divider,
+    which one shows as focused.
+
+## 3. Language features (4 min)
+
+11. In a Rust file, hover a function name and wait; Cmd-I. **Look:** the
+    popup's size, its text, whether it covers what you are reading.
+12. Type `self.` somewhere and wait. **Look:** the completion list, the item
+    details, the selection.
+13. Break something on purpose (delete a `;`). **Look:** the squiggle, F8 to
+    jump to it, Cmd-Shift-M for the problems panel.
+14. Cmd-. on the problem. **Look:** the quick fix list.
+
+## 4. Git (6 min, in the scratch copy)
+
+15. Change two files and save. **Look:** the marks in the gutter, in the file
+    tree, in the tab titles.
+16. Ctrl-Shift-G. **Look:** the changes panel; open a file's diff from it.
+    Is the side-by-side view readable, are the colours of added and removed
+    lines clear?
+17. In the diff, F7 to the next change, Cmd-Alt-Z to revert one. **Look:**
+    what moves, where the focus ends up.
+18. Commit one file from the panel. **Look:** the commit message box, what
+    the panel says afterwards.
+19. Cmd-Shift-P, "Git: Branch History", then "Git: File History". **Look:**
+    the list, opening a commit from it.
+20. Make a conflict: in a terminal in the scratch copy,
+    `git checkout -b other`, change line 1 of `ROADMAP.md`, commit,
+    `git checkout -` and change the same line differently, commit,
+    `git merge other`. Back in geckon, open the file. **Look:** the two sides
+    tinted, the links in the status bar; take ours, theirs, both.
+
+## 5. Assistant (5 min; costs a few cents of API use)
+
+21. Cmd-L. **Look:** the panel, where the key goes if it is not set.
+22. Ask it to add a comment to two files. **Look:** the cards for each edit,
+    the "Review changes" link; Cmd-Shift-R and go through the review with
+    `y`, `u`, `]`.
+23. Select a few lines, Cmd-K, ask for a change. **Look:** the inline box and
+    the result.
+24. Type slowly in a file and pause. **Look:** the grey Tab suggestion, its
+    position, Tab to take it.
+
+## 6. The rest (4 min)
+
+25. Ctrl-` for the terminal; run `ls -la` and `top`, then q. **Look:**
+    colours, the cursor, resizing the panel.
+26. Cmd-Shift-D, F5 on a small Rust program with a breakpoint (F9).
+    **Look:** the debug panel, the current line, variables.
+27. Cmd-, for settings; change two settings with the keyboard. **Look:**
+    the rows, the descriptions, Esc back.
+28. Quit with an unsaved file, open again. **Look:** what geckon says, the
+    text that comes back.
+
+## What to send back
+
+The list from your note, worst first. Three words a line is enough; I will
+ask about what I cannot place.
