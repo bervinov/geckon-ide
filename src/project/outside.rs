@@ -104,8 +104,20 @@ impl Project {
         self.watching.as_ref().is_some_and(|watching| watching.watcher.is_some())
     }
 
+    /// Has the watcher hand over what the system has told it so far.
+    #[cfg(test)]
+    pub fn flush_watcher(&self) {
+        if let Some(watcher) = self.watching.as_ref().and_then(|watching| watching.watcher.as_ref()) {
+            watcher.flush();
+        }
+    }
+
     /// Starts watching the open folder, in place of any folder watched before.
     pub(super) fn watch(&mut self, cx: &mut Context<Self>) {
+        // The new watcher tells of every change from this moment, though
+        // it starts a little later: whatever is listed from now on, and
+        // whatever the watcher before had not told of yet, misses nothing.
+        let since = crate::watcher::current_event();
         self.watching = None;
         self.listings = Listings::default();
         let Some(root) = self.root.clone().filter(|_| watching_wanted(cx)) else {
@@ -114,7 +126,7 @@ impl Project {
         let (sender, mut batches) = futures::channel::mpsc::unbounded();
         let watched = root.clone();
         let started = cx.background_spawn(async move {
-            Watcher::start_with(&watched.clone(), move |batch: Batch| {
+            Watcher::start_since(&watched.clone(), Some(since), move |batch: Batch| {
                 // The search's cache of text lets go of what changed here,
                 // on the watcher's thread, so that a search started a
                 // moment later never gets the old text, however busy the
@@ -220,7 +232,12 @@ impl Project {
                 .filter(|folder| batch.changes.iter().any(|change| change.path.starts_with(folder) || folder.starts_with(&change.path)))
                 .cloned()
                 .collect();
-            let followed = follow(&mut self.files, &batch.changes);
+            let mut followed = follow(&mut self.files, &batch.changes);
+            let by_another_name = gone_by_another_name(&self.files, &root, &batch.changes);
+            if !by_another_name.is_empty() {
+                Arc::make_mut(&mut self.files).retain(|file| !by_another_name.contains(file));
+                followed.removed.extend(by_another_name);
+            }
             paths.extend(followed.removed.iter().map(|file| root.join(file)));
             let listed = followed.added || !followed.removed.is_empty() || !followed.to_list.is_empty();
             for folder in followed.to_list {
@@ -472,6 +489,30 @@ fn follow(files: &mut Arc<Vec<PathBuf>>, changes: &[Change]) -> Followed {
     followed
 }
 
+/// The listed files that were removed through another spelling of their
+/// name: on most Macs "README.md" goes when "readme.md" is removed, and
+/// the system tells of the name it was removed by. Only capitals are
+/// looked at, and each file is asked about before it is taken off.
+fn gone_by_another_name(files: &[PathBuf], root: &Path, changes: &[Change]) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut gone = Vec::new();
+    for change in changes.iter().filter(|change| change.now == Now::Gone) {
+        let name = change.path.as_os_str().as_bytes();
+        // Comparing the bytes alone, the length first, keeps a look
+        // through a hundred thousand files to a fraction of a millisecond.
+        let others = files.iter().filter(|file| {
+            let file = file.as_os_str().as_bytes();
+            file.len() == name.len() && file != name && file.eq_ignore_ascii_case(name)
+        });
+        for other in others {
+            if std::fs::symlink_metadata(root.join(other)).is_err() && !gone.contains(other) {
+                gone.push(other.clone());
+            }
+        }
+    }
+    gone
+}
+
 /// Lets the search's cache of text go of whatever `batch` says changed
 /// under `root`; of all of the folder if the system lost track.
 fn forget_kept_text(cache: &crate::search::TextCache, root: &Path, batch: &Batch) {
@@ -616,6 +657,24 @@ mod tests {
         .detach();
         cx.run_until_parked();
         assert_eq!(files(cx), ["a.rs", "n/y.rs", "n/z.rs"]);
+    }
+
+    #[gpui::test]
+    fn a_file_removed_through_its_name_in_other_capitals_leaves_the_list(cx: &mut gpui::TestAppContext) {
+        use crate::project::testing::TempProject;
+        let folder = TempProject::new(&[("README.md", ""), ("sub/Main.rs", "")]);
+        let project = cx.new(|_| Project::new());
+        project.update(cx, |project, cx| project.set_root(&folder.root, cx).unwrap());
+        cx.run_until_parked();
+        // On a disk that tells capitals apart, there is nothing to remove.
+        let Ok(()) = std::fs::remove_file(folder.path("readme.md")) else {
+            return;
+        };
+        std::fs::remove_file(folder.path("sub/main.rs")).unwrap();
+        let told = Batch { changes: vec![change("readme.md", Now::Gone, true), change("sub/main.rs", Now::Gone, true)], ..Batch::default() };
+        project.update(cx, |project, cx| project.outside_changes(told, cx));
+        cx.run_until_parked();
+        assert!(project.read_with(cx, |project, _| project.files.is_empty()));
     }
 
     /// A cache that a watcher keeps current, as the window's is, and a

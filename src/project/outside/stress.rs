@@ -546,10 +546,10 @@ struct Told {
 
 /// Starts a watcher that tells the watched caches what changed, as the
 /// window's does with the shared one.
-fn watch(root: &Path, kinds: &[Kind], told: &Arc<Told>) -> Watcher {
+fn watch(root: &Path, kinds: &[Kind], told: &Arc<Told>, since: u64) -> Watcher {
     let caches: Vec<Arc<TextCache>> = kinds.iter().filter(|kind| kind.watched).map(|kind| kind.cache.clone()).collect();
     let (root_for_handler, told_for_handler) = (root.to_path_buf(), told.clone());
-    let watcher = Watcher::start_with(root, move |batch: Batch| {
+    let watcher = Watcher::start_since(root, Some(since), move |batch: Batch| {
         // Under the lock, so that the test does not trust the caches again
         // in the middle of this.
         let mut trusted = told_for_handler.trusted.lock().unwrap();
@@ -583,7 +583,7 @@ fn run(seed: u64, length: Duration) -> usize {
     writer.lay_out();
     let kinds = kinds();
     let told = Arc::new(Told { marked: AtomicU64::new(0), trusted: Mutex::new(false), batches: Mutex::default() });
-    let mut watcher = watch(&root, &kinds, &told);
+    let mut watcher = watch(&root, &kinds, &told, crate::watcher::current_event());
     let matchers = matchers();
     let start = Instant::now();
     let mut chooser = Random::new(seed.wrapping_add(1));
@@ -651,8 +651,9 @@ fn run(seed: u64, length: Duration) -> usize {
         if !*told.trusted.lock().unwrap() {
             // It said it no longer hears of everything: a new one is
             // started, as the window does.
+            let since = crate::watcher::current_event();
             drop(watcher);
-            watcher = watch(&root, &kinds, &told);
+            watcher = watch(&root, &kinds, &told, since);
             writer.note("the watcher started again".into());
         }
         let truth = Truth::now(&root, &matchers);
@@ -698,4 +699,94 @@ fn kept_text_answers_as_the_disk_does_for_minutes() {
     println!("seed {seed}, {seconds} s");
     let rounds = run(seed, Duration::from_secs(seconds));
     println!("seed {seed}: {rounds} rounds in {seconds} s, every answer right");
+}
+
+/// Writes at random for `length` while a window's folder is watched,
+/// holding the list of files it keeps, and what find in files finds
+/// through the cache every window shares, to the folder listed afresh
+/// whenever the writer rests. Says how many rounds it ran.
+fn run_in_a_window(seed: u64, length: Duration, cx: &mut gpui::TestAppContext) -> usize {
+    use crate::project::{Project, WatchInTests};
+    use gpui::AppContext as _;
+
+    cx.update(|cx| cx.set_global(WatchInTests));
+    let folder = TempProject::new(&[]);
+    let root = folder.root.clone();
+    let mut writer = Writer::new(&root, seed);
+    writer.lay_out();
+    let project = cx.new(|_| Project::new());
+    project.update(cx, |project, cx| project.set_root(&root, cx).unwrap());
+    let until = |what: &str, cx: &mut gpui::TestAppContext, done: &dyn Fn(&mut gpui::TestAppContext) -> bool| {
+        let start = Instant::now();
+        loop {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            project.read_with(cx, |project, _| project.flush_watcher());
+            assert!(start.elapsed() < Duration::from_secs(20), "seed {seed}: waited in vain for {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    until("the watcher to start", cx, &|cx| project.read_with(cx, |project, _| project.is_watched()));
+    let matchers = matchers();
+    let start = Instant::now();
+    let mut chooser = Random::new(seed.wrapping_add(1));
+    while start.elapsed() < length {
+        writer.round += 1;
+        let round = writer.round;
+        // The writer on a thread of its own, while the window takes in
+        // what the watcher tells as it comes.
+        let steps = 1 + chooser.below(40);
+        let working = std::thread::spawn(move || {
+            for _ in 0..steps {
+                writer.step();
+                if writer.random.one_in(4) {
+                    std::thread::sleep(Duration::from_micros(writer.random.below(3000) as u64));
+                }
+            }
+            writer
+        });
+        while !working.is_finished() {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        writer = working.join().unwrap();
+
+        writer.mark(round);
+        let marked = PathBuf::from(SENTINEL).join(round.to_string());
+        until("the mark to be listed", cx, &|cx| project.read_with(cx, |project, _| project.files().binary_search(&marked).is_ok()));
+        let listed = project.read_with(cx, |project, _| project.files());
+        let truth = Truth::now(&root, &matchers);
+        if *listed != truth.files {
+            let extra: Vec<&PathBuf> = listed.iter().filter(|file| !truth.files.contains(file)).collect();
+            let missing: Vec<&PathBuf> = truth.files.iter().filter(|file| !listed.contains(file)).collect();
+            let path = extra.first().or(missing.first()).map(|path| path.to_path_buf()).unwrap_or_default();
+            panic!(
+                "seed {seed}, round {round}: the list of files is wrong: listed but not there {extra:?}, there but not listed {missing:?}\nWhat was done to {}, and in the last round:\n{}",
+                path.display(),
+                writer.story(&path)
+            );
+        }
+        if let Some((path, how)) = truth.differs(crate::search::text_cache(), &root, &matchers) {
+            panic!("seed {seed}, round {round}: the shared cache is wrong about {}: {how}\nWhat was done to it, and in the last round:\n{}", path.display(), writer.story(&path));
+        }
+    }
+    writer.round
+}
+
+#[gpui::test]
+fn the_list_of_files_is_the_folder_as_it_is_while_files_change(cx: &mut gpui::TestAppContext) {
+    run_in_a_window(3, SHORT_RUN, cx);
+}
+
+/// The long run, by hand, as for the kept text.
+#[gpui::test]
+#[ignore]
+fn the_list_of_files_is_the_folder_as_it_is_for_minutes(cx: &mut gpui::TestAppContext) {
+    let seconds: u64 = std::env::var("GECKON_STRESS_SECONDS").ok().and_then(|seconds| seconds.parse().ok()).unwrap_or(60);
+    let seed = seed();
+    println!("seed {seed}, {seconds} s");
+    let rounds = run_in_a_window(seed, Duration::from_secs(seconds), cx);
+    println!("seed {seed}: {rounds} rounds in {seconds} s, every list right");
 }

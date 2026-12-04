@@ -327,25 +327,41 @@ fn read_text(path: &Path) -> Option<String> {
 
 /// Turns match offsets into what is shown for them: the one-based line and
 /// column, the line's text and the match's place in it. `ranges` are sorted.
+///
+/// Each part of the text is read once, however many matches a line holds:
+/// a minified file is one line of a megabyte or two, and reading it from
+/// its start again for every match took seconds.
 pub fn line_matches(text: &str, ranges: &[Range<usize>]) -> Vec<(usize, usize, String, Range<usize>)> {
     let mut shown = Vec::with_capacity(ranges.len());
     let mut line = 1;
     let mut line_start = 0;
+    // Newlines before this offset have been counted.
+    let mut scanned = 0;
+    // The end and the indent of the line at `line_start`, once found.
+    let mut this_line: Option<(usize, usize)> = None;
+    // An offset on the line, and how many chars lie before it on the line.
+    let mut counted = (0, 0);
     for range in ranges {
         // Walk forward to the line the match starts on.
-        while let Some(newline) = text[line_start..range.start].find('\n') {
-            line_start += newline + 1;
-            line += 1;
+        let passed = &text[scanned..range.start];
+        if let Some(last) = passed.rfind('\n') {
+            line += passed.bytes().filter(|byte| *byte == b'\n').count();
+            line_start = scanned + last + 1;
+            this_line = None;
+            counted = (line_start, 0);
         }
-        let line_end = text[line_start..]
-            .find('\n')
-            .map_or(text.len(), |newline| line_start + newline);
+        scanned = range.start;
+        let (line_end, indent) = *this_line.get_or_insert_with(|| {
+            let line_end = text[line_start..].find('\n').map_or(text.len(), |newline| line_start + newline);
+            let whole = text[line_start..line_end].trim_end_matches('\r');
+            (line_end, whole.len() - whole.trim_start().len())
+        });
         let whole = text[line_start..line_end].trim_end_matches('\r');
-        let column = text[line_start..range.start].chars().count() + 1;
+        counted = (range.start, counted.1 + text[counted.0..range.start].chars().count());
+        let column = counted.1 + 1;
 
         // Show the line from its first non-blank char, or from a little before
         // the match if that lies far into a long line.
-        let indent = whole.len() - whole.trim_start().len();
         let match_start = range.start - line_start;
         let mut from = indent.min(match_start);
         if match_start - from > MAX_SHOWN_LINE / 2 {
@@ -373,6 +389,90 @@ pub fn line_matches(text: &str, ranges: &[Range<usize>]) -> Vec<(usize, usize, S
 mod tests {
     use super::*;
     use crate::project::testing::TempProject;
+
+    /// How matches were shown before each part of the text was read once.
+    fn line_matches_the_simple_way(text: &str, ranges: &[Range<usize>]) -> Vec<(usize, usize, String, Range<usize>)> {
+        let mut shown = Vec::with_capacity(ranges.len());
+        let mut line = 1;
+        let mut line_start = 0;
+        for range in ranges {
+            // Walk forward to the line the match starts on.
+            while let Some(newline) = text[line_start..range.start].find('\n') {
+                line_start += newline + 1;
+                line += 1;
+            }
+            let line_end = text[line_start..]
+                .find('\n')
+                .map_or(text.len(), |newline| line_start + newline);
+            let whole = text[line_start..line_end].trim_end_matches('\r');
+            let column = text[line_start..range.start].chars().count() + 1;
+
+            // Show the line from its first non-blank char, or from a little before
+            // the match if that lies far into a long line.
+            let indent = whole.len() - whole.trim_start().len();
+            let match_start = range.start - line_start;
+            let mut from = indent.min(match_start);
+            if match_start - from > MAX_SHOWN_LINE / 2 {
+                from = match_start - MAX_SHOWN_LINE / 4;
+                while !whole.is_char_boundary(from) {
+                    from -= 1;
+                }
+            }
+            let mut to = whole.len().min(from + MAX_SHOWN_LINE);
+            while !whole.is_char_boundary(to) {
+                to -= 1;
+            }
+            let match_end = (range.end - line_start).clamp(match_start, to.max(match_start));
+            shown.push((
+                line,
+                column,
+                whole[from..to.max(match_end)].to_string(),
+                match_start - from..match_end - from,
+            ));
+        }
+        shown
+    }
+
+    #[test]
+    fn matches_are_shown_as_they_were_however_many_share_a_line() {
+        use crate::project::testing::Random;
+        let mut random = Random::new(5);
+        let pieces = ["needle", " ", "  ", "\t", "\n", "\r\n", "é", "ナ", "x", "needleneedle", "\n\n"];
+        for _ in 0..300 {
+            let text: String = (0..random.below(400)).map(|_| *random.pick(&pieces).unwrap()).collect();
+            let ranges = find_all(&text, "needle", usize::MAX);
+            assert_eq!(line_matches(&text, &ranges), line_matches_the_simple_way(&text, &ranges), "{text:?}");
+        }
+        // One line of two megabytes, as a minified file is, with a match
+        // every few bytes: read once, it takes a moment.
+        let text = "a needle ".repeat(2 * 1024 * 1024 / 9);
+        let ranges = find_all(&text, "needle", 2000);
+        let start = std::time::Instant::now();
+        let shown = line_matches(&text, &ranges);
+        assert!(start.elapsed() < std::time::Duration::from_millis(200), "{:?}", start.elapsed());
+        assert_eq!(shown[1999].1, 2000 * 9 - 6);
+    }
+
+    /// Not a test: how long showing 2,000 matches on one line of two
+    /// megabytes takes, the old way and the new. Run with `cargo test
+    /// --release --offline -- --ignored measure_line_matches --nocapture`.
+    #[test]
+    #[ignore]
+    fn measure_line_matches_on_one_long_line() {
+        let text = "a needle ".repeat(2 * 1024 * 1024 / 9);
+        let ranges = find_all(&text, "needle", 2000);
+        for (how, way) in [("before", line_matches_the_simple_way as fn(&str, &[Range<usize>]) -> _), ("after", line_matches)] {
+            let mut times: Vec<std::time::Duration> = (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(way(&text, &ranges));
+                    start.elapsed()
+                })
+                .collect();
+            times.sort();
+            println!("{how}: median {:?}, fastest {:?}, slowest {:?}", times[2], times[0], times[4]);
+        }
+    }
 
     #[test]
     fn lowercase_queries_ignore_case_and_others_do_not() {

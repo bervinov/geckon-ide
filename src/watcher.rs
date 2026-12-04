@@ -353,6 +353,11 @@ impl Sorter {
             let spelled = spelled_on_disk(path, now == Now::Gone);
             let relative = match spelled.strip_prefix(&self.root) {
                 Ok(spelled) if spelled != relative => {
+                    if moved && now != Now::Gone {
+                        // Renamed to other capitals: the old name is gone,
+                        // though the system finds the file by it still.
+                        note(&mut batch, &mut seen, relative, Now::Gone, true);
+                    }
                     if self.drop_ignored(spelled, is_dir, moved, &mut batch) {
                         continue;
                     }
@@ -360,13 +365,7 @@ impl Sorter {
                 }
                 _ => relative,
             };
-            match seen.get(relative) {
-                Some(&at) => batch.changes[at].moved |= moved,
-                None => {
-                    seen.insert(relative.to_path_buf(), batch.changes.len());
-                    batch.changes.push(Change { path: relative.to_path_buf(), now, moved });
-                }
-            }
+            note(&mut batch, &mut seen, relative, now, moved);
         }
         if batch.rules {
             let Self { root, ignores, left_out, .. } = self;
@@ -393,6 +392,17 @@ impl Sorter {
     }
 }
 
+/// Puts a change in the batch, or if the path is there already, adds to it.
+fn note(batch: &mut Batch, seen: &mut HashMap<PathBuf, usize>, path: &Path, now: Now, moved: bool) {
+    match seen.get(path) {
+        Some(&at) => batch.changes[at].moved |= moved,
+        None => {
+            seen.insert(path.to_path_buf(), batch.changes.len());
+            batch.changes.push(Change { path: path.to_path_buf(), now, moved });
+        }
+    }
+}
+
 /// `path`, which is absolute, as the disk spells it. The last part of a
 /// path that is gone, or is a link, is left as it is: there is nothing to
 /// ask about, or asking would follow the link.
@@ -401,6 +411,21 @@ fn spelled_on_disk(path: &Path, gone_or_link: bool) -> PathBuf {
     whole
         .or_else(|| Some(std::fs::canonicalize(path.parent()?).ok()?.join(path.file_name()?)))
         .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// The system's count of changes to files so far, everywhere: a watcher
+/// started from it (`Watcher::start_since`) tells of every change made after
+/// this moment, even one made before the watcher began. 0 where there is no
+/// watcher.
+pub fn current_event() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        mac::current_event()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
 }
 
 /// A stream of FSEvents on a folder, sorted into batches that go to the
@@ -425,7 +450,15 @@ impl Watcher {
     /// empty goes to `handle`, on the watcher's own thread: what must know
     /// of a change at once, before the main thread gets to it, learns of
     /// it there.
-    pub fn start_with(root: &Path, mut handle: impl FnMut(Batch) + Send + 'static) -> io::Result<Self> {
+    pub fn start_with(root: &Path, handle: impl FnMut(Batch) + Send + 'static) -> io::Result<Self> {
+        Self::start_since(root, None, handle)
+    }
+
+    /// Starts watching as `start_with` does, telling also of the changes
+    /// made since `since`, a moment `current_event` gave. Whatever was
+    /// listed after that moment, and before the watcher began, then misses
+    /// nothing.
+    pub fn start_since(root: &Path, since: Option<u64>, mut handle: impl FnMut(Batch) + Send + 'static) -> io::Result<Self> {
         #[cfg(target_os = "macos")]
         {
             let git = git_folders(root);
@@ -433,7 +466,7 @@ impl Watcher {
             watched.extend(git.iter().cloned());
             let mut sorter = Sorter::new(root, git);
             let left_out = sorter.left_out();
-            let stream = mac::Stream::start(&watched, &left_out, LATENCY_SECONDS, move |events| {
+            let stream = mac::Stream::start(&watched, &left_out, LATENCY_SECONDS, since, move |events| {
                 let batch = sorter.sort(events.iter().map(|(path, flags)| (path.as_path(), *flags)));
                 if !batch.is_empty() {
                     handle(batch);
@@ -443,7 +476,7 @@ impl Watcher {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (root, &mut handle);
+            let _ = (root, since, &mut handle);
             Err(io::Error::new(io::ErrorKind::Unsupported, "no file watcher on this system"))
         }
     }
@@ -507,6 +540,7 @@ mod mac {
             latency: f64,
             flags: u32,
         ) -> FSEventStreamRef;
+        fn FSEventsGetCurrentEventId() -> u64;
         fn FSEventStreamSetDispatchQueue(stream: FSEventStreamRef, queue: DispatchQueue);
         fn FSEventStreamSetExclusionPaths(stream: FSEventStreamRef, paths: CFRef) -> u8;
         fn FSEventStreamStart(stream: FSEventStreamRef) -> u8;
@@ -536,7 +570,13 @@ mod mac {
     impl Stream {
         /// Starts telling `handler` of what changes under `paths`, but for
         /// what is under `excluded`, of which the system takes 8 at most.
-        pub fn start(paths: &[PathBuf], excluded: &[PathBuf], latency: f64, handler: impl FnMut(Vec<(PathBuf, u32)>) + Send + 'static) -> io::Result<Self> {
+        pub fn start(
+            paths: &[PathBuf],
+            excluded: &[PathBuf],
+            latency: f64,
+            since: Option<u64>,
+            handler: impl FnMut(Vec<(PathBuf, u32)>) + Send + 'static,
+        ) -> io::Result<Self> {
             let handler: Box<Handler> = Box::new(Box::new(handler));
             let context = FSEventStreamContext {
                 version: 0,
@@ -549,7 +589,7 @@ mod mac {
             };
             unsafe {
                 let array = array_of(paths);
-                let stream = FSEventStreamCreate(std::ptr::null(), handle, &context, array, SINCE_NOW, latency, NO_DEFER | WATCH_ROOT | FILE_EVENTS);
+                let stream = FSEventStreamCreate(std::ptr::null(), handle, &context, array, since.unwrap_or(SINCE_NOW), latency, NO_DEFER | WATCH_ROOT | FILE_EVENTS);
                 CFRelease(array);
                 if stream.is_null() {
                     release(context.info);
@@ -589,6 +629,10 @@ mod mac {
                 dispatch_release(self.queue);
             }
         }
+    }
+
+    pub fn current_event() -> u64 {
+        unsafe { FSEventsGetCurrentEventId() }
     }
 
     /// A CoreFoundation array of the paths as strings, to be released.
@@ -696,6 +740,19 @@ mod tests {
     }
 
     #[test]
+    fn a_file_renamed_to_other_capitals_is_gone_by_its_old_name() {
+        let folder = TempProject::new(&[("readme.md", "")]);
+        if !folder.path("README.MD").exists() {
+            return;
+        }
+        std::fs::rename(folder.path("readme.md"), folder.path("README.md")).unwrap();
+        let mut sorter = Sorter::new(&folder.root, Vec::new());
+        let renamed = flag::ITEM_RENAMED;
+        let batch = sorter.sort([(folder.path("readme.md").as_path(), renamed), (folder.path("README.md").as_path(), renamed)]);
+        assert_eq!(batch.changes, [Change { path: "readme.md".into(), now: Now::Gone, moved: true }, Change { path: "README.md".into(), now: Now::File, moved: true }]);
+    }
+
+    #[test]
     fn a_change_to_what_git_excludes_changes_the_rules() {
         let folder = TempProject::new(&[("a.rs", ""), (".git/info/exclude", "a.rs\n")]);
         let mut sorter = Sorter::new(&folder.root, Vec::new());
@@ -772,6 +829,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_change_made_before_the_watcher_began_is_told_if_asked_for() {
+        let folder = TempProject::new(&[("a.rs", "")]);
+        let since = current_event();
+        // Written after the folder was, say, listed, and before the
+        // watcher has started.
+        folder.write("b.rs", "");
+        let (sender, mut batches) = unbounded();
+        let _watcher = Watcher::start_since(&folder.root, Some(since), move |batch| {
+            sender.unbounded_send(batch).ok();
+        })
+        .unwrap();
+        wait_for(&mut batches, |batch| batch.changes.iter().any(|change| change.path == Path::new("b.rs") && change.now == Now::File));
+    }
+
     /// The processor time this process has used, and how many times its
     /// threads have gone to sleep and been woken, as the system counts.
     #[cfg(target_os = "macos")]
@@ -825,7 +897,7 @@ mod tests {
             let (sender, batches) = unbounded();
             let mut sorter = Sorter::new(&folder.root, git_folders(&folder.root));
             let (calls, events, busy) = (calls.clone(), events.clone(), busy.clone());
-            let stream = mac::Stream::start(std::slice::from_ref(&folder.root), left_out, LATENCY_SECONDS, move |told| {
+            let stream = mac::Stream::start(std::slice::from_ref(&folder.root), left_out, LATENCY_SECONDS, None, move |told| {
                 let start = Instant::now();
                 calls.fetch_add(1, Relaxed);
                 events.fetch_add(told.len(), Relaxed);

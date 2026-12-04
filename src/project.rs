@@ -373,8 +373,10 @@ impl Project {
         self.files = Arc::default();
         self.git = git::Snapshot::default();
         self.changed_folders.clear();
-        self.reindex(cx);
+        // Watching starts first, from this moment, so that nothing changed
+        // while the folder is listed is missed.
         self.watch(cx);
+        self.reindex(cx);
         cx.emit(ProjectEvent::ActiveChanged);
         self.changed(cx);
         Ok(())
