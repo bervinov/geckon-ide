@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use gpui::{
     App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
-    ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
+use rayon::prelude::*;
 use crate::theme::{Role, rgb};
 
 use crate::editor::{Editor, EditorEvent};
@@ -46,6 +47,12 @@ enum Kind {
         files: Arc<Vec<PathBuf>>,
         /// Indices into `files` of the matches, best first.
         matches: Vec<usize>,
+        /// Everything the matches on show were found with, for the next
+        /// query to start from.
+        found: Arc<FileMatches>,
+        /// The matching for the query typed last, while it runs. Matching
+        /// is done off the main thread, so that typing never waits for it.
+        matching: Option<Task<()>>,
     },
     Line {
         line_count: usize,
@@ -84,8 +91,14 @@ pub struct Picker {
 impl Picker {
     /// A picker over `files`, which are paths relative to the open folder.
     pub fn files(files: Arc<Vec<PathBuf>>, cx: &mut Context<Self>) -> Self {
-        let matches = match_files(&files, "");
-        Self::new(Kind::Files { files, matches }, "Go to file…", cx)
+        let found = FileMatches::find(&files, "", None);
+        let kind = Kind::Files {
+            files,
+            matches: found.best.clone(),
+            found: Arc::new(found),
+            matching: None,
+        };
+        Self::new(kind, "Go to file…", cx)
     }
 
     pub fn line(line_count: usize, cx: &mut Context<Self>) -> Self {
@@ -193,12 +206,34 @@ impl Picker {
 
     fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
         match &mut self.kind {
-            Kind::Files { files, matches } => *matches = match_files(files, &query),
+            Kind::Files { files, found, matching, .. } => {
+                let (files, previous, wanted) = (files.clone(), found.clone(), query.clone());
+                let work = cx.background_spawn(async move { FileMatches::find(&files, &wanted, Some(&previous)) });
+                // Replacing the task drops the one for the query before, so
+                // its answer, if it comes later, is never shown.
+                *matching = Some(cx.spawn(async move |this, cx| {
+                    let found = work.await;
+                    this.update(cx, |this, cx| this.show_file_matches(found, cx)).ok();
+                }));
+            }
             Kind::Choices { looked_up: true, .. } => cx.emit(PickerEvent::Asked(query.clone())),
             Kind::Choices { items, matches, .. } => *matches = match_items(items, &query),
             Kind::Line { .. } | Kind::Name { .. } => {}
         }
         self.query = query;
+        self.selected = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    /// Puts the matches for the query typed last on show.
+    fn show_file_matches(&mut self, fresh: FileMatches, cx: &mut Context<Self>) {
+        let Kind::Files { matches, found, matching, .. } = &mut self.kind else {
+            return;
+        };
+        *matches = fresh.best.clone();
+        *found = Arc::new(fresh);
+        *matching = None;
         self.selected = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
@@ -218,8 +253,15 @@ impl Picker {
     }
 
     fn confirm(&mut self, cx: &mut Context<Self>) {
+        // Enter pressed before the matches for the last key came is meant
+        // for what was typed, not for the list still on show: they are
+        // found here and now, which is what a quick typist is waiting for.
+        if let Kind::Files { files, found, matching: Some(_), .. } = &self.kind {
+            let fresh = FileMatches::find(files, &self.query, Some(found));
+            self.show_file_matches(fresh, cx);
+        }
         match &self.kind {
-            Kind::Files { files, matches } => {
+            Kind::Files { files, matches, .. } => {
                 if let Some(index) = matches.get(self.selected) {
                     cx.emit(PickerEvent::OpenFile(files[*index].clone()));
                 }
@@ -267,7 +309,7 @@ impl Picker {
     }
 
     fn render_file(&self, row: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let Kind::Files { files, matches } = &self.kind else {
+        let Kind::Files { files, matches, .. } = &self.kind else {
             return div().id(row);
         };
         let path = &files[matches[row]];
@@ -320,25 +362,164 @@ fn parse_position(text: &str) -> Option<(usize, usize)> {
 /// The files that match `query`, best first, as indices into `files`. With
 /// no query the files come as they are listed.
 pub(crate) fn match_files(files: &[PathBuf], query: &str) -> Vec<usize> {
-    let query: Vec<char> = query
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect();
-    if query.is_empty() {
-        return (0..files.len().min(MAX_MATCHES)).collect();
+    FileMatches::find(files, query, None).best
+}
+
+/// Below this many files to look at, matching stays on one thread: handing
+/// the work out costs more than it saves.
+const FILES_FOR_ONE_THREAD: usize = 4_096;
+
+/// What one query matched in a list of files: the best of them, to be
+/// shown, and every one of them, which is all the next query has to look at
+/// when it only adds letters to this one.
+pub(crate) struct FileMatches {
+    /// The query as it is matched: lowercase, without blanks.
+    query: Vec<char>,
+    /// Indices into the files of the best matches, best first.
+    pub best: Vec<usize>,
+    /// Indices of every file that matched, in the listed order; `None` when
+    /// every file did, as for an empty query.
+    all: Option<Vec<usize>>,
+}
+
+impl FileMatches {
+    /// Matches `query` against `files`. When `previous` is what an earlier
+    /// query matched in the same files, and every letter of that query is in
+    /// this one in the same order, only the files it matched can match this
+    /// one, and only they are looked at. The answer is the same either way.
+    pub(crate) fn find(files: &[PathBuf], query: &str, previous: Option<&FileMatches>) -> Self {
+        let query: Vec<char> = query
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if query.is_empty() {
+            let best = (0..files.len().min(MAX_MATCHES)).collect();
+            return Self { query, best, all: None };
+        }
+        let narrowed = previous
+            .filter(|previous| is_subsequence(&previous.query, &query))
+            .and_then(|previous| previous.all.as_deref());
+        let ascii: Option<Vec<u8>> = query.iter().map(|ch| ch.is_ascii().then_some(*ch as u8)).collect();
+        let score_one = |scratch: &mut Scratch, index: usize| {
+            let path = files[index].as_os_str().as_encoded_bytes();
+            let score = match &ascii {
+                Some(query) if path.is_ascii() => score_ascii(query, path, scratch),
+                // A path that is not all ASCII cannot hold an ASCII query's
+                // letters in a way the bytes alone would show, so it is read
+                // as the characters it is made of.
+                _ => score(&query, &files[index].to_string_lossy()),
+            };
+            score.map(|score| (score, index))
+        };
+        let scored: Vec<(i32, usize)> = match narrowed {
+            Some(candidates) if candidates.len() < FILES_FOR_ONE_THREAD => {
+                let mut scratch = Scratch::default();
+                candidates.iter().filter_map(|index| score_one(&mut scratch, *index)).collect()
+            }
+            Some(candidates) => candidates
+                .par_iter()
+                .with_min_len(FILES_FOR_ONE_THREAD / 4)
+                .map_init(Scratch::default, |scratch, index| score_one(scratch, *index))
+                .flatten_iter()
+                .collect(),
+            None if files.len() < FILES_FOR_ONE_THREAD => {
+                let mut scratch = Scratch::default();
+                (0..files.len()).filter_map(|index| score_one(&mut scratch, index)).collect()
+            }
+            None => (0..files.len())
+                .into_par_iter()
+                .with_min_len(FILES_FOR_ONE_THREAD / 4)
+                .map_init(Scratch::default, score_one)
+                .flatten_iter()
+                .collect(),
+        };
+        let all = scored.iter().map(|(_, index)| *index).collect();
+        // Best score first; among equals the shorter path, then the listed
+        // order. Only the few that are shown need to be put in order: the
+        // rest are set aside first, which is much less work than sorting
+        // all of them when most files match.
+        let mut ranked: Vec<(std::cmp::Reverse<i32>, usize, usize)> = scored
+            .into_iter()
+            .map(|(score, index)| (std::cmp::Reverse(score), files[index].as_os_str().len(), index))
+            .collect();
+        if ranked.len() > MAX_MATCHES {
+            ranked.select_nth_unstable(MAX_MATCHES - 1);
+            ranked.truncate(MAX_MATCHES);
+        }
+        ranked.sort_unstable();
+        let best = ranked.into_iter().map(|(_, _, index)| index).collect();
+        Self { query, best, all: Some(all) }
     }
-    let mut scored: Vec<(i32, usize)> = files
-        .iter()
-        .enumerate()
-        .filter_map(|(index, path)| Some((score(&query, &path.to_string_lossy())?, index)))
-        .collect();
-    // Best score first; among equals the shorter path, then the listed order.
-    scored.sort_by_key(|(score, index)| {
-        (std::cmp::Reverse(*score), files[*index].as_os_str().len(), *index)
-    });
-    scored.truncate(MAX_MATCHES);
-    scored.into_iter().map(|(_, index)| index).collect()
+}
+
+/// Whether the letters of `part` all appear in `whole` in the same order.
+fn is_subsequence(part: &[char], whole: &[char]) -> bool {
+    let mut whole = whole.iter();
+    part.iter().all(|wanted| whole.any(|ch| ch == wanted))
+}
+
+/// The rows of scores [`score_ascii`] works in, kept from one path to the
+/// next so that matching a hundred thousand of them allocates nothing.
+#[derive(Default)]
+struct Scratch {
+    best: Vec<i32>,
+    next: Vec<i32>,
+}
+
+/// [`score`] for a path and a query that are both ASCII, read as bytes. It
+/// gives the same scores, without decoding characters or allocating.
+fn score_ascii(query: &[u8], text: &[u8], scratch: &mut Scratch) -> Option<i32> {
+    const START_OF_WORD: i32 = 8;
+    const IN_FILE_NAME: i32 = 3;
+    const CONSECUTIVE: i32 = 6;
+    const GAP: i32 = 1;
+    const NONE: i32 = i32::MIN / 2;
+
+    // A quick refusal for the many files that cannot match at all.
+    let mut wanted = query.iter();
+    let mut next = wanted.next();
+    for byte in text {
+        if Some(&byte.to_ascii_lowercase()) == next {
+            next = wanted.next();
+            if next.is_none() {
+                break;
+            }
+        }
+    }
+    if next.is_some() {
+        return None;
+    }
+
+    let name_start = text.iter().rposition(|byte| *byte == b'/').map_or(0, |slash| slash + 1);
+    let letter = |index: usize| {
+        let starts_word = index == 0
+            || !text[index - 1].is_ascii_alphanumeric()
+            || (text[index].is_ascii_uppercase() && text[index - 1].is_ascii_lowercase());
+        1 + if starts_word { START_OF_WORD } else { 0 } + if index >= name_start { IN_FILE_NAME } else { 0 }
+    };
+
+    // best[j] is the best score with the latest query letter placed at j.
+    let Scratch { best, next } = scratch;
+    best.clear();
+    best.extend(text.iter().enumerate().map(|(index, byte)| {
+        if byte.to_ascii_lowercase() == query[0] { letter(index) } else { NONE }
+    }));
+    for wanted in &query[1..] {
+        next.clear();
+        next.resize(text.len(), NONE);
+        // The best score so far of the letters before, less what the gap costs.
+        let mut reachable = NONE;
+        for index in 1..text.len() {
+            reachable = (reachable - GAP).max(best[index - 1]);
+            if text[index].to_ascii_lowercase() == *wanted && reachable > NONE / 2 {
+                let adjacent = best[index - 1] + CONSECUTIVE;
+                next[index] = letter(index) + reachable.max(adjacent);
+            }
+        }
+        std::mem::swap(best, next);
+    }
+    best.iter().copied().max().filter(|score| *score > NONE / 2)
 }
 
 /// The items that match `query`, best first, as indices into `items`. With
@@ -562,6 +743,70 @@ mod tests {
         assert_eq!(found(&files, "s b"), found(&files, "sb"));
         assert_eq!(found(&files, "xyz"), Vec::<String>::new());
         assert_eq!(found(&files, "").len(), files.len());
+    }
+
+    /// Matching as it was before it was made faster: every path read as
+    /// characters and scored, and all the matches sorted.
+    fn matched_the_simple_way(files: &[PathBuf], query: &str) -> Vec<usize> {
+        let query: Vec<char> = query.chars().filter(|ch| !ch.is_whitespace()).flat_map(char::to_lowercase).collect();
+        if query.is_empty() {
+            return (0..files.len().min(MAX_MATCHES)).collect();
+        }
+        let mut scored: Vec<(i32, usize)> = files
+            .iter()
+            .enumerate()
+            .filter_map(|(index, path)| Some((score(&query, &path.to_string_lossy())?, index)))
+            .collect();
+        scored.sort_by_key(|(score, index)| (std::cmp::Reverse(*score), files[*index].as_os_str().len(), *index));
+        scored.truncate(MAX_MATCHES);
+        scored.into_iter().map(|(_, index)| index).collect()
+    }
+
+    /// Enough paths to be matched on many threads, of every kind the fast
+    /// ways treat apart: plain ASCII, capitals inside words, letters that
+    /// are not ASCII, and bytes that are not UTF-8 at all.
+    fn many_paths() -> Vec<PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let mut files = Vec::new();
+        for index in 0..30_000 {
+            files.push(PathBuf::from(match index % 6 {
+                0 => format!("src/module_{:03}/file_{index}.rs", index / 100),
+                1 => format!("crates/Editor{}/src/BufferView{index}.swift", index % 7),
+                2 => format!("docs/notes-{index}/README.md"),
+                3 => format!("tests/données_{index}/Été_{}.txt", index % 13),
+                4 => format!("a{index}/b/c/d/e/f/main.c"),
+                _ => format!("vendor/x_{index}/Kelvin\u{212A}_{index}.go"),
+            }));
+        }
+        files.push(PathBuf::from(std::ffi::OsStr::from_bytes(b"bad/na\xffme.rs")));
+        files.push(PathBuf::from("Cargo.toml"));
+        files
+    }
+
+    #[test]
+    fn faster_matching_finds_what_simple_matching_did() {
+        let files = many_paths();
+        let queries = [
+            "", "f", "S", "rs", "file", "mod12file", "src/module_042/file_4204.rs", "ebv", "EditorBuffer", "BV", "notes 77",
+            "été", "ÉTÉ", "donn", "k", "kelvin", "\u{212A}", "name", "nme", "zzz", "main.c", "a1/b/c", "toml", "ct", "x  9 9",
+        ];
+        for query in queries {
+            assert_eq!(match_files(&files, query), matched_the_simple_way(&files, query), "query {query:?}");
+        }
+        // Typing a query a letter at a time, each match starting from the
+        // one before, finds the same as matching each query afresh; and so
+        // does a query that is not the last one with letters added.
+        for typed in ["src/module_042/file_4204.rs", "editorbufferview99", "tests/été", "notes77readme"] {
+            let mut previous = FileMatches::find(&files, "", None);
+            for end in (1..=typed.len()).filter(|end| typed.is_char_boundary(*end)) {
+                let query = &typed[..end];
+                let found = FileMatches::find(&files, query, Some(&previous));
+                assert_eq!(found.best, matched_the_simple_way(&files, query), "query {query:?}");
+                previous = found;
+            }
+            let other = "main";
+            assert_eq!(FileMatches::find(&files, other, Some(&previous)).best, matched_the_simple_way(&files, other));
+        }
     }
 
     #[test]

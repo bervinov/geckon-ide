@@ -77,45 +77,62 @@ fn git(folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
 
 /// The branch and the changed files of the repository `folder` is in.
 pub fn snapshot(folder: &Path) -> Snapshot {
+    // The status of a large folder takes git a long while, most of it
+    // spent looking at every file, and the other questions are each worth a
+    // few milliseconds of starting git. They are asked while it works.
+    std::thread::scope(|scope| {
+        let status = scope.spawn(|| git(folder, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]));
+        let mut snapshot = snapshot_without_files(folder);
+        let top = git(folder, &["rev-parse", "--show-toplevel"]).map(|top| PathBuf::from(String::from_utf8_lossy(&top).trim()));
+        if let (Some(top), Some(status)) = (top, status.join().ok().flatten()) {
+            snapshot.files = changed_files(&top, &status);
+        }
+        snapshot
+    })
+}
+
+/// Everything [`snapshot`] says but which files changed.
+fn snapshot_without_files(folder: &Path) -> Snapshot {
     // The name of the branch, also before its first commit.
     let branch = git(folder, &["symbolic-ref", "--short", "HEAD"])
         .or_else(|| git(folder, &["rev-parse", "--short", "HEAD"]))
         .map(|name| String::from_utf8_lossy(&name).trim().to_string())
         .filter(|name| !name.is_empty());
-    let mut files = HashMap::new();
-    let top = git(folder, &["rev-parse", "--show-toplevel"])
-        .map(|top| PathBuf::from(String::from_utf8_lossy(&top).trim()));
-    let status = git(folder, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-    if let (Some(top), Some(status)) = (top, status) {
-        let mut entries = status.split(|byte| *byte == 0);
-        while let Some(entry) = entries.next() {
-            if entry.len() < 4 {
-                continue;
-            }
-            let (state, path) = (&entry[..2], String::from_utf8_lossy(&entry[3..]));
-            // A rename is followed by the old name, which is not a file any more.
-            if state.contains(&b'R') || state.contains(&b'C') {
-                entries.next();
-            }
-            let status = if matches!(state, b"UU" | b"AA" | b"DD" | b"AU" | b"UA" | b"DU" | b"UD") {
-                FileStatus::Conflicted
-            } else if state == b"??" || state.contains(&b'A') {
-                FileStatus::Added
-            } else if state.contains(&b'D') {
-                FileStatus::Deleted
-            } else {
-                FileStatus::Modified
-            };
-            files.insert(top.join(path.as_ref()), status);
-        }
-    }
     let said = |args: &[&str]| git(folder, args).map(|said| String::from_utf8_lossy(&said).trim().to_string());
     let upstream = said(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]).filter(|name| !name.is_empty());
     let counts = upstream.as_ref().and_then(|_| said(&["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]));
     let mut counts = counts.iter().flat_map(|counts| counts.split_whitespace()).map(|count| count.parse().unwrap_or(0));
     let (behind, ahead) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
     let merging = git(folder, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_some();
-    Snapshot { branch, files, upstream, ahead, behind, merging }
+    Snapshot { branch, files: HashMap::new(), upstream, ahead, behind, merging }
+}
+
+/// The files `git status --porcelain=v1 -z` says changed, by absolute path:
+/// it names them from `top`, the top of the repository.
+fn changed_files(top: &Path, status: &[u8]) -> HashMap<PathBuf, FileStatus> {
+    let mut files = HashMap::new();
+    let mut entries = status.split(|byte| *byte == 0);
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let (state, path) = (&entry[..2], String::from_utf8_lossy(&entry[3..]));
+        // A rename is followed by the old name, which is not a file any more.
+        if state.contains(&b'R') || state.contains(&b'C') {
+            entries.next();
+        }
+        let status = if matches!(state, b"UU" | b"AA" | b"DD" | b"AU" | b"UA" | b"DU" | b"UD") {
+            FileStatus::Conflicted
+        } else if state == b"??" || state.contains(&b'A') {
+            FileStatus::Added
+        } else if state.contains(&b'D') {
+            FileStatus::Deleted
+        } else {
+            FileStatus::Modified
+        };
+        files.insert(top.join(path.as_ref()), status);
+    }
+    files
 }
 
 /// Runs git in `folder` for its effect. An error is what git said went wrong.

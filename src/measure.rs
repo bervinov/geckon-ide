@@ -43,6 +43,24 @@ fn resident_megabytes() -> f64 {
     String::from_utf8_lossy(&said.stdout).trim().parse::<f64>().unwrap_or(0.) / 1024.
 }
 
+/// What this process has in memory that is its own, in megabytes: the
+/// footprint the Activity Monitor shows. Unlike the resident size it leaves
+/// out memory the process has given back but the system has not yet taken.
+fn footprint_megabytes() -> f64 {
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    }
+    // `rusage_info_v2`: a 16-byte identifier, then counters of 8 bytes, of
+    // which the eighth is the footprint.
+    const RUSAGE_INFO_V2: i32 = 2;
+    let mut info = [0u64; 32];
+    let pid = std::process::id() as i32;
+    if unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V2, info.as_mut_ptr()) } != 0 {
+        return 0.;
+    }
+    info[9] as f64 / 1_048_576.
+}
+
 /// About `megabytes` of text that reads like code, made of geckon's own.
 fn code_text(megabytes: usize) -> String {
     let piece = concat!(include_str!("workspace.rs"), include_str!("editor.rs"));
@@ -62,9 +80,10 @@ fn measure_a_hundred_megabyte_file() {
     for name in ["big.txt", "big.rs"] {
         let path = folder.path(name);
         std::fs::write(&path, &text).unwrap();
-        let before = resident_megabytes();
+        let (before, footprint_before) = (resident_megabytes(), footprint_megabytes());
         let mut buffer = timed(&format!("open {name}"), || Buffer::open(&path).unwrap());
         println!("{:<58} {:>7.0} MB", "  memory taken by it", resident_megabytes() - before);
+        println!("{:<58} {:>7.0} MB", "  memory taken by it, as its footprint", footprint_megabytes() - footprint_before);
         timed("  count its lines", || buffer.line_count());
         let middle = buffer.len() / 2;
         let middle = (middle..).find(|at| text.is_char_boundary(*at)).unwrap();
@@ -111,6 +130,22 @@ fn measure_a_very_large_repository() {
         typical(&format!("go to file: match {query:?}"), 9, |_| {
             crate::picker::match_files(&files, query);
         });
+    }
+    // The picker matches as the query is typed, each key starting from what
+    // the key before matched.
+    for typed in ["mod12file", "module_0999/file_99999.rs"] {
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let mut previous = crate::picker::FileMatches::find(&files, "", None);
+            for end in 1..=typed.len() {
+                let start = Instant::now();
+                previous = crate::picker::FileMatches::find(&files, &typed[..end], Some(&previous));
+                times.push(start.elapsed());
+            }
+        }
+        times.sort();
+        let what = format!("go to file: type {typed:?}, per key");
+        println!("{what:<58} {:>10}  (median of {}, slowest {})", shown(times[times.len() / 2]), times.len(), shown(times[times.len() - 1]));
     }
     let unsaved = std::collections::HashMap::new();
     for (query, is_regex) in [("needle_of_hay", false), ("input", false), (r"work_\d+7\(", true)] {

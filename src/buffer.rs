@@ -156,8 +156,8 @@ impl Buffer {
         // Looked at before it is read: a write that falls between the two
         // is then taken for a change, which costs a second read and no text.
         let on_disk = OnDisk::of(path);
-        let text = fs::read_to_string(path)?;
-        let mut buffer = Self::from_text(&text);
+        let mut buffer = Self::from_text("");
+        buffer.rope = read_rope(path)?;
         buffer.set_path(path);
         buffer.on_disk = on_disk;
         Ok(buffer)
@@ -668,6 +668,50 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
+/// A file's text, read straight into a rope a piece at a time. Reading it
+/// whole first held the text twice while the rope was built, and macOS
+/// went on counting the copy against geckon long after it was freed: a
+/// 100 MB file took 214 MB. A file that is not UTF-8 is refused as
+/// `fs::read_to_string` refuses it.
+fn read_rope(path: &Path) -> io::Result<Rope> {
+    use std::io::Read;
+    /// Large enough that reading costs few calls, small enough to stay in
+    /// the processor's cache while it is checked and copied.
+    const PIECE: usize = 1 << 20;
+    let not_text = || io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8");
+    let mut file = fs::File::open(path)?;
+    let mut builder = ropey::RopeBuilder::new();
+    let mut piece = vec![0; PIECE];
+    let mut filled = 0;
+    loop {
+        let read = match file.read(&mut piece[filled..]) {
+            Ok(read) => read,
+            Err(cause) if cause.kind() == io::ErrorKind::Interrupted => continue,
+            Err(cause) => return Err(cause),
+        };
+        filled += read;
+        let whole = match std::str::from_utf8(&piece[..filled]) {
+            Ok(text) => {
+                builder.append(text);
+                filled
+            }
+            // A character cut in two by the end of the piece: the rest of
+            // it comes with the next.
+            Err(error) if error.error_len().is_none() && read > 0 => {
+                let whole = error.valid_up_to();
+                builder.append(std::str::from_utf8(&piece[..whole]).map_err(|_| not_text())?);
+                whole
+            }
+            Err(_) => return Err(not_text()),
+        };
+        if read == 0 {
+            return Ok(builder.finish());
+        }
+        piece.copy_within(whole..filled, 0);
+        filled -= whole;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,6 +862,31 @@ mod tests {
         assert!(!buffer.is_dirty());
         assert_eq!(fs::read_to_string(&path).unwrap(), "x");
         assert_eq!(Buffer::open(&path).unwrap().line(0), "x");
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_file_is_read_whole_and_only_if_it_is_text() {
+        let path = std::env::temp_dir().join(format!("geckon-read-test-{}.txt", std::process::id()));
+        // Characters of two, three and four bytes, so that the end of every
+        // piece read falls inside one of them somewhere.
+        let text = "ascii é € 😀\r\n".repeat(250_000);
+        fs::write(&path, &text).unwrap();
+        let buffer = Buffer::open(&path).unwrap();
+        assert_eq!(buffer.text(), text);
+        assert_eq!(buffer.line_count(), 250_001);
+        for empty_or_not in ["", "x", "é"] {
+            fs::write(&path, empty_or_not).unwrap();
+            assert_eq!(Buffer::open(&path).unwrap().text(), empty_or_not);
+        }
+        // Bytes that are not UTF-8, in the middle or cut off at the end,
+        // are refused as reading the file into a string refuses them.
+        for bad in [b"ok \xff ok".as_slice(), b"cut off \xe2\x82"] {
+            fs::write(&path, bad).unwrap();
+            let refused = Buffer::open(&path).err().map(|cause| cause.kind());
+            assert_eq!(refused, fs::read_to_string(&path).err().map(|cause| cause.kind()));
+            assert_eq!(refused, Some(io::ErrorKind::InvalidData));
+        }
         fs::remove_file(&path).unwrap();
     }
 
