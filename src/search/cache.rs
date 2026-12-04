@@ -897,7 +897,7 @@ mod tests {
         cache.forget(&[folder.path("src")]);
         assert_eq!(cache.held().files, 1);
         // The folder itself takes everything, as when a watcher lost track.
-        cache.forget(&[folder.root.clone()]);
+        cache.forget(std::slice::from_ref(&folder.root));
         assert_eq!(cache.held(), Held::default());
     }
 

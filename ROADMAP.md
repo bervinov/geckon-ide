@@ -472,6 +472,50 @@ ran on the machine; medians):
   nothing measurable. Scanning for untracked files costs about 40 ms of
   it and cannot be dropped: they are marked in the file list.
 
+Find in files from memory, FSEvents and launch, merged 2026-12-05:
+
+- Find in files keeps each file's text once read (at most 256 MB, filled
+  in the background after a listing). A rare word over 100,000 files,
+  searched again: 2.10 s before, 67 ms with each file's stamp checked, 9 ms
+  while the folder's watcher tells the cache what changed. The first
+  search is no slower. The watcher tells the cache on its own thread, and
+  a save tells it at once, so a search never gets text older than the disk.
+- Outside changes are told by FSEvents within milliseconds instead of being
+  looked for every 2 s.
+- Launch: the first frame's fonts load on a thread of their own, the Metal
+  pipelines are made off the main thread, and an untabbed window no longer
+  asks AppKit for a tab group. 245 ms before, about 200 ms after, measured
+  on a busy machine. Not yet the 169 ms goal. `GECKON_STARTUP_LOG=<file>`
+  writes the time of each phase.
+
+#### The night of 2026-12-05
+
+Why: everything above was measured on a machine busy with four builds at
+once, so the numbers are good enough to keep a change but not to claim the
+goal. Two things are not met or are at risk: launch is about 200 ms against
+169 ms, and the text cache adds 25-30 MB on a folder of 100,000 files,
+which would take idle memory past half of Zed's 183 MB. And a cache that
+answers searches without the disk has to be shown never to be wrong, not
+only tested on a few cases. The night is for proving, then improving, then
+measuring on a quiet machine.
+
+Three branches at once, each measured headlessly (the screen may lock
+overnight, and nothing is drawn on a locked screen), each with its builds
+held to four jobs so that the machine does not run out of memory:
+
+| Work | What done looks like | Why |
+|---|---|---|
+| Prove the text cache, go to file and the listing right | A test that, for minutes on end, writes, renames, removes and makes files (same-length writes, times set back, whole folders moved) while searching under the watcher, and holds every answer at each quiet moment to a search with nothing kept; the same for go to file and the listing against their simple versions. Any bug it finds, fixed. A short run in `cargo test`, a long one by hand. | A wrong search result costs more trust than any speed earns |
+| Launch to the first frame | The time to the first frame sent, from `GECKON_STARTUP_LOG`, cut by what can be cut: the window shown before the session's folder is listed and its tabs read, nothing started before it that the first frame does not need, and the time before `main` (loading, binary size) looked into. Every change kept only if it measures faster. | The one goal not met |
+| Memory with the text cache | Idle memory with the 100,000-file folder open and its text kept back under 91 MB, half of Zed, with idle processor and wake-ups unchanged: less bookkeeping per file (the cache keeps a second copy of every path), and whatever else the measurements point to. | So that one goal is not won by losing another |
+
+Then, once those are merged, on the quiet machine: every headless
+measurement five times with medians and spread, and the same on real code,
+the 1.6 GB of Rust sources in the local cargo registry, copied, with
+ripgrep beside it for find in files. `scripts/versus.sh` against Zed needs
+the screen unlocked; it runs in the morning if the screen is locked at
+night. The results go into the tables above.
+
 ## Left out on purpose
 
 Vim mode, extensions, collaboration, remote development, cloud agents, a model
