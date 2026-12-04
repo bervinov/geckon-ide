@@ -1,0 +1,796 @@
+//! The system telling us what changed in the open folder, instead of the
+//! window looking every little while.
+//!
+//! A `Watcher` asks macOS's FSEvents for every file made, written, removed
+//! or renamed under the folder, and under the git folder that belongs to it
+//! if that lies elsewhere. The events arrive on a queue of their own, off the
+//! main thread, a few tens of milliseconds after the change. There they are
+//! sorted: what `.gitignore` excludes is dropped, so a build writing
+//! thousands of files into `target/` costs this queue a few microseconds a
+//! file and the window nothing; what is left is handed over in a `Batch`.
+//! While nothing changes nothing runs: there is no timer.
+//!
+//! Elsewhere than on macOS there is no watcher, and the window keeps looking
+//! as it did before.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use futures::channel::mpsc::UnboundedSender;
+use ignore::Match;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+
+/// How long FSEvents gathers events before handing them over. The first
+/// change after a quiet spell is handed over at once (`NoDefer`); this is
+/// how long the ones that follow it are held, so that a burst arrives as
+/// a few batches and not as thousands.
+const LATENCY_SECONDS: f64 = 0.03;
+
+/// What changed in a moment, sorted and stripped of what is ignored.
+#[derive(Debug, Default, PartialEq)]
+pub struct Batch {
+    /// Anything may have changed: the system lost events, or the folder
+    /// itself was moved or removed. Only reading everything again is right.
+    pub rescan: bool,
+    /// A `.gitignore` or `.ignore` file changed, so what is listed may be
+    /// other than before: the folder is to be listed again.
+    pub rules: bool,
+    /// Something git keeps changed: the branch, the index, a ref.
+    pub git: bool,
+    /// Something ignored was made or removed right in a folder that is not
+    /// ignored, `target/` in the open folder for one: the list of files
+    /// does not change, but the tree shows it.
+    pub tree: bool,
+    /// The files and folders, not ignored, that were made, written, removed
+    /// or renamed, relative to the open folder, each once.
+    pub changes: Vec<Change>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Change {
+    pub path: PathBuf,
+    /// What is at the path now.
+    pub now: Now,
+    /// The path was made, removed or renamed, not only written to.
+    pub moved: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Now {
+    File,
+    Folder,
+    /// Nothing, or something the list of files does not hold, such as a
+    /// symbolic link.
+    Gone,
+}
+
+impl Batch {
+    pub fn is_empty(&self) -> bool {
+        !self.rescan && !self.rules && !self.git && !self.tree && self.changes.is_empty()
+    }
+
+    /// Takes in a batch that came after this one. A path is kept once,
+    /// as it was seen last.
+    pub fn merge(&mut self, later: Batch) {
+        self.rescan |= later.rescan;
+        self.rules |= later.rules;
+        self.git |= later.git;
+        self.tree |= later.tree;
+        for change in later.changes {
+            match self.changes.iter_mut().find(|known| known.path == change.path) {
+                Some(known) => {
+                    known.moved |= change.moved;
+                    known.now = change.now;
+                }
+                None => self.changes.push(change),
+            }
+        }
+    }
+}
+
+/// Whether paths under the open folder are excluded by its `.gitignore`
+/// files, its `.ignore` files, `.git/info/exclude` and the user's global
+/// excludes: the rules the list of files is made with. The rules of a
+/// folder are read the first time a path in it is asked about.
+pub struct Ignores {
+    root: PathBuf,
+    /// The rules found above the open folder, up to the top of its
+    /// repository, and git's own: they hold everywhere under it.
+    outer: Vec<Gitignore>,
+    /// The rules of each folder that has been asked about, if it has any.
+    folders: HashMap<PathBuf, Option<Gitignore>>,
+}
+
+impl Ignores {
+    pub fn new(root: &Path) -> Self {
+        let mut outer = Vec::new();
+        // The innermost first, as the rules of a folder outweigh those of
+        // the folders it is in.
+        for above in root.ancestors().skip(1) {
+            if let Some(rules) = rules_in(above) {
+                outer.push(rules);
+            }
+            if above.join(".git").exists() {
+                break;
+            }
+        }
+        let mut exclude = GitignoreBuilder::new(root);
+        exclude.add(root.join(".git/info/exclude"));
+        outer.extend(exclude.build().ok().filter(|rules| !rules.is_empty()));
+        let (global, _) = GitignoreBuilder::new(root).build_global();
+        if !global.is_empty() {
+            outer.push(global);
+        }
+        Self { root: root.to_path_buf(), outer, folders: HashMap::new() }
+    }
+
+    /// Forgets the rules read so far, after one of their files changed.
+    pub fn forget(&mut self) {
+        *self = Self::new(&self.root.clone());
+    }
+
+    /// How `relative`, a path under the open folder, stands: `None` if it is
+    /// not ignored, else whether the folder it is in is ignored too.
+    pub fn ignored(&mut self, relative: &Path, is_dir: bool) -> Option<bool> {
+        let names: Vec<&std::ffi::OsStr> = relative
+            .components()
+            .filter_map(|part| match part {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .collect();
+        // From the top down: a folder that is ignored hides everything in
+        // it, whatever the rules further down say.
+        let mut path = self.root.clone();
+        for (at, name) in names.iter().enumerate() {
+            let folder = path.clone();
+            path.push(name);
+            let last = at + 1 == names.len();
+            if self.excludes(&folder, &path, is_dir || !last) {
+                return Some(!last);
+            }
+        }
+        None
+    }
+
+    /// Whether the rules that hold in `folder` exclude `path`, which is in it.
+    fn excludes(&mut self, folder: &Path, path: &Path, is_dir: bool) -> bool {
+        // The folder's own rules first, then those of each folder it is in.
+        for holder in folder.ancestors() {
+            if !holder.starts_with(&self.root) {
+                break;
+            }
+            let rules = self.folders.entry(holder.to_path_buf()).or_insert_with(|| rules_in(holder));
+            match rules.as_ref().map(|rules| rules.matched(path, is_dir)) {
+                Some(Match::Ignore(_)) => return true,
+                Some(Match::Whitelist(_)) => return false,
+                _ => {}
+            }
+        }
+        for rules in &self.outer {
+            let relative = path.strip_prefix(&self.root).unwrap_or(path);
+            match rules.matched(relative, is_dir) {
+                Match::Ignore(_) => return true,
+                Match::Whitelist(_) => return false,
+                Match::None => {}
+            }
+        }
+        false
+    }
+}
+
+/// The rules of `.gitignore` and `.ignore` in `folder`, if it has any.
+fn rules_in(folder: &Path) -> Option<Gitignore> {
+    let mut rules = GitignoreBuilder::new(folder);
+    let mut found = false;
+    for name in [".gitignore", ".ignore"] {
+        let file = folder.join(name);
+        if file.is_file() {
+            rules.add(file);
+            found = true;
+        }
+    }
+    found.then(|| rules.build().ok()).flatten().filter(|rules| !rules.is_empty())
+}
+
+/// Whether a change to `path`, relative to a git folder, is one to what git
+/// says of the files: the branch, the index, refs, a merge. Objects, logs
+/// and lock files change along with these, or say nothing new.
+fn is_git_state(path: &Path) -> bool {
+    let mut parts = path.components().filter_map(|part| match part {
+        Component::Normal(name) => name.to_str(),
+        _ => None,
+    });
+    let first = parts.next().unwrap_or("");
+    if path.extension().is_some_and(|kind| kind == "lock") {
+        return false;
+    }
+    matches!(first, "HEAD" | "index" | "packed-refs" | "MERGE_HEAD" | "refs")
+        // A worktree keeps its own HEAD and index in a folder of the
+        // repository's.
+        || (first == "worktrees" && matches!(parts.nth(1), Some("HEAD" | "index")))
+}
+
+/// The folders git keeps the open folder's state in, when they are not
+/// inside it: a worktree's, and the repository's own that it shares.
+pub fn git_folders(root: &Path) -> Vec<PathBuf> {
+    let asked = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--absolute-git-dir", "--git-common-dir"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    let Some(said) = asked.ok().filter(|said| said.status.success()) else {
+        return Vec::new();
+    };
+    let mut folders: Vec<PathBuf> = Vec::new();
+    for line in String::from_utf8_lossy(&said.stdout).lines() {
+        let folder = root.join(line.trim());
+        let Ok(folder) = folder.canonicalize() else {
+            continue;
+        };
+        if !folder.starts_with(root) && !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    folders
+}
+
+/// Bits of `FSEventStreamEventFlags`.
+mod flag {
+    pub const MUST_SCAN_SUB_DIRS: u32 = 0x1;
+    pub const USER_DROPPED: u32 = 0x2;
+    pub const KERNEL_DROPPED: u32 = 0x4;
+    pub const ROOT_CHANGED: u32 = 0x20;
+    pub const MOUNT: u32 = 0x40;
+    pub const UNMOUNT: u32 = 0x80;
+    pub const ITEM_CREATED: u32 = 0x100;
+    pub const ITEM_REMOVED: u32 = 0x200;
+    pub const ITEM_INODE_META_MOD: u32 = 0x400;
+    pub const ITEM_RENAMED: u32 = 0x800;
+    pub const ITEM_MODIFIED: u32 = 0x1000;
+    pub const ITEM_IS_DIR: u32 = 0x20000;
+}
+
+/// Sorts the events of one hand-over into a batch. Runs on the watcher's
+/// queue, so what it costs per event is what a burst costs.
+pub struct Sorter {
+    root: PathBuf,
+    git_folders: Vec<PathBuf>,
+    ignores: Ignores,
+}
+
+impl Sorter {
+    pub fn new(root: &Path, git_folders: Vec<PathBuf>) -> Self {
+        Self { root: root.to_path_buf(), git_folders, ignores: Ignores::new(root) }
+    }
+
+    /// The folders right in the open folder that are ignored, `target/`
+    /// for one, which the system can leave out of what it tells: what a
+    /// build writes there then costs nothing here. It takes 8 at most.
+    pub fn left_out(&mut self) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut folders: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()) && entry.file_name() != ".git")
+            .map(|entry| PathBuf::from(entry.file_name()))
+            .filter(|name| self.ignores.ignored(name, true).is_some())
+            .map(|name| self.root.join(name))
+            .collect();
+        folders.sort();
+        folders.truncate(8);
+        folders
+    }
+
+    pub fn sort<'a>(&mut self, events: impl IntoIterator<Item = (&'a Path, u32)>) -> Batch {
+        use flag::*;
+        let mut batch = Batch::default();
+        let mut seen: HashMap<PathBuf, usize> = HashMap::new();
+        for (path, flags) in events {
+            if flags & (MUST_SCAN_SUB_DIRS | USER_DROPPED | KERNEL_DROPPED | ROOT_CHANGED | MOUNT | UNMOUNT) != 0 {
+                batch.rescan = true;
+                continue;
+            }
+            // Only a change of the extended attributes or the owner, as a
+            // backup or Spotlight makes, is nothing anyone here shows.
+            if flags & (ITEM_CREATED | ITEM_REMOVED | ITEM_RENAMED | ITEM_MODIFIED | ITEM_INODE_META_MOD) == 0 {
+                continue;
+            }
+            if let Some(inside) = self.git_folders.iter().find_map(|folder| path.strip_prefix(folder).ok()) {
+                batch.git |= is_git_state(inside);
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(&self.root) else {
+                continue;
+            };
+            if relative.as_os_str().is_empty() {
+                continue;
+            }
+            if relative.starts_with(".git") {
+                // `.git` is a file in a worktree: what it points to moved.
+                batch.git |= relative == Path::new(".git") || is_git_state(relative.strip_prefix(".git").unwrap_or(relative));
+                continue;
+            }
+            let name = relative.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            if matches!(name, ".gitignore" | ".ignore") {
+                self.ignores.forget();
+                batch.rules = true;
+            }
+            let moved = flags & (ITEM_CREATED | ITEM_REMOVED | ITEM_RENAMED) != 0;
+            match self.ignores.ignored(relative, flags & ITEM_IS_DIR != 0) {
+                None => {}
+                // What is ignored is not listed, but the tree shows the
+                // topmost of it.
+                Some(false) => {
+                    batch.tree |= moved;
+                    continue;
+                }
+                Some(true) => continue,
+            }
+            let now = match std::fs::symlink_metadata(path) {
+                Ok(found) if found.is_file() => Now::File,
+                Ok(found) if found.is_dir() => Now::Folder,
+                _ => Now::Gone,
+            };
+            match seen.get(relative) {
+                Some(&at) => batch.changes[at].moved |= moved,
+                None => {
+                    seen.insert(relative.to_path_buf(), batch.changes.len());
+                    batch.changes.push(Change { path: relative.to_path_buf(), now, moved });
+                }
+            }
+        }
+        batch
+    }
+}
+
+/// A stream of FSEvents on a folder, sorted into batches that go to the
+/// sender. It stops when it is dropped.
+pub struct Watcher {
+    #[cfg(target_os = "macos")]
+    _stream: mac::Stream,
+}
+
+impl Watcher {
+    /// Starts watching `root`, an absolute path with symbolic links
+    /// resolved, and the git folders that belong to it elsewhere. Takes a
+    /// few milliseconds: run it off the main thread.
+    pub fn start(root: &Path, sender: UnboundedSender<Batch>) -> io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            let git = git_folders(root);
+            let mut watched = vec![root.to_path_buf()];
+            watched.extend(git.iter().cloned());
+            let mut sorter = Sorter::new(root, git);
+            let left_out = sorter.left_out();
+            let stream = mac::Stream::start(&watched, &left_out, LATENCY_SECONDS, move |events| {
+                let batch = sorter.sort(events.iter().map(|(path, flags)| (path.as_path(), *flags)));
+                if !batch.is_empty() {
+                    sender.unbounded_send(batch).ok();
+                }
+            })?;
+            Ok(Self { _stream: stream })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (root, sender);
+            Err(io::Error::new(io::ErrorKind::Unsupported, "no file watcher on this system"))
+        }
+    }
+
+    /// Hands over the events the system has so far, before it returns.
+    #[cfg(test)]
+    pub fn flush(&self) {
+        #[cfg(target_os = "macos")]
+        self._stream.flush();
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    //! FSEvents and the bits of CoreFoundation and libdispatch it needs,
+    //! declared by hand: no crate we have offers them.
+
+    use std::ffi::{CStr, c_char, c_void};
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    type CFIndex = isize;
+    type CFRef = *const c_void;
+    type FSEventStreamRef = *mut c_void;
+    type DispatchQueue = *mut c_void;
+
+    #[repr(C)]
+    struct FSEventStreamContext {
+        version: CFIndex,
+        info: *mut c_void,
+        retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
+        release: Option<extern "C" fn(*const c_void)>,
+        copy_description: Option<extern "C" fn(*const c_void) -> CFRef>,
+    }
+
+    type Callback = extern "C" fn(FSEventStreamRef, *mut c_void, usize, *mut c_void, *const u32, *const u64);
+
+    const SINCE_NOW: u64 = u64::MAX;
+    const NO_DEFER: u32 = 0x2;
+    const WATCH_ROOT: u32 = 0x4;
+    const FILE_EVENTS: u32 = 0x10;
+    const UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeArrayCallBacks: c_void;
+        fn CFStringCreateWithBytes(allocator: CFRef, bytes: *const u8, length: CFIndex, encoding: u32, external: u8) -> CFRef;
+        fn CFArrayCreate(allocator: CFRef, values: *const CFRef, count: CFIndex, callbacks: *const c_void) -> CFRef;
+        fn CFRelease(object: CFRef);
+    }
+
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn FSEventStreamCreate(
+            allocator: CFRef,
+            callback: Callback,
+            context: *const FSEventStreamContext,
+            paths: CFRef,
+            since: u64,
+            latency: f64,
+            flags: u32,
+        ) -> FSEventStreamRef;
+        fn FSEventStreamSetDispatchQueue(stream: FSEventStreamRef, queue: DispatchQueue);
+        fn FSEventStreamSetExclusionPaths(stream: FSEventStreamRef, paths: CFRef) -> u8;
+        fn FSEventStreamStart(stream: FSEventStreamRef) -> u8;
+        #[cfg(test)]
+        fn FSEventStreamFlushSync(stream: FSEventStreamRef);
+        fn FSEventStreamStop(stream: FSEventStreamRef);
+        fn FSEventStreamInvalidate(stream: FSEventStreamRef);
+        fn FSEventStreamRelease(stream: FSEventStreamRef);
+    }
+
+    unsafe extern "C" {
+        fn dispatch_queue_create(label: *const c_char, attributes: *const c_void) -> DispatchQueue;
+        fn dispatch_release(object: DispatchQueue);
+    }
+
+    type Handler = Box<dyn FnMut(Vec<(PathBuf, u32)>) + Send>;
+
+    pub struct Stream {
+        stream: FSEventStreamRef,
+        queue: DispatchQueue,
+    }
+
+    // The stream and its queue are only started, flushed and stopped
+    // through these handles, which FSEvents allows from any thread.
+    unsafe impl Send for Stream {}
+
+    impl Stream {
+        /// Starts telling `handler` of what changes under `paths`, but for
+        /// what is under `excluded`, of which the system takes 8 at most.
+        pub fn start(paths: &[PathBuf], excluded: &[PathBuf], latency: f64, handler: impl FnMut(Vec<(PathBuf, u32)>) + Send + 'static) -> io::Result<Self> {
+            let handler: Box<Handler> = Box::new(Box::new(handler));
+            let context = FSEventStreamContext {
+                version: 0,
+                info: Box::into_raw(handler).cast(),
+                retain: None,
+                // The stream owns the handler, and lets it go when it is
+                // done with it: after the last event has been handled.
+                release: Some(release),
+                copy_description: None,
+            };
+            unsafe {
+                let array = array_of(paths);
+                let stream = FSEventStreamCreate(std::ptr::null(), handle, &context, array, SINCE_NOW, latency, NO_DEFER | WATCH_ROOT | FILE_EVENTS);
+                CFRelease(array);
+                if stream.is_null() {
+                    release(context.info);
+                    return Err(io::Error::other("FSEvents would not make a stream"));
+                }
+                if !excluded.is_empty() {
+                    // Leaving out is only a saving: what is excluded would
+                    // be dropped when sorted all the same.
+                    let array = array_of(&excluded[..excluded.len().min(8)]);
+                    FSEventStreamSetExclusionPaths(stream, array);
+                    CFRelease(array);
+                }
+                let queue = dispatch_queue_create(c"geckon.watcher".as_ptr(), std::ptr::null());
+                FSEventStreamSetDispatchQueue(stream, queue);
+                if FSEventStreamStart(stream) == 0 {
+                    FSEventStreamInvalidate(stream);
+                    FSEventStreamRelease(stream);
+                    dispatch_release(queue);
+                    return Err(io::Error::other("FSEvents would not start the stream"));
+                }
+                Ok(Self { stream, queue })
+            }
+        }
+
+        #[cfg(test)]
+        pub fn flush(&self) {
+            unsafe { FSEventStreamFlushSync(self.stream) }
+        }
+    }
+
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            unsafe {
+                FSEventStreamStop(self.stream);
+                FSEventStreamInvalidate(self.stream);
+                FSEventStreamRelease(self.stream);
+                dispatch_release(self.queue);
+            }
+        }
+    }
+
+    /// A CoreFoundation array of the paths as strings, to be released.
+    unsafe fn array_of(paths: &[PathBuf]) -> CFRef {
+        unsafe {
+            let strings: Vec<CFRef> = paths
+                .iter()
+                .map(|path| {
+                    let bytes = path.as_os_str().as_bytes();
+                    CFStringCreateWithBytes(std::ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex, UTF8, 0)
+                })
+                .collect();
+            let array = CFArrayCreate(std::ptr::null(), strings.as_ptr(), strings.len() as CFIndex, &raw const kCFTypeArrayCallBacks);
+            for string in &strings {
+                CFRelease(*string);
+            }
+            array
+        }
+    }
+
+    extern "C" fn release(info: *const c_void) {
+        drop(unsafe { Box::from_raw(info as *mut Handler) });
+    }
+
+    extern "C" fn handle(_: FSEventStreamRef, info: *mut c_void, count: usize, paths: *mut c_void, flags: *const u32, _: *const u64) {
+        // The events come one hand-over at a time on the stream's serial
+        // queue, so the handler is never in use twice at once.
+        let handler = unsafe { &mut *(info as *mut Handler) };
+        let paths = paths as *const *const c_char;
+        let events = (0..count)
+            .map(|at| unsafe {
+                let path = CStr::from_ptr(*paths.add(at));
+                (Path::new(std::ffi::OsStr::from_bytes(path.to_bytes())).to_path_buf(), *flags.add(at))
+            })
+            .collect();
+        handler(events);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use futures::channel::mpsc::{TryRecvError, UnboundedReceiver, unbounded};
+
+    use super::*;
+    use crate::project::testing::TempProject;
+
+    #[test]
+    fn what_git_ignores_is_ignored_and_the_topmost_of_it_noted() {
+        let folder = TempProject::new(&[
+            (".gitignore", "target/\n*.log\n!keep.log\n"),
+            ("src/.gitignore", "generated.rs\n"),
+            ("src/main.rs", ""),
+        ]);
+        let mut ignores = Ignores::new(&folder.root);
+        let ignored = |path: &str, is_dir: bool, ignores: &mut Ignores| ignores.ignored(Path::new(path), is_dir);
+        assert_eq!(ignored("src/main.rs", false, &mut ignores), None);
+        assert_eq!(ignored("src", true, &mut ignores), None);
+        assert_eq!(ignored("target", true, &mut ignores), Some(false));
+        assert_eq!(ignored("target/debug/build/x.o", false, &mut ignores), Some(true));
+        assert_eq!(ignored("build.log", false, &mut ignores), Some(false));
+        assert_eq!(ignored("keep.log", false, &mut ignores), None);
+        assert_eq!(ignored("src/generated.rs", false, &mut ignores), Some(false));
+        assert_eq!(ignored("other/generated.rs", false, &mut ignores), None);
+
+        // What the system is asked to leave out: ignored folders right in
+        // the open folder, never git's.
+        std::fs::create_dir_all(folder.path("target")).unwrap();
+        std::fs::create_dir_all(folder.path(".git")).unwrap();
+        assert_eq!(Sorter::new(&folder.root, Vec::new()).left_out(), [folder.path("target")]);
+    }
+
+    #[test]
+    fn the_git_folders_of_a_worktree_are_watched_with_it() {
+        let main = TempProject::new(&[("a.rs", "")]);
+        crate::git::testing::init_repo(&main);
+        // A plain repository keeps its state inside the folder.
+        assert_eq!(git_folders(&main.root), Vec::<PathBuf>::new());
+        let elsewhere = TempProject::new(&[]);
+        let tree = elsewhere.path("tree");
+        let added = std::process::Command::new("git").arg("-C").arg(&main.root).args(["worktree", "add", "-q"]).arg(&tree).output().unwrap();
+        assert!(added.status.success());
+        assert_eq!(git_folders(&tree), [main.path(".git/worktrees/tree"), main.path(".git")]);
+    }
+
+    #[test]
+    fn what_git_keeps_is_told_apart_from_its_objects() {
+        for (path, said) in [("HEAD", true), ("index", true), ("refs/heads/main", true), ("index.lock", false), ("objects/ab/cdef", false), ("logs/HEAD", false), ("worktrees/x/HEAD", true)] {
+            assert_eq!(is_git_state(Path::new(path)), said, "{path}");
+        }
+    }
+
+    /// Waits for batches until `done` says what has come is enough, and
+    /// gives them, merged, or fails after a few seconds.
+    fn wait_for(batches: &mut UnboundedReceiver<Batch>, done: impl Fn(&Batch) -> bool) -> Batch {
+        let mut got = Batch::default();
+        let start = Instant::now();
+        while !done(&got) {
+            assert!(start.elapsed() < Duration::from_secs(5), "only got {got:?}");
+            match batches.try_recv() {
+                Ok(batch) => got.merge(batch),
+                Err(TryRecvError::Closed) => panic!("the watcher stopped"),
+                Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn files_written_made_and_removed_are_told_and_ignored_ones_are_not() {
+        let folder = TempProject::new(&[(".gitignore", "target/\n"), ("a.rs", ""), ("target/old.o", "")]);
+        let (sender, mut batches) = unbounded();
+        let watcher = Watcher::start(&folder.root, sender).unwrap();
+        folder.write("target/new.o", "");
+        folder.write("a.rs", "changed");
+        folder.write("sub/b.rs", "");
+        std::fs::remove_file(folder.path("a.rs")).unwrap();
+        let has = |batch: &Batch, path: &str, now: Now| batch.changes.iter().any(|change| change.path == Path::new(path) && change.now == now);
+        let got = wait_for(&mut batches, |batch| has(batch, "a.rs", Now::Gone) && has(batch, "sub/b.rs", Now::File));
+        assert!(has(&got, "sub", Now::Folder));
+        watcher.flush();
+        let mut got = got;
+        while let Ok(batch) = batches.try_recv() {
+            got.merge(batch);
+        }
+        assert!(got.changes.iter().all(|change| !change.path.starts_with("target")), "{got:?}");
+        drop(watcher);
+        // The stream lets go of its end of the channel when it stops.
+        let start = Instant::now();
+        while !matches!(batches.try_recv(), Err(TryRecvError::Closed)) {
+            assert!(start.elapsed() < Duration::from_secs(5), "the watcher did not stop");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The processor time this process has used, and how many times its
+    /// threads have gone to sleep and been woken, as the system counts.
+    #[cfg(target_os = "macos")]
+    fn usage() -> (Duration, i64) {
+        unsafe extern "C" {
+            fn getrusage(who: i32, usage: *mut [i64; 18]) -> i32;
+        }
+        // Two `timeval`s of 16 bytes each, then 14 `long`s, of which the
+        // twelfth counts voluntary context switches.
+        let mut usage = [0i64; 18];
+        assert_eq!(unsafe { getrusage(0, &mut usage) }, 0);
+        let time = |at: usize| Duration::from_secs(usage[at] as u64) + Duration::from_micros((usage[at + 1] & 0xffff_ffff) as u64);
+        (time(0) + time(2), usage[14])
+    }
+
+    /// Not a test: what the watcher costs, and how soon it tells. Run with
+    /// `cargo test --release --offline -- --ignored measure_the_watcher
+    /// --nocapture`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn measure_the_watcher() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        use std::sync::{Arc, Mutex};
+
+        let folder = TempProject::new(&[(".gitignore", "target/\n")]);
+        for file in 0..10_000 {
+            folder.write(&format!("module_{:03}/file_{file}.rs", file / 10), "pub fn work() {}\n");
+        }
+        std::fs::create_dir_all(folder.path("target")).unwrap();
+        let files = crate::project::walk(&folder.root);
+
+        // What the window did every two seconds before: one look at each
+        // folder holding a listed file.
+        let mut looks: Vec<Duration> = (0..7)
+            .map(|_| {
+                let start = Instant::now();
+                let places = crate::workspace::places_to_watch(&folder.root, &files);
+                std::hint::black_box(crate::workspace::marks_of(&places));
+                start.elapsed()
+            })
+            .collect();
+        looks.sort();
+        println!("a look at {} folders, as every 2 s before: median {:?}, slowest {:?}", files.len() / 10 + 1, looks[3], looks[6]);
+
+        // The watcher, counting each time it is woken and how long it is busy.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(AtomicUsize::new(0));
+        let busy = Arc::new(Mutex::new(Duration::ZERO));
+        let start_stream = |left_out: &[PathBuf]| {
+            let (sender, batches) = unbounded();
+            let mut sorter = Sorter::new(&folder.root, git_folders(&folder.root));
+            let (calls, events, busy) = (calls.clone(), events.clone(), busy.clone());
+            let stream = mac::Stream::start(std::slice::from_ref(&folder.root), left_out, LATENCY_SECONDS, move |told| {
+                let start = Instant::now();
+                calls.fetch_add(1, Relaxed);
+                events.fetch_add(told.len(), Relaxed);
+                let batch = sorter.sort(told.iter().map(|(path, flags)| (path.as_path(), *flags)));
+                if !batch.is_empty() {
+                    sender.unbounded_send((Instant::now(), batch)).ok();
+                }
+                *busy.lock().unwrap() += start.elapsed();
+            })
+            .unwrap();
+            (stream, batches)
+        };
+        let (stream, mut batches) = start_stream(&[]);
+        std::thread::sleep(Duration::from_millis(300));
+        while batches.try_recv().is_ok() {}
+
+        let (time, switches) = usage();
+        calls.store(0, Relaxed);
+        std::thread::sleep(Duration::from_secs(10));
+        let (time_after, switches_after) = usage();
+        println!(
+            "idle for 10 s: woken {} times, processor {:?}, context switches {} (one is this thread's sleep)",
+            calls.load(Relaxed),
+            time_after - time,
+            switches_after - switches
+        );
+
+        // From a write to the batch that tells of it.
+        let mut delays: Vec<Duration> = (0..21)
+            .map(|run| {
+                std::thread::sleep(Duration::from_millis(50));
+                let path = folder.path(&format!("module_{:03}/file_{}.rs", run, run * 10));
+                let start = Instant::now();
+                std::fs::write(&path, format!("pub fn work_{run}() {{}}\n")).unwrap();
+                loop {
+                    if let Ok((when, batch)) = batches.try_recv()
+                        && batch.changes.iter().any(|change| folder.root.join(&change.path) == path)
+                    {
+                        return when - start;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            })
+            .collect();
+        delays.sort();
+        println!("from a write to the batch telling of it: median {:?}, fastest {:?}, slowest {:?}", delays[10], delays[0], delays[20]);
+
+        drop(stream);
+
+        // A build's burst where git ignores, with every event told and with
+        // the folder left out of what the system tells.
+        for (how, left_out) in [("all told", vec![]), ("target/ left out", vec![folder.path("target")])] {
+            let (stream, mut batches) = start_stream(&left_out);
+            std::thread::sleep(Duration::from_millis(300));
+            let (calls_before, events_before) = (calls.load(Relaxed), events.load(Relaxed));
+            *busy.lock().unwrap() = Duration::ZERO;
+            let (time, _) = usage();
+            let start = Instant::now();
+            for file in 0..10_000 {
+                folder.write(&format!("target/debug/{}/unit-{file}.o", left_out.len()), "");
+            }
+            let written = start.elapsed();
+            stream.flush();
+            std::thread::sleep(Duration::from_millis(200));
+            let (time_after, _) = usage();
+            let (mut handed, mut rescans) = (0, 0);
+            while let Ok((_, batch)) = batches.try_recv() {
+                handed += 1;
+                rescans += usize::from(batch.rescan);
+            }
+            println!(
+                "10,000 files written in target/ in {written:?}, {how}: woken {} times for {} events, busy {:?}, {handed} batches handed on ({rescans} asking for a rescan), the process's processor time with the writing {:?}",
+                calls.load(Relaxed) - calls_before,
+                events.load(Relaxed) - events_before,
+                *busy.lock().unwrap(),
+                time_after - time
+            );
+        }
+    }
+}

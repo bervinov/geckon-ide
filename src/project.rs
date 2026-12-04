@@ -16,6 +16,12 @@ use crate::editor::{Editor, EditorEvent};
 use crate::git::{self, FileStatus};
 use crate::settings::Settings;
 
+mod outside;
+
+pub use outside::DiskChanges;
+#[cfg(test)]
+pub use outside::WatchInTests;
+
 /// Indexing stops here; a folder with more files is almost certainly not
 /// source code, and listing it all would only slow the pickers down.
 const MAX_INDEXED_FILES: usize = 200_000;
@@ -27,6 +33,10 @@ pub enum ProjectEvent {
     Escaped,
     /// Files of the folder may have been created, removed or rewritten.
     FilesChanged,
+    /// The watcher saw these files change on disk: by something else, or
+    /// by a save here. Whatever keeps something of their contents is to
+    /// forget it.
+    ChangedOnDisk(Arc<DiskChanges>),
 }
 
 /// One of the two panes tabs are shown in. Every tab is in the first
@@ -72,6 +82,8 @@ pub struct Project {
     revision: u64,
     /// What each tab last showed to the rest of the window.
     shown: HashMap<EntityId, TabState>,
+    /// The watcher of the open folder, if there is one.
+    watching: Option<outside::Watching>,
 }
 
 /// What the rest of the window shows of a tab, or acts on: its text, where
@@ -127,6 +139,7 @@ impl Project {
             changed_folders: HashSet::new(),
             revision: 0,
             shown: HashMap::new(),
+            watching: None,
         }
     }
 
@@ -358,6 +371,7 @@ impl Project {
         self.git = git::Snapshot::default();
         self.changed_folders.clear();
         self.reindex(cx);
+        self.watch(cx);
         cx.emit(ProjectEvent::ActiveChanged);
         self.changed(cx);
         Ok(())
@@ -368,33 +382,8 @@ impl Project {
     /// the folder is listed again.
     pub fn files_changed(&mut self, cx: &mut Context<Self>) {
         crate::frame_log::count("on.files-changed");
-        for editor in &self.tabs {
-            let buffer = editor.read(cx).buffer();
-            let Some(path) = buffer.path().map(Path::to_path_buf) else {
-                continue;
-            };
-            // Unsaved work is never overwritten by what is on disk.
-            if buffer.is_dirty() {
-                continue;
-            }
-            let seen = crate::buffer::OnDisk::of(&path);
-            let Ok(on_disk) = std::fs::read_to_string(&path) else {
-                // What cannot be read is not asked about again until it
-                // changes once more.
-                if buffer.changed_on_disk() {
-                    editor.update(cx, |editor, _| editor.seen_on_disk(seen));
-                }
-                continue;
-            };
-            if on_disk != buffer.text() {
-                if let Ok(fresh) = Buffer::open(&path) {
-                    editor.update(cx, |editor, cx| editor.reload(fresh, cx));
-                }
-            } else if buffer.changed_on_disk() {
-                // Written to, and to the same effect: nothing to read again
-                // the next time someone looks.
-                editor.update(cx, |editor, _| editor.seen_on_disk(seen));
-            }
+        for editor in self.tabs.clone() {
+            self.read_again(&editor, cx);
         }
         // A commit or a checkout moves what the files are compared against.
         for editor in &self.tabs {

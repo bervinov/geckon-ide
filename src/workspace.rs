@@ -414,7 +414,8 @@ const FETCH_LOOK: std::time::Duration = std::time::Duration::from_secs(60);
 /// How many commits a history offers.
 const HISTORY_LIMIT: usize = 500;
 
-/// How often unsaved text is kept aside and the disk is looked at.
+/// How often unsaved text is kept aside and the disk is looked at. Where
+/// the open folder is watched, only files outside it are looked at.
 const HOUSEKEEPING: std::time::Duration = std::time::Duration::from_secs(2);
 /// A text past this size is kept aside only once it has stopped changing,
 /// so that typing in it is not held up every time.
@@ -438,7 +439,7 @@ struct Watched {
 /// files has to follow; a file written in place changes nothing here, and
 /// is looked at only while it is open. Nor does a folder that had no file
 /// in it: what is made there shows the next time the files are read.
-fn places_to_watch(root: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn places_to_watch(root: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
     let mut places = vec![root.to_path_buf(), root.join(".git/HEAD"), root.join(".git/logs/HEAD")];
     let mut seen: HashSet<&Path> = HashSet::new();
     for file in files {
@@ -457,7 +458,7 @@ fn places_to_watch(root: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
     places
 }
 
-fn marks_of(places: &[PathBuf]) -> Vec<Option<std::time::SystemTime>> {
+pub(crate) fn marks_of(places: &[PathBuf]) -> Vec<Option<std::time::SystemTime>> {
     places.iter().map(|place| std::fs::metadata(place).and_then(|place| place.modified()).ok()).collect()
 }
 
@@ -491,6 +492,13 @@ impl Workspace {
             }
             ProjectEvent::Escaped => this.find_bar.update(cx, |bar, cx| bar.close(cx)),
             ProjectEvent::FilesChanged => this.file_tree.update(cx, |tree, cx| tree.refresh(cx)),
+            ProjectEvent::ChangedOnDisk(changes) => {
+                let project = this.project.read(cx);
+                let touched = |tab: &Entity<Editor>| tab.read(cx).buffer().path().is_some_and(|path| changes.paths.iter().any(|changed| path.starts_with(changed)));
+                if changes.everything || project.tabs().iter().any(touched) {
+                    this.notice_tabs_overtaken(None, cx);
+                }
+            }
         })
         .detach();
         let find_bar = cx.new(|cx| FindBar::new(project.clone(), window, cx));
@@ -598,7 +606,7 @@ impl Workspace {
         cx.observe_window_activation(window, |this, window, cx| {
             frame_log::count("on.activation");
             if window.is_window_active() {
-                this.refresh_files(cx);
+                this.came_to_front(cx);
             } else {
                 // Whatever is turned to next, a build in a terminal for
                 // one, finds the files as they are in the editor.
@@ -942,7 +950,8 @@ impl Workspace {
         }
         // Nobody is changing files under a window that is not being worked
         // in, as far as its user can tell; it catches up when it comes to
-        // the front.
+        // the front. (A watcher, where there is one, keeps it current all
+        // the same: what it tells of costs nothing to wait for.)
         let look = if window.is_window_active() { self.look_at_disk(cx) } else { None };
         self.save_on_its_own(true, window, cx);
         let project = self.project.read(cx);
@@ -952,11 +961,62 @@ impl Workspace {
 
     /// Looks at the open files for what something else has written to
     /// them, and says which folders are to be looked at.
+    ///
+    /// Where the open folder is watched, the system tells of what changes
+    /// in it, and only the tabs of files outside it are looked at here.
+    /// Looking at the folders every little while is what is done where no
+    /// watcher could be started, or it was turned off.
     #[allow(clippy::type_complexity)]
     fn look_at_disk(
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<(PathBuf, std::sync::Arc<Vec<PathBuf>>, Option<std::sync::Arc<Vec<PathBuf>>>)> {
+        let project = self.project.read(cx);
+        if project.is_watched() {
+            let watched = project.root().map(Path::to_path_buf);
+            if self.notice_tabs_overtaken(watched.as_deref(), cx) {
+                self.project.update(cx, |project, cx| project.read_tabs_again(cx));
+            }
+            return None;
+        }
+        if self.notice_tabs_overtaken(None, cx) {
+            self.refresh_files(cx);
+        }
+
+        let project = self.project.read(cx);
+        let root = project.root()?.to_path_buf();
+        if self.resting_looks > 0 {
+            self.resting_looks -= 1;
+            return None;
+        }
+        let files = project.files();
+        let places = self.watched.as_ref().filter(|watched| std::sync::Arc::ptr_eq(&watched.files, &files)).map(|watched| watched.places.clone());
+        Some((root, files, places))
+    }
+
+    /// Catches up with what may have changed while another application
+    /// was in front.
+    fn came_to_front(&mut self, cx: &mut Context<Self>) {
+        let project = self.project.read(cx);
+        if !project.is_watched() {
+            self.refresh_files(cx);
+            return;
+        }
+        // The watcher has kept the folder current. Tabs of files outside
+        // it may not be, and a language server that was missing may have
+        // been installed meanwhile.
+        let watched = project.root().map(Path::to_path_buf);
+        if self.notice_tabs_overtaken(watched.as_deref(), cx) {
+            self.project.update(cx, |project, cx| project.read_tabs_again(cx));
+        }
+        self.language_servers.update(cx, |servers, cx| servers.retry_failed(cx));
+    }
+
+    /// Goes over the tabs whose files something else has written to, other
+    /// than those of files inside `left_to_watcher`. The user is told once
+    /// of each that has unsaved changes. Says whether one without unsaved
+    /// changes is to be read again.
+    fn notice_tabs_overtaken(&mut self, left_to_watcher: Option<&Path>, cx: &mut Context<Self>) -> bool {
         let tabs = self.project.read(cx).tabs().to_vec();
         let mut read_again = false;
         let mut open = HashSet::new();
@@ -964,6 +1024,9 @@ impl Workspace {
             let id = tab.entity_id();
             open.insert(id);
             let buffer = tab.read(cx).buffer();
+            if left_to_watcher.is_some_and(|folder| buffer.path().is_some_and(|path| path.starts_with(folder))) {
+                continue;
+            }
             if !buffer.changed_on_disk() {
                 self.overtaken.remove(&id);
             } else if !buffer.is_dirty() {
@@ -977,19 +1040,7 @@ impl Workspace {
             }
         }
         self.overtaken.retain(|tab| open.contains(tab));
-        if read_again {
-            self.refresh_files(cx);
-        }
-
-        let project = self.project.read(cx);
-        let root = project.root()?.to_path_buf();
-        if self.resting_looks > 0 {
-            self.resting_looks -= 1;
-            return None;
-        }
-        let files = project.files();
-        let places = self.watched.as_ref().filter(|watched| std::sync::Arc::ptr_eq(&watched.files, &files)).map(|watched| watched.places.clone());
-        Some((root, files, places))
+        read_again
     }
 
     /// Takes in how the folders were just seen on disk. If they are the
@@ -4463,6 +4514,8 @@ mod tests {
 
     use super::*;
     use crate::project::testing::TempProject;
+
+    mod watching;
 
     fn open(path: &Path, cx: &mut TestAppContext) -> WindowHandle<Workspace> {
         cx.update(crate::keys::bind_usual);

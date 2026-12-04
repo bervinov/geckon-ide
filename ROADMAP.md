@@ -89,12 +89,18 @@ What there is now:
 - A panic is written to `crash.log` beside the session, with where it
   happened and how the program got there. "Open Crash Log" in the command
   palette shows it. (`src/crash.rs`)
-- While the window is in front, every two seconds: open files that something
-  else wrote to are read again; folders that something was made, removed or
-  renamed in cause the list of files to be read again; so do a commit or a
-  checkout made outside. A file with unsaved changes is never replaced:
-  the status bar says so once, and saving asks "Overwrite", "Reload from
-  Disk" or "Cancel".
+- The open folder is watched through FSEvents (`src/watcher.rs`,
+  `src/project/outside.rs`, since stage 9): an open file that something
+  else wrote to is read again, files made, removed or renamed join or
+  leave the list of files without the folder being listed again, and git
+  is asked once per batch, also for a commit or a checkout made outside.
+  This holds while the window is not in front too. What `.gitignore`
+  excludes is dropped off the main thread, and ignored folders right in
+  the open folder are left out by the system itself. Where no watcher
+  runs (it failed to start, or `GECKON_NO_WATCHER` is set), the window
+  looks every two seconds while it is in front, as before. A file with
+  unsaved changes is never replaced: the status bar says so once, and
+  saving asks "Overwrite", "Reload from Disk" or "Cancel".
 - `"auto_save": true` in the settings saves a file two to four seconds after
   the last change, and at once when the window stops being the one in front,
   as it is, without tidying or formatting. The settings, keys and MCP files
@@ -115,9 +121,18 @@ What the check found:
   writes the file in place. The editor being killed loses nothing; a power
   cut in the seconds after a save still can. Closing that needs a forced
   flush on every save, which costs tens of milliseconds each time. Not done.
-- Polling, not a watcher. Not noticed until the window is left and come back
-  to: a file written in place that is not open (its git mark goes stale), and
-  a file made in a folder that had none. At most 4,000 folders are looked at.
+- With the watcher, a write shows in its tab 0.6 to 1 ms later (medians of
+  three runs of 21, release build, headless; slowest 6 ms), the watcher
+  is woken not once in 10 s of idling, and a build writing 10,000 files
+  into an ignored `target/` costs the window nothing (the watcher's
+  queue 7 ms in all, or nothing when `target/` was there from the start).
+  The look it replaces took 1.2 to 1.6 ms every two seconds for 1,000
+  folders. Under such a burst FSEvents may drop events and ask for
+  everything to be looked at again: that costs one listing of the folder,
+  at most one running and one waiting. Without the watcher, polling: not
+  noticed until the window is left and come back to: a file written in
+  place that is not open, and a file made in a folder that had none. At
+  most 4,000 folders are looked at.
 - Whether two seconds of polling can be felt in the idle numbers is for the
   benchmark of stage 5. By design it is a timer, one `stat` per open file on
   the main thread and one per folder off it, and no frame.
@@ -430,7 +445,7 @@ Vim mode is the first to reconsider if daily use asks for it.
 | Question | How it is answered | Stage |
 |---|---|---|
 | What looks wrong on screen? | your walk through the checklist | 0 |
-| Do outside changes to files show up? | answered: within two seconds while the window is in front, under test; not yet watched on screen | 1 |
+| Do outside changes to files show up? | answered: within milliseconds, told by FSEvents, under test; within two seconds where no watcher runs; not yet watched on screen | 1, 9 |
 | How long can an agent session run? | the panel now counts tokens and summarises; a real task still has to be run | 2 |
 | Is Tab fast enough to be on by default? | geckon's own share is 0.5 ms after a 350 ms pause; the model's time needs a real (paid) request | 5 |
 | Did the new features cost speed? | `scripts/bench.sh` against the old numbers | 5 |

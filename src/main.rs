@@ -46,6 +46,7 @@ mod test_runs;
 mod theme;
 mod tidy;
 mod tools;
+mod watcher;
 mod workspace;
 
 use std::path::PathBuf;

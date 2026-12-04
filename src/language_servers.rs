@@ -310,7 +310,7 @@ impl LanguageServers {
 
     /// Gives the servers that could not be started, or that stopped, another
     /// chance.
-    fn retry_failed(&mut self, cx: &mut Context<Self>) {
+    pub fn retry_failed(&mut self, cx: &mut Context<Self>) {
         if self.failed.is_empty() {
             return;
         }

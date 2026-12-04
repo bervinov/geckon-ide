@@ -65,6 +65,9 @@ fn git(folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
         .arg("-C")
         .arg(folder)
         .args(args)
+        // `git status` otherwise writes the index now and then to note
+        // what it found, and the watcher would take that for a change.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
