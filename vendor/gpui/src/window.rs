@@ -983,6 +983,13 @@ impl Window {
         let bounds = window_bounds
             .map(|bounds| bounds.get_bounds())
             .unwrap_or_else(|| default_bounds(display_id, cx));
+        // Changed for geckon: a window that is not to be tabbed asks nothing
+        // of the system's tabs. Asking has AppKit make a tab group for the
+        // window, which took some 10 ms of the launch.
+        #[cfg(target_os = "macos")]
+        let tabbed = tabbing_identifier.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let tabbed = true;
         let mut platform_window = cx.platform.open_window(
             handle,
             WindowParams {
@@ -1001,9 +1008,9 @@ impl Window {
             },
         )?;
 
-        let tab_bar_visible = platform_window.tab_bar_visible();
+        let tab_bar_visible = tabbed && platform_window.tab_bar_visible();
         SystemWindowTabController::init_visible(cx, tab_bar_visible);
-        if let Some(tabs) = platform_window.tabbed_windows() {
+        if let Some(tabs) = tabbed.then(|| platform_window.tabbed_windows()).flatten() {
             SystemWindowTabController::add_tab(cx, handle.window_id(), tabs);
         }
 
@@ -1153,6 +1160,11 @@ impl Window {
         platform_window.on_active_status_change(Box::new({
             let mut cx = cx.to_async();
             move |active| {
+                // Added for geckon: the startup log notes when the window
+                // first becomes active, which is about when it is on screen.
+                if active {
+                    crate::frame_stats::startup("window active");
+                }
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.active.set(active);

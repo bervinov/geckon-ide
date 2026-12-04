@@ -40,6 +40,7 @@ mod search_panel;
 mod session;
 mod settings;
 mod settings_view;
+mod startup_log;
 mod syntax;
 mod terminal;
 mod test_runs;
@@ -60,6 +61,7 @@ use gpui::{
 use workspace::Workspace;
 
 fn main() {
+    startup_log::start();
     frame_log::start();
     // Before anything that could go wrong: a crash is worth a line in the log.
     if let Some(session) = session::default_file() {
@@ -72,11 +74,14 @@ fn main() {
     // window exists. They wait in a queue for it.
     let (opened, mut to_open) = futures::channel::mpsc::unbounded::<Vec<String>>();
     let app = Application::new();
+    startup_log::mark("app made");
+    warm_fonts(&app);
     app.on_open_urls(move |urls| {
         opened.unbounded_send(urls).ok();
     });
 
     app.run(move |cx: &mut App| {
+        startup_log::mark("app launched");
         keys::bind_usual(cx);
         // The workspace handles Quit first so it can ask about unsaved changes;
         // this handler is the fallback when no window is open.
@@ -88,20 +93,24 @@ fn main() {
         })
         .detach();
         cx.set_menus(menus());
+        startup_log::mark("menus set");
         if let Some(file) = settings::default_file() {
             // A settings file that cannot be read leaves the defaults in force;
             // opening it from the menu shows what is wrong with it.
             let (settings, _) = settings::Settings::load(&file);
             settings.apply(cx);
+            startup_log::mark("settings and theme");
             // The user's own keys are beside the settings. What is wrong
             // with them shows when the file is opened and saved.
             let file = settings::SettingsFile(file);
             keys::load(&file.keys(), cx);
             cx.set_global(file);
+            startup_log::mark("keys read");
         }
 
         let window_size = bench::window_size().unwrap_or(size(px(1100.), px(720.)));
         let bounds = Bounds::centered(None, window_size, cx);
+        startup_log::mark("window opening");
         let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -112,14 +121,18 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
+                startup_log::mark("window made");
                 cx.new(|cx| {
                     let mut workspace = Workspace::with_session(path, session::default_file(), window, cx);
                     bench::start(&mut workspace, window, cx);
+                    startup_log::mark("workspace made");
                     workspace
                 })
             },
         )
         .expect("failed to open the main window");
+        startup_log::mark("first frame laid out");
+        startup_log::finish_when_shown(cx);
         cx.activate(true);
         cx.spawn(async move |cx| {
             while let Some(urls) = to_open.next().await {
@@ -137,6 +150,35 @@ fn main() {
         })
         .detach();
     });
+}
+
+/// Loads the fonts the first frame is drawn with on a thread of its own,
+/// while AppKit gets the application going on the main thread. Loading them
+/// there, in the middle of laying out the first frame, took 3 to 4 ms of the
+/// launch. The code's font is the one the settings name, read here again
+/// because the main thread reads them only later.
+fn warm_fonts(app: &Application) {
+    let text_system = app.text_system();
+    let code_font = settings::default_file().map(|file| settings::Settings::load(&file).0.font_family);
+    std::thread::Builder::new()
+        .name("fonts".into())
+        .spawn(move || {
+            for family in fonts_of_first_frame(code_font) {
+                text_system.resolve_font(&gpui::font(family));
+            }
+            startup_log::mark("fonts loaded");
+        })
+        .ok();
+}
+
+/// The families the first frame is drawn with: GPUI's own for the panels,
+/// Menlo for the panels' code, and the code font the settings name.
+fn fonts_of_first_frame(code_font: Option<String>) -> Vec<String> {
+    let mut families = vec![".SystemUIFont".to_string(), "Menlo".to_string()];
+    if let Some(family) = code_font.filter(|family| !families.contains(family)) {
+        families.push(family);
+    }
+    families
 }
 
 fn menus() -> Vec<Menu> {
@@ -279,4 +321,16 @@ fn menus() -> Vec<Menu> {
             ],
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fonts_warmed_are_those_of_the_panels_and_the_code() {
+        assert_eq!(fonts_of_first_frame(None), [".SystemUIFont", "Menlo"]);
+        assert_eq!(fonts_of_first_frame(Some("Menlo".into())), [".SystemUIFont", "Menlo"]);
+        assert_eq!(fonts_of_first_frame(Some("Iosevka".into())), [".SystemUIFont", "Menlo", "Iosevka"]);
+    }
 }

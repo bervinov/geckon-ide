@@ -127,8 +127,58 @@ pub struct PathRasterizationVertex {
     pub bounds: Bounds<ScaledPixels>,
 }
 
-impl MetalRenderer {
-    pub fn new(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>) -> Self {
+/// Added for geckon: the graphics device and the compiled shaders, which
+/// every window draws with. With `runtime_shaders` the shaders are compiled
+/// from source when the first window opens: 7 ms of the main thread in the
+/// middle of the launch with the system's cache of compiled shaders warm,
+/// and more after an update has emptied it. So they are made on a thread of
+/// their own from the moment the platform is made, alongside the rest of
+/// the launch, and kept for every window after that.
+#[derive(Clone)]
+struct Pipelines {
+    device: metal::Device,
+    paths_rasterization: metal::RenderPipelineState,
+    path_sprites: metal::RenderPipelineState,
+    shadows: metal::RenderPipelineState,
+    quads: metal::RenderPipelineState,
+    underlines: metal::RenderPipelineState,
+    monochrome_sprites: metal::RenderPipelineState,
+    polychrome_sprites: metal::RenderPipelineState,
+    surfaces: metal::RenderPipelineState,
+}
+
+/// The pipelines once made, and the thread making them until then.
+static PIPELINES: std::sync::OnceLock<Pipelines> = std::sync::OnceLock::new();
+static PREPARING: Mutex<Option<std::thread::JoinHandle<Pipelines>>> = Mutex::new(None);
+
+/// Starts making the pipelines on a thread of their own, so that they are
+/// ready, or nearly, when the first window needs them.
+pub(crate) fn prepare_pipelines() {
+    let mut preparing = PREPARING.lock();
+    if PIPELINES.get().is_none() && preparing.is_none() {
+        *preparing = std::thread::Builder::new()
+            .name("shaders".into())
+            .spawn(Pipelines::make)
+            .ok();
+    }
+}
+
+impl Pipelines {
+    /// The pipelines, made now unless they are made or being made already.
+    fn get() -> Pipelines {
+        PIPELINES
+            .get_or_init(|| {
+                let preparing = PREPARING.lock().take();
+                // A thread that could not make them leaves it to this one,
+                // which then fails as GPUI always did.
+                preparing
+                    .and_then(|thread| thread.join().ok())
+                    .unwrap_or_else(Pipelines::make)
+            })
+            .clone()
+    }
+
+    fn make() -> Pipelines {
         // Prefer low‐power integrated GPUs on Intel Mac. On Apple
         // Silicon, there is only ever one GPU, so this is equivalent to
         // `metal::Device::system_default()`.
@@ -138,6 +188,71 @@ impl MetalRenderer {
             log::error!("unable to access a compatible graphics device");
             std::process::exit(1);
         };
+
+        #[cfg(feature = "runtime_shaders")]
+        let library = device
+            .new_library_with_source(&SHADERS_SOURCE_FILE, &metal::CompileOptions::new())
+            .expect("error building metal library");
+        #[cfg(not(feature = "runtime_shaders"))]
+        let library = device
+            .new_library_with_data(SHADERS_METALLIB)
+            .expect("error building metal library");
+        crate::frame_stats::startup("shaders loaded");
+
+        let format = MTLPixelFormat::BGRA8Unorm;
+        let paths_rasterization = build_path_rasterization_pipeline_state(
+            &device,
+            &library,
+            "paths_rasterization",
+            "path_rasterization_vertex",
+            "path_rasterization_fragment",
+            format,
+            PATH_SAMPLE_COUNT,
+        );
+        let path_sprites = build_path_sprite_pipeline_state(
+            &device,
+            &library,
+            "path_sprites",
+            "path_sprite_vertex",
+            "path_sprite_fragment",
+            format,
+        );
+        let plain = |label: &str, vertex: &str, fragment: &str| {
+            build_pipeline_state(&device, &library, label, vertex, fragment, format)
+        };
+        let shadows = plain("shadows", "shadow_vertex", "shadow_fragment");
+        let quads = plain("quads", "quad_vertex", "quad_fragment");
+        let underlines = plain("underlines", "underline_vertex", "underline_fragment");
+        let monochrome_sprites = plain(
+            "monochrome_sprites",
+            "monochrome_sprite_vertex",
+            "monochrome_sprite_fragment",
+        );
+        let polychrome_sprites = plain(
+            "polychrome_sprites",
+            "polychrome_sprite_vertex",
+            "polychrome_sprite_fragment",
+        );
+        let surfaces = plain("surfaces", "surface_vertex", "surface_fragment");
+        crate::frame_stats::startup("pipelines made");
+        Pipelines {
+            device,
+            paths_rasterization,
+            path_sprites,
+            shadows,
+            quads,
+            underlines,
+            monochrome_sprites,
+            polychrome_sprites,
+            surfaces,
+        }
+    }
+}
+
+impl MetalRenderer {
+    pub fn new(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>) -> Self {
+        let pipelines = Pipelines::get();
+        let device = pipelines.device;
 
         let layer = metal::MetalLayer::new();
         layer.set_device(&device);
@@ -157,14 +272,6 @@ impl MetalRenderer {
                     | AutoresizingMask::HEIGHT_SIZABLE
             ];
         }
-        #[cfg(feature = "runtime_shaders")]
-        let library = device
-            .new_library_with_source(&SHADERS_SOURCE_FILE, &metal::CompileOptions::new())
-            .expect("error building metal library");
-        #[cfg(not(feature = "runtime_shaders"))]
-        let library = device
-            .new_library_with_data(SHADERS_METALLIB)
-            .expect("error building metal library");
 
         fn to_float2_bits(point: PointF) -> u64 {
             let mut output = point.y.to_bits() as u64;
@@ -187,90 +294,25 @@ impl MetalRenderer {
             MTLResourceOptions::StorageModeManaged,
         );
 
-        let paths_rasterization_pipeline_state = build_path_rasterization_pipeline_state(
-            &device,
-            &library,
-            "paths_rasterization",
-            "path_rasterization_vertex",
-            "path_rasterization_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            PATH_SAMPLE_COUNT,
-        );
-        let path_sprites_pipeline_state = build_path_sprite_pipeline_state(
-            &device,
-            &library,
-            "path_sprites",
-            "path_sprite_vertex",
-            "path_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-        let shadows_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "shadows",
-            "shadow_vertex",
-            "shadow_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-        let quads_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "quads",
-            "quad_vertex",
-            "quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-        let underlines_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "underlines",
-            "underline_vertex",
-            "underline_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-        let monochrome_sprites_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "monochrome_sprites",
-            "monochrome_sprite_vertex",
-            "monochrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-        let polychrome_sprites_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "polychrome_sprites",
-            "polychrome_sprite_vertex",
-            "polychrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-        let surfaces_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "surfaces",
-            "surface_vertex",
-            "surface_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-
         let command_queue = device.new_command_queue();
         let sprite_atlas = Arc::new(MetalAtlas::new(device.clone()));
         let core_video_texture_cache =
             CVMetalTextureCache::new(None, device.clone(), None).unwrap();
+        crate::frame_stats::startup("renderer made");
 
         Self {
             device,
             layer,
             presents_with_transaction: false,
             command_queue,
-            paths_rasterization_pipeline_state,
-            path_sprites_pipeline_state,
-            shadows_pipeline_state,
-            quads_pipeline_state,
-            underlines_pipeline_state,
-            monochrome_sprites_pipeline_state,
-            polychrome_sprites_pipeline_state,
-            surfaces_pipeline_state,
+            paths_rasterization_pipeline_state: pipelines.paths_rasterization,
+            path_sprites_pipeline_state: pipelines.path_sprites,
+            shadows_pipeline_state: pipelines.shadows,
+            quads_pipeline_state: pipelines.quads,
+            underlines_pipeline_state: pipelines.underlines,
+            monochrome_sprites_pipeline_state: pipelines.monochrome_sprites,
+            polychrome_sprites_pipeline_state: pipelines.polychrome_sprites,
+            surfaces_pipeline_state: pipelines.surfaces,
             unit_vertices,
             instance_buffer_pool,
             sprite_atlas,
@@ -398,6 +440,15 @@ impl MetalRenderer {
                         });
                         drawable.add_presented_handler(&shown.copy());
                     }
+                    // Also for geckon: the startup log is told when the
+                    // first frames go to the screen and when one is there.
+                    let startup_frame = crate::frame_stats::sending_startup_frame();
+                    if let Some(frame) = startup_frame {
+                        let shown = ConcreteBlock::new(move |drawable: &metal::DrawableRef| {
+                            crate::frame_stats::startup_frame_shown(frame, drawable.presented_time());
+                        });
+                        drawable.add_presented_handler(&shown.copy());
+                    }
 
                     if self.presents_with_transaction {
                         command_buffer.commit();
@@ -406,6 +457,9 @@ impl MetalRenderer {
                     } else {
                         command_buffer.present_drawable(drawable);
                         command_buffer.commit();
+                    }
+                    if startup_frame == Some(0) {
+                        crate::frame_stats::startup("first frame sent");
                     }
                     return;
                 }

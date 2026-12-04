@@ -41,6 +41,8 @@ ureq = "3"
 # The API key is stored in the macOS Keychain.
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
+# For when the process started, in the startup log.
+libc = "0.2"
 
 [profile.release]
 lto = "thin"
