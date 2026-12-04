@@ -674,9 +674,9 @@ impl EventEmitter<ProjectEvent> for Project {}
 /// The lists are made to hold a few thousand files each and handed over
 /// when full, rather than grown, and the paths are moved into the one list
 /// at the end, not copied. The allocator keeps what is freed to use again,
-/// and the system counts it against the editor all the while: growing a
-/// list a thread and copying them left 8 MB counted for 4 MB kept with
-/// 100,000 files, this way 4 MB.
+/// and the system counts it against the editor all the while: with 100,000
+/// files, of which the list keeps 4 MB, growing a list a thread and copying
+/// them had the system count 12-13 MB, this way 10.
 pub(crate) fn walk(root: &Path) -> Vec<PathBuf> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
