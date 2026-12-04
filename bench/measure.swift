@@ -136,6 +136,8 @@ while owner == 0 && now() - launched < 30 {
     usleep(5000)
 }
 guard owner != 0 else { exit(1) }
+// From the launch to the app's first window on screen.
+let windowAfter = now() - launched
 
 func wait(until moment: Double) { while now() - launched < moment { usleep(20_000) } }
 
@@ -183,6 +185,7 @@ let result: [String: Any] = [
     "memory_least_mb": rounded(least, 10),
     "memory_most_mb": rounded(most, 10),
     "in_front": checks > 0 ? rounded(Double(inFront) / Double(checks), 100) : 0,
+    "window_after_s": rounded(windowAfter, 1000),
 ]
 let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
 print(String(data: data, encoding: .utf8)!)

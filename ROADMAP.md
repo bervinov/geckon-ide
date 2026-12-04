@@ -10,8 +10,8 @@ Everything is committed and on GitHub (`bervinov/geckon-ide`, MIT). What is
 left is yours: the walk through the app (`docs/walkthrough.md`), the
 on-screen benchmark and a day of use (stage 5), and signing and updates
 (stage 6). Of stage 7, the agent's debugger is done; stage 8, the agent
-saving its work and running the tests until they pass, is done. Next: the
-speed and file watching items of stage 7, and a test panel for the user.
+saving its work and running the tests until they pass, is done. Under way:
+stage 9, twice as fast as Zed. Then a test panel for the user.
 
 ## Where geckon stands
 
@@ -381,6 +381,43 @@ What is left, and why:
   itself is for the day of use to show.
 - Jest, Go and others are not read, only shown. Go's `go test` is the next
   most likely; it is a parser of its own.
+
+### 9. Twice as fast as Zed (goal set 2026-12-04)
+
+Why: speed is what geckon is for, and the user set the bar: twice as fast
+as Zed. That has to be a number on this machine to mean anything, so the
+goal is set where the two can be measured side by side, and as fast as the
+machine allows where they cannot.
+
+`scripts/versus.sh` measures both from outside, each with a home folder of
+its own and the same folder of 100,000 small text files (no code, so no
+language server runs). Typing and scrolling cannot be compared that way:
+driving Zed's window would need accessibility access, which geckon's tools
+do not have. On this Mac (12 cores, Zed 1.30.2), release build, 2026-12-04:
+
+| What | geckon | Zed | Goal for geckon |
+|---|---|---|---|
+| Launch to first window | 250 ms | 338 ms | 169 ms or less |
+| Idle with the folder open: processor | 0.27% | 0.58% | met (2.1×) |
+| Idle: wake-ups | 1/s | 170/s | met |
+| Idle: memory | 74-78 MB | 183 MB | met (2.4×) |
+
+geckon's own figures, from `scripts/bench.sh` and the headless
+measurements, with the goals set for them:
+
+| What | Now | Goal | Why that goal |
+|---|---|---|---|
+| Key to screen (120 Hz) | 27.5-31 ms | keep, at most 3 refreshes | the frame takes 2 ms; the rest is the display's pipeline |
+| Find in files, a rare word, 100,000 files | 1.94 s | 100 ms when searched again | ripgrep itself takes 1.4-2.9 s on all cores and 1.55 s on one: opening the files is the cost, so only keeping their text beats it |
+| Go to file, per keystroke, 100,000 files | 13-15 ms | 3 ms | a keystroke should not cost a frame |
+| List the folder's files | 120-131 ms | 60 ms | |
+| A 100 MB plain text file: memory | 214 MB | 120 MB | the same file as Rust takes 100 MB |
+| Outside changes seen | within 2 s, polled | within 100 ms, told by the system | FSEvents instead of looking every 2 s |
+
+Work on it is split four ways, each on a branch of its own, measured before
+and after: find in files kept in memory; launch; FSEvents; and the large
+folder and file (go to file, listing, memory). What each found is written
+here when it is merged.
 
 ## Left out on purpose
 
