@@ -7,11 +7,13 @@ license = "Apache-2.0"
 
 [dependencies]
 alacritty_terminal = "0.26"
+base64 = "0.22"
 futures = "0.3"
 # `runtime_shaders` compiles the Metal shaders at startup, so the build needs
 # only the Xcode Command Line Tools, not a full Xcode install.
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 regex = "1"
 # Without the default `unicode_lines`, only LF ends a line. That is how
 # tree-sitter counts rows, so the editor and the parser agree on positions.
@@ -46,3 +48,7 @@ codegen-units = 1
 
 [dev-dependencies]
 gpui = { version = "0.2.2", features = ["test-support"] }
+
+# GPUI with one change of ours; see vendor/README.md.
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
