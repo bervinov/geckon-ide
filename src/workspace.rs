@@ -622,9 +622,15 @@ impl Workspace {
 
         let ai_panel = cx.new(|cx| AiPanel::new(project.clone(), cx));
         // The assistant is told what the language servers know.
+        let saving_for = cx.entity().downgrade();
         ai_panel.update(cx, |panel, _| {
             panel.set_language_servers(language_servers.clone());
             panel.set_debugger(debugger.clone());
+            panel.set_saver(std::rc::Rc::new(move |tabs: &[Entity<Editor>], cx: &mut App| {
+                saving_for
+                    .update(cx, |workspace, cx| workspace.save_for_assistant(tabs, cx))
+                    .unwrap_or_else(|_| Err("the window is gone".to_string()))
+            }));
         });
         // The servers of more tools the user has set up are started now,
         // so that they are up by the time the assistant is asked something.
@@ -2388,6 +2394,35 @@ impl Workspace {
         self.update_title(window, cx);
         cx.notify();
         saved
+    }
+
+    /// Writes tabs the assistant asks to have saved, as a save by the user
+    /// would: the record of their unsaved text goes, and a file new to the
+    /// disk is new to the file list. They are not formatted: the
+    /// assistant's text is what it asked to have written.
+    fn save_for_assistant(&mut self, tabs: &[Entity<Editor>], cx: &mut Context<Self>) -> Result<(), String> {
+        let mut failures = Vec::new();
+        let mut created = false;
+        for editor in tabs {
+            let Some(path) = editor.read(cx).buffer().path().map(Path::to_path_buf) else {
+                continue;
+            };
+            created |= !path.exists();
+            self.keep_before_writing(editor, cx);
+            if let Err(cause) = editor.update(cx, |editor, cx| editor.save(cx)) {
+                failures.push(format!("could not save {}: {cause}", path.display()));
+            }
+        }
+        if created {
+            self.refresh_files(cx);
+            self.save_session(cx);
+        }
+        self.keep_unsaved(cx).ok();
+        cx.notify();
+        match failures.is_empty() {
+            true => Ok(()),
+            false => Err(failures.join("; ")),
+        }
     }
 
     /// Saves every changed file that has a name. Returns whether nothing is
@@ -5832,6 +5867,40 @@ mod tests {
         // Space, which ticks and unticks, has nothing to act on either.
         cx.simulate_keystrokes("space");
         assert_eq!(panel(&mut cx)[1], "Commit all");
+    }
+
+    #[gpui::test]
+    fn the_assistant_saves_what_it_made_as_the_user_would(cx: &mut TestAppContext) {
+        use crate::ai::testing::{serve, test_client, text_response, tool_response};
+        use crate::tools;
+        cx.executor().allow_parking();
+        let folder = TempProject::new(&[("a.txt", "one\n")]);
+        let (url, server) = serve(vec![
+            tool_response("t1", tools::CREATE_FILE, serde_json::json!({"path": "notes/b.txt", "content": "two\n"})),
+            tool_response("t2", tools::EDIT_FILE, serde_json::json!({"path": "a.txt", "old_text": "one", "new_text": "ONE"})),
+            tool_response("t3", tools::SAVE_FILES, serde_json::json!({})),
+            text_response("Saved."),
+        ]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let panel = window.update(&mut cx, |workspace, _, _| workspace.ai_panel.clone()).unwrap();
+        panel.update(&mut cx, |panel, cx| {
+            panel.connect_with(move || Some(test_client(url.clone())));
+            panel.ask("Add notes", cx);
+        });
+        wait_until(&mut cx, |cx| panel.update(cx, |panel, cx| panel.changes_to_review(cx).is_some()));
+        assert_eq!(server.join().unwrap().len(), 4);
+        assert_eq!((folder.read("a.txt"), folder.read("notes/b.txt")), ("ONE\n".to_string(), "two\n".to_string()));
+        // The new file is in the list of files, and no tab is left unsaved.
+        let (listed, dirty) = window
+            .update(&mut cx, |workspace, _, cx| {
+                let project = workspace.project.read(cx);
+                let dirty = project.tabs().iter().filter(|tab| tab.read(cx).buffer().is_dirty()).count();
+                (project.files().contains(&PathBuf::from("notes/b.txt")), dirty)
+            })
+            .unwrap();
+        assert!(listed);
+        assert_eq!(dirty, 0);
     }
 
     #[gpui::test]

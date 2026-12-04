@@ -1,0 +1,406 @@
+//! Running a project's tests and telling what failed: which test, where,
+//! and what it said, read out of what the test runner prints, so that the
+//! assistant gets a list to work through rather than a page of output.
+
+use std::fs;
+use std::path::Path;
+
+/// A way of running a project's tests that geckon knows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Runner {
+    Cargo,
+    Pytest,
+    /// The project's own `npm test`, whose output is not read further.
+    Npm,
+}
+
+/// How the tests of the project in `root` are run, if geckon knows.
+pub fn runner(root: &Path) -> Option<Runner> {
+    if root.join("Cargo.toml").is_file() {
+        return Some(Runner::Cargo);
+    }
+    let python_config = ["pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "conftest.py"];
+    let says_pytest = |file: &&str| fs::read_to_string(root.join(file)).is_ok_and(|text| *file == "pytest.ini" || *file == "conftest.py" || text.contains("pytest"));
+    if python_config.iter().any(says_pytest) {
+        return Some(Runner::Pytest);
+    }
+    let package = fs::read_to_string(root.join("package.json")).ok();
+    let has_test_script = package
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|package| package["scripts"]["test"].is_string());
+    has_test_script.then_some(Runner::Npm)
+}
+
+/// The command line that runs the tests, or those whose names contain
+/// `filter`.
+pub fn command(runner: Runner, filter: Option<&str>) -> String {
+    let filter = filter.map(str::trim).filter(|filter| !filter.is_empty()).map(quoted);
+    match (runner, filter) {
+        // Every test is run even after one fails, so that all of the
+        // failures are known at once.
+        (Runner::Cargo, None) => "cargo test --no-fail-fast".to_string(),
+        (Runner::Cargo, Some(filter)) => format!("cargo test --no-fail-fast {filter}"),
+        (Runner::Pytest, None) => "python3 -m pytest -q -rf".to_string(),
+        (Runner::Pytest, Some(filter)) => format!("python3 -m pytest -q -rf -k {filter}"),
+        (Runner::Npm, None) => "npm test --silent".to_string(),
+        (Runner::Npm, Some(filter)) => format!("npm test --silent -- {filter}"),
+    }
+}
+
+/// A word for the shell, in single quotes.
+fn quoted(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// A test that failed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    pub name: String,
+    /// Where it failed, as path:line, if the runner said.
+    pub place: Option<String>,
+    /// What it said of the failure.
+    pub message: String,
+}
+
+/// What a run of the tests came to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// They ran: how many passed, the failures, and how many were left out.
+    Ran { passed: usize, failures: Vec<Failure>, ignored: usize },
+    /// They could not be run, for instance because the code does not build;
+    /// with what the runner said of that.
+    Broken(String),
+    /// The runner's output is not read: whether it succeeded, and its end.
+    Unread { succeeded: bool, output: String },
+}
+
+/// The most lines of a message kept for one failure.
+const MAX_MESSAGE_LINES: usize = 12;
+/// The most lines of output handed over when it is not read.
+const MAX_UNREAD_LINES: usize = 80;
+
+/// What a run printed, read as `runner` prints it.
+pub fn read(runner: Runner, output: &str, succeeded: bool) -> Outcome {
+    match runner {
+        Runner::Cargo => read_cargo(output, succeeded),
+        Runner::Pytest => read_pytest(output, succeeded),
+        Runner::Npm => Outcome::Unread { succeeded, output: last_lines(output, MAX_UNREAD_LINES) },
+    }
+}
+
+fn read_cargo(output: &str, succeeded: bool) -> Outcome {
+    let (mut passed, mut ignored, mut results) = (0, 0, 0);
+    for line in output.lines() {
+        let Some(counts) = line.trim().strip_prefix("test result: ") else {
+            continue;
+        };
+        results += 1;
+        for part in counts.split(';') {
+            let mut words = part.split_whitespace().rev();
+            let (Some(kind), Some(count)) = (words.next(), words.next()) else {
+                continue;
+            };
+            let count: usize = count.parse().unwrap_or(0);
+            match kind {
+                "passed" => passed += count,
+                "ignored" => ignored += count,
+                _ => {}
+            }
+        }
+    }
+    if results == 0 {
+        if succeeded {
+            return Outcome::Ran { passed: 0, failures: Vec::new(), ignored: 0 };
+        }
+        return Outcome::Broken(compiler_errors(output));
+    }
+
+    // Each failure has a section of its own, "---- name stdout ----", with
+    // where it panicked and what it said.
+    let mut failures: Vec<Failure> = Vec::new();
+    let mut lines = output.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(name) = line.strip_prefix("---- ").and_then(|rest| rest.strip_suffix(" stdout ----")) else {
+            continue;
+        };
+        let mut section = Vec::new();
+        while let Some(next) = lines.peek() {
+            if next.starts_with("---- ") || next.trim() == "failures:" {
+                break;
+            }
+            section.push(lines.next().unwrap_or_default());
+        }
+        let (place, message) = panic_of(&section);
+        failures.push(Failure { name: name.to_string(), place, message });
+    }
+    // A failure without a section, such as one only listed, still counts.
+    let mut in_list = false;
+    for line in output.lines() {
+        let name = line.trim();
+        if name == "failures:" {
+            in_list = true;
+        } else if in_list && line.starts_with("    ") && !name.is_empty() && !name.contains(' ') {
+            if !failures.iter().any(|failure| failure.name == name) {
+                failures.push(Failure { name: name.to_string(), place: None, message: String::new() });
+            }
+        } else if !name.is_empty() {
+            in_list = false;
+        }
+    }
+    Outcome::Ran { passed, failures, ignored }
+}
+
+/// Where a test's thread panicked, and with what message, from the lines
+/// of its section. Rust has said it two ways:
+/// `thread 'x' panicked at src/a.rs:3:5:` with the message on the lines
+/// after, and, before 1.73, `thread 'x' panicked at 'message', src/a.rs:3:5`.
+fn panic_of(section: &[&str]) -> (Option<String>, String) {
+    let Some(at) = section.iter().position(|line| line.contains("panicked at ")) else {
+        return (None, kept(section));
+    };
+    let said = &section[at][section[at].find("panicked at ").unwrap_or(0) + "panicked at ".len()..];
+    let place_of = |text: &str| {
+        // path:line:column → path:line
+        let mut parts: Vec<&str> = text.trim().trim_end_matches(':').rsplitn(3, ':').collect();
+        parts.reverse();
+        match parts.as_slice() {
+            [path, line, _column] if line.parse::<usize>().is_ok() => Some(format!("{path}:{line}")),
+            _ => None,
+        }
+    };
+    if let Some((message, place)) = said.strip_prefix('\'').and_then(|quoted| quoted.rsplit_once("', ")) {
+        return (place_of(place), message.to_string());
+    }
+    let rest: Vec<&str> = section[at + 1..].iter().copied().take_while(|line| !line.starts_with("note: ")).collect();
+    (place_of(said), kept(&rest))
+}
+
+/// The lines of a message worth keeping, joined.
+fn kept(lines: &[&str]) -> String {
+    let lines: Vec<&str> = lines.iter().map(|line| line.trim_end()).filter(|line| !line.trim().is_empty()).collect();
+    let mut message = lines.iter().take(MAX_MESSAGE_LINES).copied().collect::<Vec<_>>().join("\n");
+    if lines.len() > MAX_MESSAGE_LINES {
+        message.push_str(&format!("\n({} more lines)", lines.len() - MAX_MESSAGE_LINES));
+    }
+    message
+}
+
+/// The errors the compiler gave, each with where it is, or else the end of
+/// the output.
+fn compiler_errors(output: &str) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let mut errors = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if !line.starts_with("error") || line.starts_with("error: could not compile") || line.starts_with("error: aborting") {
+            continue;
+        }
+        let place = lines[index + 1..].iter().take(3).find_map(|next| next.trim().strip_prefix("--> "));
+        errors.push(match place {
+            Some(place) => format!("{line}\n  at {place}"),
+            None => line.to_string(),
+        });
+    }
+    if errors.is_empty() {
+        return last_lines(output, MAX_UNREAD_LINES);
+    }
+    errors.join("\n")
+}
+
+/// The pytest summary: `FAILED tests/test_a.py::test_b - AssertionError: …`
+/// for each failure, and a last line that counts.
+fn read_pytest(output: &str, succeeded: bool) -> Outcome {
+    let failures: Vec<Failure> = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("FAILED "))
+        .map(|failed| {
+            let (name, message) = failed.split_once(" - ").unwrap_or((failed, ""));
+            let place = name.split("::").next().filter(|file| file.ends_with(".py")).map(str::to_string);
+            Failure { name: name.to_string(), place, message: message.to_string() }
+        })
+        .collect();
+    let counted = |kind: &str| -> usize {
+        let last = output.lines().rev().find(|line| line.contains(" in ") && (line.contains("passed") || line.contains("failed") || line.contains("error")));
+        last.and_then(|line| {
+            let words: Vec<&str> = line.trim_matches(|ch: char| ch == '=' || ch.is_whitespace()).split([' ', ',']).filter(|word| !word.is_empty()).collect();
+            words.windows(2).find(|pair| pair[1].starts_with(kind)).and_then(|pair| pair[0].parse().ok())
+        })
+        .unwrap_or(0)
+    };
+    let errors = counted("error");
+    if errors > 0 && failures.is_empty() && !succeeded {
+        return Outcome::Broken(last_lines(output, MAX_UNREAD_LINES));
+    }
+    if !succeeded && failures.is_empty() && counted("passed") == 0 {
+        return Outcome::Broken(last_lines(output, MAX_UNREAD_LINES));
+    }
+    Outcome::Ran { passed: counted("passed"), failures, ignored: counted("skipped") }
+}
+
+/// The last `count` lines of `text`.
+fn last_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    lines[lines.len().saturating_sub(count)..].join("\n")
+}
+
+/// What the assistant is told of a run.
+pub fn told(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Ran { passed, failures, ignored } => {
+            let ignored = if *ignored > 0 { format!(" ({ignored} ignored)") } else { String::new() };
+            if failures.is_empty() {
+                return match passed {
+                    0 => format!("No tests ran{ignored}. Check the filter, or whether the project has tests."),
+                    1 => format!("The 1 test passed{ignored}."),
+                    passed => format!("All {passed} tests passed{ignored}."),
+                };
+            }
+            let mut told = format!("{} of {} tests failed{ignored}.\n", failures.len(), failures.len() + passed);
+            for failure in failures {
+                told.push_str(&format!("\nFAILED {}", failure.name));
+                if let Some(place) = &failure.place {
+                    told.push_str(&format!("  at {place}"));
+                }
+                told.push('\n');
+                for line in failure.message.lines() {
+                    told.push_str(&format!("  {line}\n"));
+                }
+            }
+            told
+        }
+        Outcome::Broken(said) => format!("The tests could not be run:\n{said}\n"),
+        Outcome::Unread { succeeded: true, output } => format!("The tests passed.\n{output}\n"),
+        Outcome::Unread { succeeded: false, output } => format!("The tests failed.\n{output}\n"),
+    }
+}
+
+/// The first line of [`told`], for a card.
+pub fn headline(outcome: &Outcome) -> String {
+    told(outcome).lines().next().unwrap_or_default().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::testing::TempProject;
+
+    #[test]
+    fn the_runner_is_known_from_the_project() {
+        let cargo = TempProject::new(&[("Cargo.toml", "[package]\n")]);
+        let pytest = TempProject::new(&[("pyproject.toml", "[tool.pytest.ini_options]\n")]);
+        let npm = TempProject::new(&[("package.json", r#"{"scripts": {"test": "vitest"}}"#)]);
+        let npm_without = TempProject::new(&[("package.json", r#"{"scripts": {"build": "tsc"}}"#)]);
+        let nothing = TempProject::new(&[("README", "")]);
+        assert_eq!(runner(&cargo.root), Some(Runner::Cargo));
+        assert_eq!(runner(&pytest.root), Some(Runner::Pytest));
+        assert_eq!(runner(&npm.root), Some(Runner::Npm));
+        assert_eq!(runner(&npm_without.root), None);
+        assert_eq!(runner(&nothing.root), None);
+        assert_eq!(command(Runner::Cargo, Some("average")), "cargo test --no-fail-fast 'average'");
+        assert_eq!(command(Runner::Pytest, Some("it's")), r"python3 -m pytest -q -rf -k 'it'\''s'");
+        assert_eq!(command(Runner::Npm, Some("  ")), "npm test --silent");
+    }
+
+    #[test]
+    fn cargo_failures_are_read_with_their_place_and_message() {
+        let output = "\
+   Compiling app v0.1.0 (/work)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.40s
+     Running unittests src/lib.rs (target/debug/deps/app-1)
+
+running 4 tests
+test tests::sum ... ok
+test tests::average ... FAILED
+test tests::empty ... FAILED
+test tests::slow ... ignored
+
+failures:
+
+---- tests::average stdout ----
+
+thread 'tests::average' panicked at src/lib.rs:12:9:
+assertion `left == right` failed
+  left: 3
+ right: 4
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::empty stdout ----
+thread 'tests::empty' panicked at 'attempt to divide by zero', src/lib.rs:3:5
+
+
+failures:
+    tests::average
+    tests::empty
+
+test result: FAILED. 1 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`
+   Doc-tests app
+
+running 1 test
+test src/lib.rs - average (line 5) ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+";
+        let outcome = read(Runner::Cargo, output, false);
+        assert_eq!(
+            outcome,
+            Outcome::Ran {
+                passed: 2,
+                failures: vec![
+                    Failure { name: "tests::average".into(), place: Some("src/lib.rs:12".into()), message: "assertion `left == right` failed\n  left: 3\n right: 4".into() },
+                    Failure { name: "tests::empty".into(), place: Some("src/lib.rs:3".into()), message: "attempt to divide by zero".into() },
+                ],
+                ignored: 1,
+            }
+        );
+        assert_eq!(
+            told(&outcome),
+            "2 of 4 tests failed (1 ignored).\n\
+             \nFAILED tests::average  at src/lib.rs:12\n  assertion `left == right` failed\n    left: 3\n   right: 4\n\
+             \nFAILED tests::empty  at src/lib.rs:3\n  attempt to divide by zero\n"
+        );
+        assert_eq!(told(&read(Runner::Cargo, "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n", true)), "All 5 tests passed.");
+    }
+
+    #[test]
+    fn code_that_does_not_build_is_told_by_its_errors() {
+        let output = "\
+   Compiling app v0.1.0 (/work)
+error[E0308]: mismatched types
+ --> src/lib.rs:2:5
+  |
+2 |     \"x\"
+  |     ^^^ expected `i32`, found `&str`
+
+error: could not compile `app` (lib test) due to 1 previous error
+";
+        let outcome = read(Runner::Cargo, output, false);
+        assert_eq!(outcome, Outcome::Broken("error[E0308]: mismatched types\n  at src/lib.rs:2:5".into()));
+        assert!(told(&outcome).starts_with("The tests could not be run:\nerror[E0308]"));
+    }
+
+    #[test]
+    fn pytest_failures_are_read_from_its_summary() {
+        let output = "\
+.F.F                                                                     [100%]
+=========================== short test summary info ============================
+FAILED tests/test_stats.py::test_average - assert 3 == 4
+FAILED tests/test_stats.py::test_empty - ZeroDivisionError: division by zero
+2 failed, 2 passed in 0.05s
+";
+        let outcome = read(Runner::Pytest, output, false);
+        assert_eq!(
+            outcome,
+            Outcome::Ran {
+                passed: 2,
+                failures: vec![
+                    Failure { name: "tests/test_stats.py::test_average".into(), place: Some("tests/test_stats.py".into()), message: "assert 3 == 4".into() },
+                    Failure { name: "tests/test_stats.py::test_empty".into(), place: Some("tests/test_stats.py".into()), message: "ZeroDivisionError: division by zero".into() },
+                ],
+                ignored: 0,
+            }
+        );
+        assert_eq!(read(Runner::Pytest, "....  [100%]\n4 passed, 1 skipped in 0.02s\n", true), Outcome::Ran { passed: 4, failures: Vec::new(), ignored: 1 });
+        assert!(matches!(read(Runner::Pytest, "ERROR collecting tests/test_a.py\n1 error in 0.1s\n", false), Outcome::Broken(_)));
+    }
+}

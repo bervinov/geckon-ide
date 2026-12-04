@@ -42,6 +42,7 @@ mod settings;
 mod settings_view;
 mod syntax;
 mod terminal;
+mod test_runs;
 mod theme;
 mod tidy;
 mod tools;

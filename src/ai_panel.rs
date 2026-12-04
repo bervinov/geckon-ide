@@ -48,6 +48,9 @@ use crate::syntax::{self, Language, Token};
 use crate::tools;
 
 mod debugging;
+mod finishing;
+
+pub use finishing::Saver;
 
 const PANEL: Role = Role::Panel;
 const BORDER: Role = Role::Border;
@@ -156,8 +159,8 @@ editing. Read a file before you edit it, unless it is the one attached. Each cha
 their editor immediately, in a tab, unsaved, and shows up in this panel as a diff with Keep and \
 Undo buttons. So do not repeat the changed code in your reply: once the edits are made, say in \
 a sentence or two what you changed, in which files, and anything they should check. Nothing is \
-written to disk until the user saves, so say so plainly when something still has to be built, \
-run or tested, and you have not done so yourself.
+written to disk until it is saved, by the user or by you with save_files; save when something \
+has to be built, run or tested from the disk. The user can still undo a saved change.
 
 The editor's language servers check the code as it stands in the editor, unsaved edits \
 included. After your edits their new errors and warnings come back to you with the result of \
@@ -169,9 +172,16 @@ returns. When no server covers a file these tools say so, and search_files is th
 
 With a folder open you can also run shell commands in it with run_command, to build the project \
 or run its tests. The user has to allow each command and sees it first, so run what the task \
-needs and no more. Commands see the files on disk, not the unsaved edits in the editor: if you \
-have just changed files, ask the user to save them before you run something that depends on \
-the change.
+needs and no more. Commands see the files on disk, not the unsaved edits in the editor: save \
+your changes with save_files before you run something that depends on them.
+
+When you change code that has tests, finish the job rather than hand it over untried: save your \
+edits, run the tests with run_tests, and if any fail, read the failures, find the cause (with \
+the debugger when it is not plain from the code), fix it, save and run them again, until they \
+pass. Do not weaken, skip or delete a test to make it pass unless the user asked for that, and \
+say so if a test itself looks wrong. The tests can be run a limited number of times in one \
+turn; if they still fail by then, stop and tell the user what fails, what you found and what \
+you tried. Tests that failed before you started are worth telling apart from those you broke.
 
 When a program does the wrong thing and the code does not show why, the debug tool runs it under \
 the editor's debugger: set breakpoints where the cause may be, start it, and read the values \
@@ -457,6 +467,8 @@ struct Pending {
     /// The problems there were before its first change, each with how many
     /// times it was there; `None` until that change.
     problems_before: Option<HashMap<String, usize>>,
+    /// How often this turn has run the tests.
+    test_runs: usize,
     progress: Progress,
     requests: usize,
     /// Dropping the task cancels the request.
@@ -557,6 +569,9 @@ pub struct AiPanel {
     debugger: Option<Entity<Debugger>>,
     debug_breakpoints: Vec<(PathBuf, usize)>,
     debug_mark: usize,
+    /// How the assistant's saves are made; `None` writes the files and
+    /// does nothing else.
+    saver: Option<Saver>,
 }
 
 impl EventEmitter<AiPanelEvent> for AiPanel {}
@@ -635,6 +650,7 @@ impl AiPanel {
             debugger: None,
             debug_breakpoints: Vec::new(),
             debug_mark: 0,
+            saver: None,
         };
         panel.follow_folder(cx);
         panel
@@ -1155,6 +1171,7 @@ impl AiPanel {
             known,
             edited: BTreeSet::new(),
             edited_tabs: Vec::new(),
+            test_runs: 0,
             problems_before: None,
             progress: Progress::Waiting,
             requests: 1,
@@ -1688,6 +1705,14 @@ impl AiPanel {
                 Ok(lookup) => return ToolRun::Later(lookup),
                 Err(refusal) => Err(refusal),
             },
+            tools::SAVE_FILES => self.save_files(input, cx),
+            tools::RUN_TESTS => match self.run_tests(input, cx) {
+                Ok(run) => {
+                    cx.notify();
+                    return ToolRun::Later(run);
+                }
+                Err(refusal) => Err(refusal),
+            },
             tools::DEBUG => match self.debug(input, cx) {
                 Ok(debugging) => {
                     cx.notify();
@@ -1844,7 +1869,7 @@ impl AiPanel {
             highlight,
             state: EditState::Applied,
         }));
-        Ok("Created. The file is open in a tab and is not on disk until the user saves it.".into())
+        Ok("Created. The file is open in a tab and is not on disk until it is saved.".into())
     }
 
     fn read_file(&mut self, input: &Value, cx: &mut Context<Self>) -> Result<String, String> {
@@ -2690,6 +2715,7 @@ impl AiPanel {
     fn render_command(&self, index: usize, card: &CommandCard, cx: &mut Context<Self>) -> gpui::Div {
         let (status, output): (SharedString, Option<&str>) = match &card.state {
             CommandState::Asking(_) if card.tool.as_ref().is_some_and(|tool| tool.api_name.is_empty()) => ("Allow this?".into(), None),
+            CommandState::Asking(_) if card.tool.as_ref().is_some_and(|tool| tool.api_name == tools::RUN_TESTS) => ("Run the tests?".into(), None),
             CommandState::Asking(_) if card.tool.is_some() => ("Call this tool?".into(), None),
             CommandState::Asking(_) => ("Run this command?".into(), None),
             CommandState::Running => ("Running…".into(), None),
@@ -4106,7 +4132,7 @@ mod tests {
         let requests = bodies(server);
         assert_eq!(requests.len(), 8);
         // With a folder open the model is told about it and gets every tool.
-        assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 12);
         let blocks = requests[0]["messages"][0]["content"].as_array().unwrap();
         assert_eq!(
             blocks[0]["text"],
@@ -4448,6 +4474,93 @@ mod tests {
                 })
                 .collect();
             assert_eq!(states, ["The command succeeded.", "refused"]);
+        });
+    }
+
+    /// The tests are real: a small Cargo project with no dependencies,
+    /// built and tested by cargo, which takes about a second.
+    #[gpui::test]
+    fn the_assistant_runs_the_tests_until_they_pass(cx: &mut TestAppContext) {
+        use crate::project::testing::TempProject;
+
+        cx.executor().allow_parking();
+        let library = "pub fn average(values: &[i32]) -> i32 {\n    let total: i32 = values.iter().sum();\n    total / (values.len() as i32 + 1)\n}\n\npub fn largest(values: &[i32]) -> i32 {\n    *values.iter().min().unwrap()\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn average_of_three() {\n        assert_eq!(average(&[2, 4, 6]), 4);\n    }\n\n    #[test]\n    fn largest_of_three() {\n        assert_eq!(largest(&[2, 9, 6]), 9);\n    }\n}\n";
+        let folder = TempProject::new(&[
+            ("Cargo.toml", "[package]\nname = \"stats\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            (".gitignore", "target/\n"),
+            ("src/lib.rs", library),
+        ]);
+        let edit = |id: &str, old: &str, new: &str| tool_call(id, tools::EDIT_FILE, json!({"path": "src/lib.rs", "old_text": old, "new_text": new}));
+        let (url, server) = serve(vec![
+            tool_call("t1", tools::RUN_TESTS, json!({})),
+            edit("t2", "values.len() as i32 + 1", "values.len() as i32"),
+            edit("t3", "iter().min()", "iter().max()"),
+            // Forgetting to save: the tests still see the old code, and say so.
+            tool_call("t4", tools::RUN_TESTS, json!({"filter": "average"})),
+            tool_call("t5", tools::SAVE_FILES, json!({})),
+            tool_call("t6", tools::RUN_TESTS, json!({})),
+            answer("Both functions are fixed and the tests pass."),
+        ]);
+        let project = cx.new(|_| Project::new());
+        project.update(cx, |project, cx| project.set_root(&folder.root, cx).unwrap());
+        let panel = cx.new(|cx| {
+            let mut panel = AiPanel::new(project.clone(), cx);
+            panel.connect = Box::new(move || Some(test_client(url.clone())));
+            panel
+        });
+        panel.update(cx, |panel, cx| {
+            panel.input.update(cx, |input, cx| input.set_text("Make the tests pass", cx));
+            panel.submit(cx);
+        });
+
+        // The first run asks; the user allows the tests for good.
+        let asking = |panel: &AiPanel| panel.entries.iter().position(|entry| matches!(entry, Entry::Command(card) if matches!(card.state, CommandState::Asking(_))));
+        wait_for(&panel, cx, |panel| asking(panel).is_some());
+        let card = panel.read_with(cx, |panel, _| asking(panel).unwrap());
+        panel.update(cx, |panel, cx| panel.always_allow_tool(card, cx));
+        // Each cargo run is a real one, outside the test's executor.
+        for _ in 0..3000 {
+            cx.run_until_parked();
+            if panel.read_with(cx, |panel, _| panel.pending.is_none() || asking(panel).is_some()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(panel.read_with(cx, |panel, _| asking(panel)), None, "only the first run should ask");
+        assert!(panel.read_with(cx, |panel, _| panel.pending.is_none()), "the turn did not finish");
+
+        let requests = bodies(server);
+        assert_eq!(requests.len(), 7);
+        let (first, is_error) = tool_result(&requests, 1);
+        assert!(!is_error);
+        assert!(first.starts_with("2 of 2 tests failed.\n"), "{first}");
+        assert!(first.contains("FAILED tests::average_of_three  at src/lib.rs:16\n  assertion `left == right` failed\n    left: 3\n   right: 4\n"), "{first}");
+        assert!(first.contains("FAILED tests::largest_of_three  at src/lib.rs:21\n"), "{first}");
+
+        let (unsaved, _) = tool_result(&requests, 4);
+        assert!(unsaved.starts_with("1 of 1 tests failed.\n"), "{unsaved}");
+        assert!(unsaved.ends_with("These files have changes that are not saved, so the tests did not see them: src/lib.rs. Save them with save_files and run the tests again.\n"), "{unsaved}");
+        assert_eq!(tool_result(&requests, 5), ("Saved src/lib.rs.".to_string(), false));
+        assert_eq!(tool_result(&requests, 6), ("All 2 tests passed.".to_string(), false));
+        assert!(folder.read("src/lib.rs").contains("total / (values.len() as i32)\n"));
+        assert!(folder.read("src/lib.rs").contains("*values.iter().max().unwrap()"));
+
+        // The user saw each run, which round it was, and what it came to.
+        panel.read_with(cx, |panel, _| {
+            let cards: Vec<(&str, &str)> = panel
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Command(CommandCard { command, state: CommandState::Finished { status, .. }, .. }) => Some((command.as_str(), status.as_str())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(cards, [
+                ("Tests  ›  cargo test --no-fail-fast", "2 of 2 tests failed."),
+                ("Tests  ›  cargo test --no-fail-fast 'average'  ·  run 2", "1 of 1 tests failed."),
+                ("Saved  ›  src/lib.rs", "Written to disk"),
+                ("Tests  ›  cargo test --no-fail-fast  ·  run 3", "All 2 tests passed."),
+            ]);
         });
     }
 

@@ -9,12 +9,13 @@ stages 5 and 6, what needs neither the screen nor an Apple account is done.
 Everything is committed and on GitHub (`bervinov/geckon-ide`, MIT). What is
 left is yours: the walk through the app (`docs/walkthrough.md`), the
 on-screen benchmark and a day of use (stage 5), and signing and updates
-(stage 6). Of stage 7, the agent's debugger is done; the speed and file
-watching items after it are next.
+(stage 6). Of stage 7, the agent's debugger is done; stage 8, the agent
+saving its work and running the tests until they pass, is done. Next: the
+speed and file watching items of stage 7, and a test panel for the user.
 
 ## Where geckon stands
 
-About 44,600 lines of Rust on GPUI, 287 tests, and 14 more that are run by
+About 45,400 lines of Rust on GPUI, 293 tests, and 14 more that are run by
 hand: the ones that need a real language server or debugger, and the
 measurements.
 
@@ -24,7 +25,7 @@ measurements.
 | Languages | tree-sitter colours for 14 languages; LSP for Rust, Go, C/C++, Python, TypeScript: completion, hover, rename, format, quick fixes, references, problems list | language extensions |
 | Git | changes, side-by-side diff, commit of files or single changes, discard or revert one change, branches, push/pull/fetch and fetch in the background, blame, history of the branch and of a file, merge conflicts, stash | rebase, a graph of branches |
 | Debugging | DAP with LLDB: breakpoints with conditions and hit counts, stepping, variables, run to cursor, stdin | other adapters tested for real |
-| AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching | checks against a real model |
+| AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), saving its own edits, the tests run and their failures read (Cargo, pytest; npm as text) with a cap per turn, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching | checks against a real model, a test panel for the user |
 | App | settings file and screen, start screen, own keys, themes, session, terminal, benchmark harness, headless measurements, recovery of unsaved text, crash log, optional auto-save | updates, signing |
 
 ## What the survey found
@@ -336,6 +337,50 @@ Then, in order, each for the reason given:
 
 The first part was done when, in a test, the agent was given a program with
 a bug, set a breakpoint, read a wrong value, and fixed the code: it was.
+
+### 8. The agent finishes the job (done 2026-12-04)
+
+Why: with stage 7 the agent had every tool to check its work, but not the
+loop. Its edits stayed unsaved, so a build, the tests and the debugger saw
+the old code, and it had to stop and ask the user to save. It could run the
+tests as a shell command, but got back a page of output to read.
+
+Done:
+
+- `save_files`: writes the files it changed in the turn, or those it names,
+  as the user's own save would (the record of unsaved text goes, a new file
+  joins the file list). A file something else changed on disk is left for
+  the user to decide. The diffs, the review and undo stay as they were.
+  Saving made the folder of a new file if it was missing, for the user's
+  Cmd-S too: a file the assistant created in a new folder could not be
+  saved before, which the test of this found.
+- `run_tests`: runs the tests the project's way (`cargo test
+  --no-fail-fast`, `python3 -m pytest -q -rf`, `npm test`), optionally only
+  those matching a filter, and gives back each failure with where it failed
+  and what it said, or the compiler's errors if the code does not build.
+  Cargo's and pytest's output is read; npm's is handed over as its last
+  lines. It warns when files the turn changed are still unsaved. It asks
+  before the first run; "Always allow" lets it run until geckon is closed.
+- A cap of 10 runs per turn: past it the model is told to stop and say what
+  still fails and what it tried. Each card says which run it is.
+- The system prompt asks the model to finish: save, test, read, fix, again,
+  without weakening tests, and to tell failures it found apart from those it
+  caused. The code is in `src/test_runs.rs` and `src/ai_panel/finishing.rs`.
+- Under test with real cargo on a small crate with two bugs (about a second
+  to build): the fake model runs the tests, fixes both, forgets to save and
+  is told, saves, and the tests pass. Also: the window's save of what the
+  assistant made, a new folder included; reading Cargo's output in both of
+  Rust's panic formats, compiler errors, and pytest's summary.
+
+What is left, and why:
+
+- A test panel for the user, with the same failures listed and a click to
+  the line, and a Run Tests command. The reading of the output is there;
+  this is the panel and its keys.
+- Not tried with a real model: how often it saves, tests and stops by
+  itself is for the day of use to show.
+- Jest, Go and others are not read, only shown. Go's `go test` is the next
+  most likely; it is a parser of its own.
 
 ## Left out on purpose
 

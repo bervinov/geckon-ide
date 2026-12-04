@@ -193,12 +193,17 @@ impl Buffer {
         self.path = Some(path.to_path_buf());
     }
 
-    /// Writes the text to the buffer's path. Fails if the buffer has no path yet.
+    /// Writes the text to the buffer's path. Fails if the buffer has no path
+    /// yet. A file made in the editor in a folder that is not there yet,
+    /// such as one the assistant created, has the folder made for it.
     pub fn save(&mut self) -> io::Result<()> {
         let path = self
             .path
             .clone()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "buffer has no file path"))?;
+        if let Some(folder) = path.parent().filter(|folder| !folder.as_os_str().is_empty() && !folder.exists()) {
+            fs::create_dir_all(folder)?;
+        }
         self.save_as(&path)
     }
 

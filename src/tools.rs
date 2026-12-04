@@ -20,6 +20,8 @@ pub const PROBLEMS: &str = "problems";
 pub const FIND_DEFINITION: &str = "find_definition";
 pub const FIND_REFERENCES: &str = "find_references";
 pub const DEBUG: &str = "debug";
+pub const SAVE_FILES: &str = "save_files";
+pub const RUN_TESTS: &str = "run_tests";
 
 /// The largest file handed to the model whole. Beyond this one read would
 /// cost tens of thousands of tokens.
@@ -216,6 +218,48 @@ pub fn definitions(has_folder: bool) -> Vec<Value> {
              that every caller can be brought in line. If no language server covers the \
              file, the answer says so; fall back on search_files then.",
         ),
+        json!({
+            "name": SAVE_FILES,
+            "description": "Write files you changed to disk, so that what runs from the \
+                disk sees your changes: run_tests, run_command and debug all build from \
+                the files on disk. Without paths it saves every file you changed in this \
+                turn. The user still sees each change and can undo it in the editor; saving \
+                does not take that away. A file that something else has changed on disk \
+                since it was opened is not saved, and the answer says so: ask the user \
+                about it.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "The files to save, relative to the project root, if \
+                            not all you changed in this turn."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": RUN_TESTS,
+            "description": "Run the project's tests and get the ones that failed, each with \
+                where it failed and what it said, or the compiler's errors if the code does \
+                not build. Cargo, pytest and npm projects are known. It runs the files on \
+                disk, so save your edits with save_files first. The user is asked before \
+                the first run unless they have allowed it for good. Pass a filter to run \
+                only the tests whose names contain it, which is quicker while you work on \
+                one failure; run them all before you say you are done.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "filter": {
+                        "type": "string",
+                        "description": "Run only the tests whose names contain this."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
         debug_tool(),
     ]
 }
@@ -497,7 +541,7 @@ mod tests {
         assert_eq!(names(false), [EDIT_FILE]);
         assert_eq!(
             names(true),
-            [EDIT_FILE, CREATE_FILE, READ_FILE, LIST_FILES, SEARCH_FILES, RUN_COMMAND, PROBLEMS, FIND_DEFINITION, FIND_REFERENCES, DEBUG]
+            [EDIT_FILE, CREATE_FILE, READ_FILE, LIST_FILES, SEARCH_FILES, RUN_COMMAND, PROBLEMS, FIND_DEFINITION, FIND_REFERENCES, SAVE_FILES, RUN_TESTS, DEBUG]
         );
     }
 
