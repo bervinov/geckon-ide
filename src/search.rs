@@ -10,6 +10,16 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(crate) mod cache;
+
+pub use cache::{TextCache, warm};
+
+/// The cache of file text every search of the editor shares. A watcher of
+/// the folder tells it what has changed; see `TextCache::set_watched`.
+pub fn text_cache() -> &'static TextCache {
+    cache::shared()
+}
+
 /// Files larger than this are skipped when searching a folder: they are
 /// almost never source code, and reading them would stall the search.
 const MAX_SEARCHED_BYTES: u64 = 2 * 1024 * 1024;
@@ -21,6 +31,11 @@ pub struct Matcher {
     query: String,
     /// Set when the query is to be read as a regular expression.
     pattern: Option<regex::Regex>,
+    /// For plain lowercase ASCII, the query as a pattern that folds ASCII
+    /// case and nothing else: the same matches as `find_all`'s comparison
+    /// at every byte, found by skipping ahead to where they can start,
+    /// which makes searching text kept in memory several times faster.
+    folded: Option<regex::bytes::Regex>,
 }
 
 impl Matcher {
@@ -45,15 +60,22 @@ impl Matcher {
         } else {
             None
         };
+        let folded = (!is_regex && !query.is_empty() && query.is_ascii() && !query.chars().any(char::is_uppercase))
+            .then(|| regex::bytes::RegexBuilder::new(&regex::escape(query)).case_insensitive(true).unicode(false).build().ok())
+            .flatten();
         Ok(Self {
             query: query.to_string(),
             pattern,
+            folded,
         })
     }
 
     /// Where the query occurs in `text`, in order and without overlaps.
     /// Stops after `limit` matches.
     pub fn find_all(&self, text: &str, limit: usize) -> Vec<Range<usize>> {
+        if let Some(folded) = &self.folded {
+            return folded.find_iter(text.as_bytes()).map(|found| found.range()).take(limit).collect();
+        }
         match &self.pattern {
             None => find_all(text, &self.query, limit),
             // A pattern such as `x*` matches nothing at every position;
@@ -158,8 +180,11 @@ pub struct FileMatches {
 /// is searched instead of the stale copy on disk. The search gives up early
 /// when `cancelled` is set.
 ///
-/// One file at a time: reading them on several threads at once was tried,
-/// and on an Apple-silicon Mac it took twice as long (see `ROADMAP.md`).
+/// The text of the files is kept in memory once read (see `TextCache`), so
+/// that a second search does not open them again. Opening is what a first
+/// search spends its time on, and it is done one file at a time: reading
+/// on several threads at once was tried, and on an Apple-silicon Mac it
+/// took twice as long (see `ROADMAP.md`).
 pub fn search_files(
     root: &Path,
     files: &[PathBuf],
@@ -168,15 +193,29 @@ pub fn search_files(
     limit: usize,
     cancelled: &AtomicBool,
 ) -> FileMatches {
+    search_files_in(text_cache(), root, files, unsaved, query, limit, cancelled)
+}
+
+/// `search_files`, with the text of the files kept in `cache`.
+pub fn search_files_in(
+    cache: &TextCache,
+    root: &Path,
+    files: &[PathBuf],
+    unsaved: &HashMap<PathBuf, String>,
+    query: &Matcher,
+    limit: usize,
+    cancelled: &AtomicBool,
+) -> FileMatches {
     let mut found = FileMatches::default();
-    for path in files {
+    let mut texts = cache.reader(root, files);
+    for (index, path) in files.iter().enumerate() {
         if cancelled.load(Ordering::Relaxed) {
             break;
         }
         let from_disk;
         let text = match unsaved.get(path) {
             Some(text) => text.as_str(),
-            None => match read_text(&root.join(path)) {
+            None => match texts.text(index) {
                 Some(text) => {
                     from_disk = text;
                     from_disk.as_str()
@@ -259,7 +298,11 @@ pub fn replace_in_files(
             continue;
         };
         let new_text = format!("{}{replaced}{}", &text[..span.start], &text[span.end..]);
-        match fs::write(&file, new_text) {
+        let written = fs::write(&file, new_text);
+        // Whatever came of it, what was kept of the file may be out of
+        // date now.
+        text_cache().forget(std::slice::from_ref(&file));
+        match written {
             Ok(()) => {
                 done.matches += matches.len();
                 done.files += 1;
@@ -356,6 +399,17 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_query_finds_the_same_however_it_is_searched_for() {
+        let text = "Foo fOO foo aaaa a.b( A.B( \u{212a}elvin kelvin \u{17f}un sun Straße STRASSE";
+        for query in ["foo", "aa", "a.b(", "kelvin", "sun", "stra", "Foo", "straße", "x"] {
+            let matcher = Matcher::new(query, false).unwrap();
+            for limit in [1, 2, 99] {
+                assert_eq!(matcher.find_all(text, limit), find_all(text, query, limit), "{query} {limit}");
+            }
+        }
+    }
+
+    #[test]
     fn a_query_can_be_a_regular_expression() {
         let text = "fn alpha() {}\nfn Beta() {}\nlet fn_count = 2;\n";
         let find = |pattern: &str| -> Vec<&str> {
@@ -420,6 +474,46 @@ mod tests {
         cancelled.store(true, Ordering::Relaxed);
         let found = search_files(&folder.root, &files, &HashMap::new(), &needle, 99, &cancelled);
         assert_eq!(found, FileMatches::default());
+    }
+
+    #[test]
+    fn searching_again_finds_what_is_on_disk_now() {
+        let mut files: Vec<(String, String)> = (0..12).map(|file| (format!("src/file_{file:02}.rs"), format!("fn f{file}() {{}}\n"))).collect();
+        files[3].1.push_str("let needle = 3;\n");
+        files[7].1.push_str("let needle = 7;\n");
+        files.push(("ignored.rs".into(), "let needle = 0;\n".into()));
+        files.push((".gitignore".into(), "ignored.rs\n".into()));
+        let folder = TempProject::new(&files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect::<Vec<_>>());
+        // Nothing waits to be kept: these files were all written just now.
+        let cache = TextCache::new(64 * 1024 * 1024, std::time::Duration::ZERO);
+        let needle = Matcher::new("needle", false).unwrap();
+        let search = |cache: &TextCache, files: &[PathBuf]| -> Vec<String> {
+            let found = search_files_in(cache, &folder.root, files, &HashMap::new(), &needle, 99, &AtomicBool::new(false));
+            found.matches.iter().map(|m| format!("{}:{} {}", m.path.display(), m.line, m.text)).collect()
+        };
+        let listed = crate::project::walk(&folder.root);
+        let first = search(&cache, &listed);
+        assert_eq!(first, ["src/file_03.rs:2 let needle = 3;", "src/file_07.rs:2 let needle = 7;"]);
+        // What .gitignore leaves out is neither searched nor kept.
+        assert_eq!(cache.held().files, listed.len());
+        assert_eq!(search(&cache, &listed), first);
+
+        // Changed at another length, changed at the same length, removed,
+        // and added.
+        folder.write("src/file_01.rs", "fn f1() {}\nlet needle = 1;\n");
+        folder.write("src/file_03.rs", "fn f3() {}\nlet eldeen = 3;\n");
+        std::fs::remove_file(folder.path("src/file_07.rs")).unwrap();
+        folder.write("src/file_12.rs", "let needle = 12;\n");
+        // Searched with the list from before the changes, as happens until
+        // the folder is listed again.
+        assert_eq!(search(&cache, &listed), ["src/file_01.rs:2 let needle = 1;"]);
+        let listed = crate::project::walk(&folder.root);
+        let second = search(&cache, &listed);
+        assert_eq!(second, ["src/file_01.rs:2 let needle = 1;", "src/file_12.rs:1 let needle = 12;"]);
+        // The same as a search that keeps nothing from before.
+        assert_eq!(search(&TextCache::new(0, std::time::Duration::ZERO), &listed), second);
+        // The removed file is let go of.
+        assert_eq!(cache.held().files, listed.len());
     }
 
     #[test]
