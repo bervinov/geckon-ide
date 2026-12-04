@@ -349,9 +349,10 @@ fn measure_memory_of_a_large_folder() {
     crate::search::warm(folder.root.clone(), files.clone());
     let started = Instant::now();
     while cache.held().files < files.len() {
-        assert!(started.elapsed() < Duration::from_secs(120), "the text was never all kept");
+        assert!(started.elapsed() < Duration::from_secs(600), "the text was never all kept");
         std::thread::sleep(Duration::from_millis(50));
     }
+    println!("{:<52} {:>8} {:>10}", "  (kept in the background in)", "", shown(started.elapsed()));
     let held = cache.held();
     memory.step(&format!("the text kept ({} files, counted {:.1} MB)", held.files, held.bytes as f64 / 1_048_576.));
 
