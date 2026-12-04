@@ -124,7 +124,7 @@ fn measure_a_very_large_repository() {
     // search, so the measurements wait for the last of them to settle.
     std::thread::sleep(crate::search::cache::SETTLE);
     println!("\nA folder of {FILES} files in {} folders", FILES / 100);
-    let files = timed("list the files, as opening the folder does", || crate::project::walk(&folder.root));
+    let files = std::sync::Arc::new(timed("list the files, as opening the folder does", || crate::project::walk(&folder.root)));
     assert_eq!(files.len(), FILES);
     typical("list them again, the disk's cache warm", 5, |_| {
         crate::project::walk(&folder.root);
@@ -183,7 +183,7 @@ fn measure_a_very_large_repository() {
 /// current costs, and the first search, which reads every file, against
 /// the next ones, which check each file's stamp, and the next ones while a
 /// watcher keeps the text current.
-fn measure_kept_text(root: &std::path::Path, files: &[std::path::PathBuf], queries: &[(&str, bool)]) {
+fn measure_kept_text(root: &std::path::Path, files: &std::sync::Arc<Vec<std::path::PathBuf>>, queries: &[(&str, bool)]) {
     use std::sync::atomic::AtomicBool;
 
     use crate::search::cache::{DEFAULT_CAP_BYTES, SETTLE, TextCache};
@@ -202,7 +202,7 @@ fn measure_kept_text(root: &std::path::Path, files: &[std::path::PathBuf], queri
         }
     });
     typical("  the same, one stat a file (not used; for comparison)", 3, |_| {
-        for path in files {
+        for path in files.iter() {
             std::fs::metadata(root.join(path)).ok();
         }
     });
@@ -229,7 +229,7 @@ fn measure_kept_text(root: &std::path::Path, files: &[std::path::PathBuf], queri
 #[ignore]
 fn measure_geckon_itself() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files = timed("list geckon's own files", || crate::project::walk(root));
+    let files = std::sync::Arc::new(timed("list geckon's own files", || crate::project::walk(root)));
     println!("\ngeckon's own folder: {} files", files.len());
     measure_kept_text(root, &files, &[("needle_of_hay", false)]);
 }

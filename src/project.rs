@@ -758,7 +758,7 @@ pub(crate) fn walk(root: &Path) -> Vec<PathBuf> {
 /// before every other byte, as the end of a name comes before any more of
 /// it. No two paths are equal, so sorting without keeping the order of
 /// equals changes nothing.
-fn compare_paths(a: &Path, b: &Path) -> std::cmp::Ordering {
+pub(crate) fn compare_paths(a: &Path, b: &Path) -> std::cmp::Ordering {
     let (a, b) = (a.as_os_str().as_encoded_bytes(), b.as_os_str().as_encoded_bytes());
     let same = a.iter().zip(b).take_while(|(a, b)| a == b).count();
     let rank = |byte: Option<&u8>| byte.map(|byte| if *byte == b'/' { 0 } else { u16::from(*byte) + 1 });
