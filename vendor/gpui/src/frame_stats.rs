@@ -197,3 +197,54 @@ pub(crate) fn shown_after_input(input_at: f64, shown_at: f64) {
         }
     }
 }
+
+/// Where geckon's startup log wants to hear of the moments inside GPUI on
+/// the way to the first frame on screen: the moment's name, and how long
+/// before the call it came. Unset, and so free, unless the log is kept.
+static STARTUP: OnceLock<fn(&'static str, Duration)> = OnceLock::new();
+/// How many frames have been sent to the screen, counted only while the
+/// startup log is kept.
+static FRAMES_SENT: AtomicU64 = AtomicU64::new(0);
+/// The first frames are followed to the screen, for the startup log: the
+/// first one sent is not always the first one shown.
+const FRAMES_FOLLOWED: u64 = 8;
+
+/// Asks for the moments on the way to the first frame on screen to be told
+/// to `mark`: the shaders loaded, the pipelines and the renderer made, the
+/// window shown and first active, and the first frame sent and shown.
+/// `mark` may be called from any thread.
+pub fn on_startup(mark: fn(&'static str, Duration)) {
+    STARTUP.set(mark).ok();
+}
+
+/// Tells the startup log, if one is kept, that `moment` has come.
+pub(crate) fn startup(moment: &'static str) {
+    if let Some(mark) = STARTUP.get() {
+        mark(moment, Duration::ZERO);
+    }
+}
+
+/// Which frame, counting from zero, is about to be sent to the screen, if
+/// it is one of the first and the startup log is kept.
+pub(crate) fn sending_startup_frame() -> Option<u64> {
+    STARTUP.get()?;
+    let frame = FRAMES_SENT.fetch_add(1, Relaxed);
+    (frame < FRAMES_FOLLOWED).then_some(frame)
+}
+
+/// The display says it showed one of the first frames at `shown_at` on its
+/// clock, or, with zero, that the frame was never shown. Frames sent before
+/// the app is active are never reported as shown, though the window shows
+/// the last of them when it comes on screen; the first reported is the one
+/// drawn after the window became active.
+pub(crate) fn startup_frame_shown(frame: u64, shown_at: f64) {
+    if shown_at > 0. {
+        #[cfg(target_os = "macos")]
+        if let Some(mark) = STARTUP.get() {
+            let ago = (unsafe { CACurrentMediaTime() } - shown_at).max(0.);
+            mark("first frame shown", Duration::from_secs_f64(ago));
+        }
+    } else if frame == 0 {
+        startup("first frame sent was not shown");
+    }
+}

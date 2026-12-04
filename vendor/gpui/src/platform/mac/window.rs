@@ -863,6 +863,10 @@ impl MacWindow {
             } else if show {
                 native_window.orderFront_(nil);
             }
+            // Added for geckon: the moment the window goes on screen.
+            if show {
+                crate::frame_stats::startup("window shown");
+            }
 
             // Set the initial position of the window to the specified origin.
             // Although we already specified the position using `initWithContentRect_styleMask_backing_defer_screen_`,
@@ -1229,6 +1233,7 @@ impl PlatformWindow for MacWindow {
                 unsafe {
                     let _: () = msg_send![window, makeKeyAndOrderFront: nil];
                 }
+                crate::frame_stats::startup("window shown");
             })
             .detach();
     }

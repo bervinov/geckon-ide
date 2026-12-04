@@ -784,7 +784,9 @@ impl Workspace {
             .as_ref()
             .and_then(|session| session.folder.clone())
             .filter(|folder| folder.is_dir());
+        crate::startup_log::mark("session read");
         let mut workspace = Self::new(path.or(folder), window, cx);
+        crate::startup_log::mark("workspace parts made");
         if let Some(panels) = panels {
             let width = |saved: f32| px(saved.clamp(MIN_PANEL_WIDTH, 1200.));
             workspace.side_bar_width = width(panels.side_bar_width);
@@ -826,6 +828,7 @@ impl Workspace {
         workspace.remember_folder(cx);
         workspace.bring_back_unsaved(window, cx);
         workspace.save_session(cx);
+        crate::startup_log::mark("session restored");
         workspace
     }
 

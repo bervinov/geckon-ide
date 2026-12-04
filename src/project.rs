@@ -399,9 +399,11 @@ impl Project {
         let Some(root) = self.root.clone() else {
             return;
         };
+        crate::startup_log::mark("folder listing");
         let read = cx.background_spawn(async move { (walk(&root), git::snapshot(&root)) });
         self.indexing = Some(cx.spawn(async move |this, cx| {
             let (files, git) = read.await;
+            crate::startup_log::mark("folder listed");
             this.update(cx, |this, cx| {
                 this.files = Arc::new(files);
                 this.changed_folders = git

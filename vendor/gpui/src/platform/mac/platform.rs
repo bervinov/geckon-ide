@@ -187,6 +187,12 @@ impl Default for MacPlatform {
 
 impl MacPlatform {
     pub(crate) fn new(headless: bool) -> Self {
+        // Added for geckon: the shaders are compiled while the rest of the
+        // launch goes on, rather than when the first window opens.
+        #[cfg(not(feature = "macos-blade"))]
+        if !headless {
+            renderer::prepare_pipelines();
+        }
         let dispatcher = Arc::new(MacDispatcher);
 
         #[cfg(feature = "font-kit")]

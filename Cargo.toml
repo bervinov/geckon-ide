@@ -43,7 +43,8 @@ ureq = "3"
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
 # Find in files asks for the times of a whole folder's files in one call
-# (`getattrlistbulk`), and fills its memory at background priority.
+# (`getattrlistbulk`), and fills its memory at background priority; the
+# startup log asks when the process started.
 libc = "0.2"
 
 [profile.release]

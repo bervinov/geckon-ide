@@ -51,6 +51,23 @@ without its examples, and with these changes:
 - `GECKON_STEADY_FRAMES` undoes the two changes above as well.
 - `src/window.rs`, `Window::dispatch_input` (new): gives the window an input
   event as the platform would, for the app to drive itself when measured.
+- `src/platform/mac/metal_renderer.rs`, `Pipelines` and `prepare_pipelines`,
+  called from `MacPlatform::new`: the graphics device, the shaders and the
+  render pipelines are made on a thread of their own from the moment the
+  platform is made, and kept for every window, rather than made on the
+  main thread for each window as it opens. With `runtime_shaders` that was
+  7 ms of the main thread at launch with the system's cache of compiled
+  shaders warm, and more with it cold.
+- `src/window.rs`, `Window::new`: a window opened without a tabbing
+  identifier does not ask AppKit about its tab group or tabbed windows.
+  Asking made AppKit build a tab group for the window, about 10 ms of the
+  launch, for a window that can never be tabbed.
+- `src/frame_stats.rs`, `on_startup`, with calls in `metal_renderer.rs`,
+  `platform/mac/window.rs` and `window.rs`: geckon's startup log is told
+  when the shaders are loaded, the pipelines and the renderer made, the
+  window shown and first active, and when the first frames are sent to the
+  screen and the display reports one shown. Nothing is told, and the first
+  frames are not followed, unless `GECKON_STARTUP_LOG` asked for the log.
 - `src/taffy.rs`: two literals are given their type, to quiet a warning from
   newer compilers.
 - `src/interactive.rs`, `ExternalPaths::new`: makes the paths of a file
