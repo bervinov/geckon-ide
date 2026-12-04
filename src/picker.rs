@@ -809,6 +809,95 @@ mod tests {
         }
     }
 
+    /// The next query of someone typing at random: letters typed at the
+    /// end or in the middle, deleted, or a piece of a path pasted, in
+    /// capitals, other alphabets and with blanks.
+    fn next_query(query: &str, files: &[PathBuf], random: &mut crate::project::testing::Random) -> String {
+        const LETTERS: &[char] = &[
+            'a', 'b', 'c', 'd', 'e', 'f', 'i', 'l', 'm', 'n', 'o', 'r', 's', 't', 'u', 'v', 'x', '/', '.', '_', '-', ' ', '0', '4', '9', 'E', 'B', 'V', 'S', 'É', 'é',
+            'è', 'ç', 'Ü', 'ß', 'K', 'k', '\u{212A}', 'İ', 'ı', 'ナ', '\u{301}',
+        ];
+        let mut chars: Vec<char> = query.chars().collect();
+        match random.below(12) {
+            0..=5 => chars.push(*random.pick(LETTERS).unwrap()),
+            6..=8 => {
+                chars.pop();
+            }
+            9 => {
+                let at = random.below(chars.len() + 1);
+                chars.insert(at, *random.pick(LETTERS).unwrap());
+            }
+            10 if !chars.is_empty() => {
+                chars.remove(random.below(chars.len()));
+            }
+            _ => {
+                let path: Vec<char> = random.pick(files).unwrap().to_string_lossy().chars().collect();
+                let start = random.below(path.len());
+                let end = start + random.below(path.len() - start) + 1;
+                chars = path[start..end].to_vec();
+                if random.one_in(2) {
+                    chars = chars.iter().flat_map(|ch| ch.to_uppercase()).collect();
+                }
+            }
+        }
+        chars.into_iter().collect()
+    }
+
+    #[test]
+    fn typing_and_deleting_at_random_finds_what_simple_matching_does() {
+        use crate::project::testing::Random;
+        let many = many_paths();
+        // Few enough to be matched on one thread, as most folders are.
+        let few: Vec<PathBuf> = many.iter().step_by(13).cloned().collect();
+        for (files, keys, seed) in [(&many, 60, 1), (&few, 1500, 2)] {
+            let mut random = Random::new(seed);
+            let mut query = String::new();
+            let mut previous = FileMatches::find(files, "", None);
+            for _ in 0..keys {
+                query = next_query(&query, files, &mut random);
+                let found = FileMatches::find(files, &query, Some(&previous));
+                assert_eq!(found.best, matched_the_simple_way(files, &query), "seed {seed}, query {query:?}");
+                previous = found;
+            }
+        }
+    }
+
+    #[gpui::test(iterations = 5)]
+    fn enter_picks_the_best_match_for_what_was_typed_however_quick_the_typing(cx: &mut TestAppContext) {
+        use crate::project::testing::Random;
+        let files: Arc<Vec<PathBuf>> = Arc::new(many_paths().into_iter().step_by(29).collect());
+        let picker = cx.new(|cx| Picker::files(files.clone(), cx));
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let opened = opened.clone();
+            cx.subscribe(&picker, move |_, event, _| {
+                if let PickerEvent::OpenFile(path) = event {
+                    opened.borrow_mut().push(path.clone());
+                }
+            })
+            .detach();
+        });
+        let input = picker.read_with(cx, |picker, _| picker.input.clone());
+        let mut random = Random::new(3);
+        let mut query = String::new();
+        for _ in 0..400 {
+            query = next_query(&query, &files, &mut random);
+            input.update(cx, |input, cx| input.set_text(&query, cx));
+            // The answer for a key may come before the next key, or not.
+            if random.one_in(3) {
+                cx.run_until_parked();
+            }
+            if random.one_in(8) {
+                let before = opened.borrow().len();
+                picker.update(cx, |picker, cx| picker.confirm(cx));
+                cx.run_until_parked();
+                let best = matched_the_simple_way(&files, &query).first().map(|index| files[*index].clone());
+                let picked = (opened.borrow().len() > before).then(|| opened.borrow().last().cloned()).flatten();
+                assert_eq!(picked, best, "query {query:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_line_can_come_with_a_column() {
         assert_eq!(parse_position("42"), Some((42, 1)));

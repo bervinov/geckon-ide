@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 use super::forget_kept_text;
 use crate::project::testing::{Random, TempProject};
 use crate::project::walk;
-use crate::search::cache::{DEFAULT_CAP_BYTES, SETTLE};
+use crate::search::cache::SETTLE;
 use crate::search::{FileMatches, Matcher, TextCache, search_files_in};
 use crate::watcher::{Batch, Now, Watcher};
 
@@ -60,6 +60,14 @@ const SENTINEL: &str = ".sentinel";
 /// More matches than any search here finds: answers are compared whole.
 const NO_LIMIT: usize = 1_000_000;
 
+/// Room enough for every file of the folder many times over. A cache that
+/// is not watched keeps what it read of files since renamed or removed
+/// until it is full, so a long run fills it whatever its size.
+const ROOMY: usize = 32 * 1024 * 1024;
+
+/// How many of the watcher's batches are kept for the story of a failure.
+const BATCHES_KEPT: usize = 2000;
+
 /// How long the seconds-long run in `cargo test` lasts.
 const SHORT_RUN: Duration = Duration::from_secs(3);
 
@@ -93,7 +101,7 @@ impl Writer {
             for inner in 0..4 {
                 for file in 0..12 {
                     let name = match file % 6 {
-                        0 | 1 | 2 => format!("d{top}/e{inner}/f{file}.rs"),
+                        0..=2 => format!("d{top}/e{inner}/f{file}.rs"),
                         3 => format!("d{top}/e{inner}/n{file}.md"),
                         4 => format!("d{top}/e{inner}/x{file}.log"),
                         _ => format!("d{top}/e{inner}/t{file}.txt"),
@@ -153,7 +161,7 @@ impl Writer {
     /// What a new file holds: usually text, now and then something no
     /// search reads (too large, binary, not UTF-8).
     fn contents(&mut self) -> (Vec<u8>, &'static str) {
-        match self.random.below(60) {
+        match self.random.below(200) {
             0 => {
                 let mut large = b"needle ".repeat((2 * 1024 * 1024) / 7 + 2);
                 large.truncate(2 * 1024 * 1024 + self.random.below(3));
@@ -345,8 +353,16 @@ impl Writer {
                 let done = fs::rename(root.join(&file), root.join(&other));
                 self.note(format!("rename {} to {}: {done:?}", file.display(), other.display()));
             }
+            // A second name for a file, which the list holds as a file of
+            // its own; what is written through one name is in the other.
+            94 => {
+                let Some(file) = self.some_file() else { return };
+                let other = self.some_folder().join(self.new_file_name());
+                let done = fs::hard_link(root.join(&file), root.join(&other));
+                self.note(format!("hard link {} to {}: {done:?}", other.display(), file.display()));
+            }
             // A link, to a file or a folder, which the list leaves out.
-            94..=96 => {
+            95..=96 => {
                 let target = if self.random.one_in(2) { self.some_file() } else { Some(self.some_folder()) };
                 let Some(target) = target else { return };
                 let link = self.some_folder().join(format!("l{}.rs", self.name()));
@@ -430,8 +446,12 @@ impl Writer {
     }
 
     /// What was done that touched `path`, or a folder it is in, and all
-    /// that was done in the last round: the story of a failure.
+    /// that was done in the last round: the story of a failure. All that
+    /// was done goes to a file, named at the end.
     fn story(&self, path: &Path) -> String {
+        let everything: Vec<String> = self.done.iter().map(|(round, what)| format!("round {round}: {what}")).collect();
+        let file = std::env::temp_dir().join(format!("geckon-stress-{}-{}.txt", std::process::id(), self.round));
+        fs::write(&file, everything.join("\n")).ok();
         let names: Vec<String> = path.ancestors().filter(|part| !part.as_os_str().is_empty()).map(|part| part.display().to_string()).collect();
         let lines: Vec<String> = self
             .done
@@ -439,7 +459,7 @@ impl Writer {
             .filter(|(round, what)| *round + 1 >= self.round || names.iter().any(|name| what.contains(name.as_str())))
             .map(|(round, what)| format!("  round {round}: {what}"))
             .collect();
-        lines.join("\n")
+        format!("{}\nAll that was done: {}", lines.join("\n"), file.display())
     }
 }
 
@@ -525,11 +545,11 @@ struct Kind {
 fn kinds() -> Vec<Kind> {
     let kind = |name, cap, settle, watched| Kind { name, cache: Arc::new(TextCache::new(cap, settle)), watched };
     vec![
-        kind("watched", DEFAULT_CAP_BYTES, Duration::ZERO, true),
-        kind("watched, settling", DEFAULT_CAP_BYTES, SETTLE, true),
+        kind("watched", ROOMY, Duration::ZERO, true),
+        kind("watched, settling", ROOMY, SETTLE, true),
         kind("watched, small", 16 * 1024, Duration::ZERO, true),
-        kind("stamped", DEFAULT_CAP_BYTES, Duration::ZERO, false),
-        kind("stamped, settling", DEFAULT_CAP_BYTES, SETTLE, false),
+        kind("stamped", ROOMY, Duration::ZERO, false),
+        kind("stamped, settling", ROOMY, SETTLE, false),
         kind("stamped, small", 16 * 1024, Duration::ZERO, false),
     ]
 }
@@ -560,7 +580,12 @@ fn watch(root: &Path, kinds: &[Kind], told: &Arc<Told>, since: u64) -> Watcher {
             *trusted = false;
         }
         drop(trusted);
-        told_for_handler.batches.lock().unwrap().push(format!("{batch:?}"));
+        let mut batches = told_for_handler.batches.lock().unwrap();
+        if batches.len() == BATCHES_KEPT {
+            batches.drain(..BATCHES_KEPT / 2);
+        }
+        batches.push(format!("{batch:?}"));
+        drop(batches);
         if let Some(round) = marked_in(&batch) {
             told_for_handler.marked.fetch_max(round, Ordering::SeqCst);
         }

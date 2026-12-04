@@ -215,7 +215,7 @@ impl Project {
             }
         }
 
-        let relist = batch.rules || batch.changes.len() > MAX_FOLLOWED_CHANGES || self.indexing.is_some();
+        let relist = batch.rules || batch.linked || batch.changes.len() > MAX_FOLLOWED_CHANGES || self.indexing.is_some();
         let listed = if relist {
             // The rules of what is listed changed, there is too much to
             // follow, or a listing is under way that may miss some of it:
@@ -520,9 +520,10 @@ fn forget_kept_text(cache: &crate::search::TextCache, root: &Path, batch: &Batch
         // The watcher no longer hears of every listed file: until a new
         // one runs, every kept text is checked against the disk.
         cache.set_watched(root, false);
-    } else if batch.rules {
+    } else if batch.rules || batch.linked {
         // While a file was ignored the watcher did not tell of what was
-        // written to it, and now it may be listed again.
+        // written to it, and now it may be listed again; a file of more
+        // than one name may have been told of by another of them.
         cache.check_again(root);
     }
     if batch.rescan {
@@ -677,6 +678,46 @@ mod tests {
         assert!(project.read_with(cx, |project, _| project.files.is_empty()));
     }
 
+    #[test]
+    fn a_file_written_through_another_of_its_names_is_read_again() {
+        use crate::project::testing::TempProject;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        let folder = TempProject::new(&[("a.rs", "one")]);
+        let cache = Arc::new(watched_cache(&folder));
+        let marks = Arc::new(AtomicUsize::new(0));
+        let watcher = Watcher::start_with(&folder.root, {
+            let (cache, root, marks) = (cache.clone(), folder.root.clone(), marks.clone());
+            move |batch: Batch| {
+                forget_kept_text(&cache, &root, &batch);
+                if batch.changes.iter().any(|change| change.path.to_string_lossy().starts_with("mark")) {
+                    marks.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        })
+        .unwrap();
+        let settle = |mark: usize| {
+            folder.write(&format!("mark{mark}"), "");
+            let start = Instant::now();
+            while marks.load(Ordering::SeqCst) < mark {
+                watcher.flush();
+                assert!(start.elapsed() < Duration::from_secs(5), "the watcher never told of mark {mark}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        std::fs::hard_link(folder.path("a.rs"), folder.path("b.rs")).unwrap();
+        settle(1);
+        assert_eq!(text_of(&cache, &folder, "a.rs").as_deref(), Some("one"));
+        assert_eq!(text_of(&cache, &folder, "b.rs").as_deref(), Some("one"));
+        // Written through one name, the file is changed under both.
+        std::fs::write(folder.path("b.rs"), "two").unwrap();
+        settle(2);
+        assert_eq!(text_of(&cache, &folder, "a.rs").as_deref(), Some("two"));
+        std::fs::write(folder.path("a.rs"), "six").unwrap();
+        settle(3);
+        assert_eq!(text_of(&cache, &folder, "b.rs").as_deref(), Some("six"));
+    }
+
     /// A cache that a watcher keeps current, as the window's is, and a
     /// way to read one file through it as a search would.
     fn watched_cache(folder: &crate::project::testing::TempProject) -> crate::search::TextCache {
@@ -705,6 +746,26 @@ mod tests {
         assert_eq!(text_of(&cache, &folder, "a.rs").as_deref(), Some("two"));
         // Checked once, it is trusted again.
         assert!(cache.is_watched(&folder.root));
+    }
+
+    #[gpui::test]
+    fn a_file_of_more_than_one_name_has_the_folder_listed_again(cx: &mut gpui::TestAppContext) {
+        use crate::project::testing::TempProject;
+        let folder = TempProject::new(&[("a.rs", "one"), ("sub/b.rs", "")]);
+        let project = cx.new(|_| Project::new());
+        project.update(cx, |project, cx| project.set_root(&folder.root, cx).unwrap());
+        cx.run_until_parked();
+        let cache = watched_cache(&folder);
+        assert_eq!(text_of(&cache, &folder, "a.rs").as_deref(), Some("one"));
+        // Removed and written by names the system did not tell of.
+        std::fs::remove_file(folder.path("sub/b.rs")).unwrap();
+        folder.write("a.rs", "two");
+        let told = Batch { linked: true, changes: vec![change("c.rs", Now::File, false)], ..Batch::default() };
+        forget_kept_text(&cache, &folder.root, &told);
+        project.update(cx, |project, cx| project.outside_changes(told, cx));
+        cx.run_until_parked();
+        assert_eq!(project.read_with(cx, |project, _| project.files.clone()), Arc::new(vec![PathBuf::from("a.rs")]));
+        assert_eq!(text_of(&cache, &folder, "a.rs").as_deref(), Some("two"));
     }
 
     #[test]

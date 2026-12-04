@@ -13,7 +13,7 @@
 //! Elsewhere than on macOS there is no watcher, and the window keeps looking
 //! as it did before.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -42,6 +42,11 @@ pub struct Batch {
     /// more. It is to be started again; until then, what it tells is not
     /// all there is.
     pub restart: bool,
+    /// A file with more than one name changed. The system tells of it by
+    /// any one of its names, not always the one it was changed through,
+    /// so the folder is to be listed again and whatever is kept of its
+    /// files checked once more.
+    pub linked: bool,
     /// Something ignored was made or removed right in a folder that is not
     /// ignored, `target/` in the open folder for one: the list of files
     /// does not change, but the tree shows it.
@@ -71,7 +76,7 @@ pub enum Now {
 
 impl Batch {
     pub fn is_empty(&self) -> bool {
-        !self.rescan && !self.rules && !self.git && !self.restart && !self.tree && self.changes.is_empty()
+        !self.rescan && !self.rules && !self.git && !self.restart && !self.linked && !self.tree && self.changes.is_empty()
     }
 
     /// Takes in a batch that came after this one. A path is kept once,
@@ -81,6 +86,7 @@ impl Batch {
         self.rules |= later.rules;
         self.git |= later.git;
         self.restart |= later.restart;
+        self.linked |= later.linked;
         self.tree |= later.tree;
         for change in later.changes {
             match self.changes.iter_mut().find(|known| known.path == change.path) {
@@ -256,7 +262,10 @@ mod flag {
     pub const ITEM_INODE_META_MOD: u32 = 0x400;
     pub const ITEM_RENAMED: u32 = 0x800;
     pub const ITEM_MODIFIED: u32 = 0x1000;
+    pub const ITEM_IS_FILE: u32 = 0x10000;
     pub const ITEM_IS_DIR: u32 = 0x20000;
+    pub const ITEM_IS_HARDLINK: u32 = 0x10_0000;
+    pub const ITEM_IS_LAST_HARDLINK: u32 = 0x20_0000;
 }
 
 /// Sorts the events of one hand-over into a batch. Runs on the watcher's
@@ -268,11 +277,20 @@ pub struct Sorter {
     /// The folders the system was asked to leave out. It tells of
     /// everything that is listed only while they stay ignored.
     left_out: Vec<PathBuf>,
+    /// Listed files the system told of as having more than one name. Once
+    /// a file has had another name, and lost it, the system tells nothing
+    /// of the removal of its last one; so each is looked for whenever
+    /// anything else is told.
+    linked: HashSet<PathBuf>,
 }
+
+/// How many files of more than one name are looked for at most: the
+/// looking costs a few microseconds for each, every time.
+const LINKED_LOOKED_FOR: usize = 1000;
 
 impl Sorter {
     pub fn new(root: &Path, git_folders: Vec<PathBuf>) -> Self {
-        Self { root: root.to_path_buf(), git_folders, ignores: Ignores::new(root), left_out: Vec::new() }
+        Self { root: root.to_path_buf(), git_folders, ignores: Ignores::new(root), left_out: Vec::new(), linked: HashSet::new() }
     }
 
     /// The folders right in the open folder that are ignored, `target/`
@@ -336,16 +354,36 @@ impl Sorter {
                 batch.rules = true;
             }
             let moved = flags & (ITEM_CREATED | ITEM_REMOVED | ITEM_RENAMED) != 0;
-            let is_dir = flags & ITEM_IS_DIR != 0;
-            if self.drop_ignored(relative, is_dir, moved, &mut batch) {
-                continue;
-            }
-            let found = std::fs::symlink_metadata(path);
-            let now = match &found {
+            let now = match std::fs::symlink_metadata(path) {
                 Ok(found) if found.is_file() => Now::File,
                 Ok(found) if found.is_dir() => Now::Folder,
                 _ => Now::Gone,
             };
+            // Whether it is ignored as a folder or as a file goes by what
+            // it is now: the event may be of what was there before, a file
+            // where a folder is now.
+            let is_dir = match now {
+                Now::File => false,
+                Now::Folder => true,
+                Now::Gone => flags & ITEM_IS_DIR != 0,
+            };
+            // A file of more than one name may be told of by a name that
+            // is ignored, though another of its names is listed.
+            batch.linked |= flags & (ITEM_IS_HARDLINK | ITEM_IS_LAST_HARDLINK) != 0;
+            if self.drop_ignored(relative, is_dir, moved, &mut batch) {
+                // The event may be of what was there before as well, the
+                // system telling of both in one: a listed file where an
+                // ignored folder is now is gone all the same.
+                let was_other = match now {
+                    Now::File => flags & ITEM_IS_DIR != 0,
+                    Now::Folder => flags & ITEM_IS_FILE != 0,
+                    Now::Gone => false,
+                };
+                if was_other && moved && self.ignores.ignored(relative, now == Now::File).is_none() {
+                    note(&mut batch, &mut seen, relative, Now::Gone, true);
+                }
+                continue;
+            }
             // The list of files, and the search's cache, know a file by
             // the name it has on disk; the system tells of a change by the
             // name it was made through, which on most Macs may be spelled
@@ -365,8 +403,24 @@ impl Sorter {
                 }
                 _ => relative,
             };
+            let has_links = flags & (ITEM_IS_HARDLINK | ITEM_IS_LAST_HARDLINK) != 0;
+            if now == Now::File && has_links && self.linked.len() < LINKED_LOOKED_FOR {
+                self.linked.insert(relative.to_path_buf());
+            } else if now != Now::File {
+                self.linked.remove(relative);
+            }
             note(&mut batch, &mut seen, relative, now, moved);
         }
+        let Self { root, linked, .. } = self;
+        linked.retain(|relative| {
+            // What is there in its place may be an ignored folder, which
+            // nothing is told of either.
+            let there = std::fs::symlink_metadata(root.join(relative)).is_ok_and(|found| found.is_file());
+            if !there {
+                note(&mut batch, &mut seen, relative, Now::Gone, true);
+            }
+            there
+        });
         if batch.rules {
             let Self { root, ignores, left_out, .. } = self;
             batch.restart = left_out
@@ -436,7 +490,7 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// Starts watching as `start_with` does, sending each batch on.
+    /// Starts watching as `start_since` does, from now on, sending each batch on.
     #[cfg(test)]
     pub fn start(root: &Path, sender: futures::channel::mpsc::UnboundedSender<Batch>) -> io::Result<Self> {
         Self::start_with(root, move |batch| {
@@ -444,20 +498,20 @@ impl Watcher {
         })
     }
 
+    /// Starts watching as `start_since` does, from now on.
+    #[cfg(test)]
+    pub fn start_with(root: &Path, handle: impl FnMut(Batch) + Send + 'static) -> io::Result<Self> {
+        Self::start_since(root, None, handle)
+    }
+
     /// Starts watching `root`, an absolute path with symbolic links
     /// resolved, and the git folders that belong to it elsewhere. Takes a
     /// few milliseconds: run it off the main thread. Each batch that is not
     /// empty goes to `handle`, on the watcher's own thread: what must know
     /// of a change at once, before the main thread gets to it, learns of
-    /// it there.
-    pub fn start_with(root: &Path, handle: impl FnMut(Batch) + Send + 'static) -> io::Result<Self> {
-        Self::start_since(root, None, handle)
-    }
-
-    /// Starts watching as `start_with` does, telling also of the changes
-    /// made since `since`, a moment `current_event` gave. Whatever was
-    /// listed after that moment, and before the watcher began, then misses
-    /// nothing.
+    /// it there. Told also are the changes made since `since`, a moment
+    /// `current_event` gave, so that whatever was listed after that moment,
+    /// and before the watcher began, misses nothing.
     pub fn start_since(root: &Path, since: Option<u64>, mut handle: impl FnMut(Batch) + Send + 'static) -> io::Result<Self> {
         #[cfg(target_os = "macos")]
         {
@@ -750,6 +804,58 @@ mod tests {
         let renamed = flag::ITEM_RENAMED;
         let batch = sorter.sort([(folder.path("readme.md").as_path(), renamed), (folder.path("README.md").as_path(), renamed)]);
         assert_eq!(batch.changes, [Change { path: "readme.md".into(), now: Now::Gone, moved: true }, Change { path: "README.md".into(), now: Now::File, moved: true }]);
+    }
+
+    #[test]
+    fn what_is_ignored_as_a_folder_goes_by_what_is_there_now() {
+        let folder = TempProject::new(&[(".gitignore", "n*/\n"), ("n1/a.rs", ""), ("n2", "")]);
+        let mut sorter = Sorter::new(&folder.root, Vec::new());
+        // Told of the file that was there, where an ignored folder is now,
+        // which is gone; and of the folder that was there, where a file is.
+        let batch = sorter.sort([
+            (folder.path("n1").as_path(), flag::ITEM_REMOVED | flag::ITEM_IS_FILE),
+            (folder.path("n2").as_path(), flag::ITEM_REMOVED | flag::ITEM_IS_DIR),
+        ]);
+        assert_eq!(
+            batch.changes,
+            [Change { path: "n1".into(), now: Now::Gone, moved: true }, Change { path: "n2".into(), now: Now::File, moved: true }]
+        );
+    }
+
+    #[test]
+    fn a_change_to_a_file_of_more_than_one_name_is_told_as_such() {
+        let folder = TempProject::new(&[(".gitignore", "*.tmp\n"), ("a.rs", "")]);
+        std::fs::hard_link(folder.path("a.rs"), folder.path("b.rs")).unwrap();
+        std::fs::hard_link(folder.path("a.rs"), folder.path("c.tmp")).unwrap();
+        let mut sorter = Sorter::new(&folder.root, Vec::new());
+        assert!(!sort_written(&mut sorter, &[folder.path("a.rs")]).linked);
+        let batch = sorter.sort([(folder.path("b.rs").as_path(), flag::ITEM_MODIFIED | flag::ITEM_IS_HARDLINK)]);
+        assert!(batch.linked && !batch.is_empty());
+        // Told of by its ignored name only.
+        let batch = sorter.sort([(folder.path("c.tmp").as_path(), flag::ITEM_REMOVED | flag::ITEM_IS_HARDLINK)]);
+        assert!(batch.linked && batch.changes.is_empty() && !batch.is_empty());
+    }
+
+    #[test]
+    fn a_file_that_had_another_name_is_looked_for_whenever_anything_is_told() {
+        let folder = TempProject::new(&[(".gitignore", "n*/\n"), ("a.rs", ""), ("b.rs", ""), ("n1", "")]);
+        let mut sorter = Sorter::new(&folder.root, Vec::new());
+        let linked = flag::ITEM_MODIFIED | flag::ITEM_IS_FILE | flag::ITEM_IS_HARDLINK;
+        sorter.sort([(folder.path("a.rs").as_path(), linked), (folder.path("n1").as_path(), linked)]);
+        // Removed, and nothing told of it; and the other in place of an
+        // ignored folder.
+        std::fs::remove_file(folder.path("a.rs")).unwrap();
+        std::fs::remove_file(folder.path("n1")).unwrap();
+        std::fs::create_dir(folder.path("n1")).unwrap();
+        let batch = sorter.sort([
+            (folder.path("n1").as_path(), flag::ITEM_CREATED | flag::ITEM_IS_DIR),
+            (folder.path("b.rs").as_path(), flag::ITEM_MODIFIED | flag::ITEM_IS_FILE),
+        ]);
+        for gone in ["a.rs", "n1"] {
+            assert!(batch.changes.contains(&Change { path: gone.into(), now: Now::Gone, moved: true }), "{:?}", batch.changes);
+        }
+        // Told once.
+        assert_eq!(sort_written(&mut sorter, &[folder.path("b.rs")]).changes.len(), 1);
     }
 
     #[test]
