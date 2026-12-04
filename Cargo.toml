@@ -42,6 +42,9 @@ ureq = "3"
 # The API key is stored in the macOS Keychain.
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
+# Find in files asks for the times of a whole folder's files in one call
+# (`getattrlistbulk`), and fills its memory at background priority.
+libc = "0.2"
 
 [profile.release]
 lto = "thin"

@@ -120,6 +120,9 @@ fn measure_a_very_large_repository() {
     const FILES: usize = 100_000;
     let folder = TempProject::new(&[]);
     timed(&format!("make {FILES} files"), || make_repository(&folder, FILES));
+    // A file written in the last moments is not kept in memory by a
+    // search, so the measurements wait for the last of them to settle.
+    std::thread::sleep(crate::search::cache::SETTLE);
     println!("\nA folder of {FILES} files in {} folders", FILES / 100);
     let files = timed("list the files, as opening the folder does", || crate::project::walk(&folder.root));
     assert_eq!(files.len(), FILES);
@@ -154,6 +157,7 @@ fn measure_a_very_large_repository() {
             crate::search::search_files(&folder.root, &files, &unsaved, &matcher, 2_000, &AtomicBool::new(false));
         });
     }
+    measure_kept_text(&folder.root, &files, &[("needle_of_hay", false), ("input", false), (r"work_\d+7\(", true)]);
 
     // Git is asked what changed every time a file is saved or the folder changes.
     let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&folder.root).args(args).output().unwrap().status.success());
@@ -172,4 +176,60 @@ fn measure_a_very_large_repository() {
     typical("git: the last 500 commits", 5, |_| {
         crate::git::history(&folder.root, None, 500);
     });
+}
+
+/// Find in files with the text of the files kept in memory (see
+/// `search::TextCache`): what the text takes, what checking that it is
+/// current costs, and the first search, which reads every file, against
+/// the next ones, which check each file's stamp, and the next ones while a
+/// watcher keeps the text current.
+fn measure_kept_text(root: &std::path::Path, files: &[std::path::PathBuf], queries: &[(&str, bool)]) {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::search::cache::{DEFAULT_CAP_BYTES, SETTLE, TextCache};
+
+    println!("\nFind in files, the text kept in memory");
+    let before = resident_megabytes();
+    let cache = TextCache::new(DEFAULT_CAP_BYTES, SETTLE);
+    timed("read every file into memory, as the background does", || cache.fill(root, files, || false));
+    let held = cache.held();
+    println!("{:<58} {:>7.1} MB", format!("  kept: {} files, counted as", held.files), held.bytes as f64 / 1_048_576.);
+    println!("{:<58} {:>7.1} MB", "  memory taken, as the system counts it", resident_megabytes() - before);
+    typical("check every file's stamp, a folder at a time", 7, |_| {
+        let mut texts = cache.reader(root, files);
+        for index in 0..files.len() {
+            texts.text(index);
+        }
+    });
+    typical("  the same, one stat a file (not used; for comparison)", 3, |_| {
+        for path in files {
+            std::fs::metadata(root.join(path)).ok();
+        }
+    });
+
+    let unsaved = std::collections::HashMap::new();
+    let search = |cache: &TextCache, matcher: &crate::search::Matcher| {
+        crate::search::search_files_in(cache, root, files, &unsaved, matcher, 2_000, &AtomicBool::new(false));
+    };
+    let matchers: Vec<_> = queries.iter().map(|(query, is_regex)| (query, crate::search::Matcher::new(query, *is_regex).unwrap())).collect();
+    for (query, matcher) in &matchers {
+        typical(&format!("{query:?}: the first search, nothing kept yet"), 3, |_| {
+            search(&TextCache::new(DEFAULT_CAP_BYTES, SETTLE), matcher);
+        });
+        typical("  searched again, each file's stamp checked", 7, |_| search(&cache, matcher));
+    }
+    cache.set_watched(true);
+    search(&cache, &matchers[0].1);
+    for (query, matcher) in &matchers {
+        typical(&format!("{query:?}: searched again, a watcher keeping it current"), 7, |_| search(&cache, matcher));
+    }
+}
+
+#[test]
+#[ignore]
+fn measure_geckon_itself() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = timed("list geckon's own files", || crate::project::walk(root));
+    println!("\ngeckon's own folder: {} files", files.len());
+    measure_kept_text(root, &files, &[("needle_of_hay", false)]);
 }

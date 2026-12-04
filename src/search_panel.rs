@@ -103,6 +103,8 @@ pub struct SearchPanel {
     replaced: Option<(SharedString, bool)>,
     /// Move the keyboard to this field on the next frame.
     focus_request: Option<Entity<Editor>>,
+    /// The list of the folder's files last handed to the background reader.
+    warmed: Arc<Vec<PathBuf>>,
 }
 
 impl SearchPanel {
@@ -144,6 +146,7 @@ impl SearchPanel {
             }
         })
         .detach();
+        cx.observe(&project, |this, _, cx| this.warm(cx)).detach();
         Self {
             project,
             input,
@@ -161,7 +164,20 @@ impl SearchPanel {
             replacing: None,
             replaced: None,
             focus_request: None,
+            warmed: Arc::default(),
         }
+    }
+
+    /// Hands each new list of the folder's files to the background reader,
+    /// so that their text is in memory before the first search.
+    fn warm(&mut self, cx: &mut Context<Self>) {
+        let project = self.project.read(cx);
+        let files = project.files();
+        let Some(root) = project.root().filter(|_| !files.is_empty() && !Arc::ptr_eq(&files, &self.warmed)) else {
+            return;
+        };
+        crate::search::warm(root.to_path_buf(), files.clone());
+        self.warmed = files;
     }
 
     /// Whether there is something a replacement could be made in: matches
