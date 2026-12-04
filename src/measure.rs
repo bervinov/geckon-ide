@@ -233,3 +233,120 @@ fn measure_geckon_itself() {
     println!("\ngeckon's own folder: {} files", files.len());
     measure_kept_text(root, &files, &[("needle_of_hay", false)]);
 }
+
+/// What the allocator has handed out and not yet been given back, in bytes,
+/// over every zone of it.
+fn heap_bytes() -> usize {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Statistics {
+        blocks_in_use: u32,
+        size_in_use: usize,
+        max_size_in_use: usize,
+        size_allocated: usize,
+    }
+    unsafe extern "C" {
+        fn malloc_zone_statistics(zone: *mut std::ffi::c_void, statistics: *mut Statistics);
+    }
+    let mut statistics = Statistics::default();
+    // SAFETY: a null zone asks for the sum over all zones; the answer is
+    // written into a value of the layout `malloc_statistics_t` has.
+    unsafe { malloc_zone_statistics(std::ptr::null_mut(), &mut statistics) };
+    statistics.size_in_use
+}
+
+/// Asks the allocator to give the system back the pages it holds free.
+fn give_back() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    // SAFETY: a null zone means every zone, and a goal of 0 means all it can.
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+}
+
+/// The memory taken from one step of opening a folder to the next: what
+/// the allocator handed out, what the system counts against the process,
+/// and what it would count once the allocator gave back its free pages.
+struct MemorySteps {
+    heap: usize,
+    footprint: f64,
+}
+
+impl MemorySteps {
+    fn start() -> Self {
+        give_back();
+        Self { heap: heap_bytes(), footprint: footprint_megabytes() }
+    }
+
+    fn step(&mut self, what: &str) {
+        let (heap, footprint) = (heap_bytes(), footprint_megabytes());
+        give_back();
+        let given_back = footprint_megabytes();
+        println!(
+            "{what:<52} {:>8.1} {:>10.1} {:>10.1}",
+            (heap as f64 - self.heap as f64) / 1_048_576.,
+            footprint - self.footprint,
+            given_back - self.footprint,
+        );
+        self.heap = heap;
+        self.footprint = given_back;
+    }
+}
+
+/// Where the memory goes with a folder of 100,000 small text files open,
+/// the folder `scripts/versus.sh` opens in geckon and in Zed: the list of
+/// files, what the window works out from it, and the text kept for find in
+/// files.
+#[test]
+#[ignore]
+fn measure_memory_of_a_large_folder() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use crate::search::cache::{DEFAULT_CAP_BYTES, SETTLE, TextCache};
+
+    let folder = TempProject::new(&[]);
+    for dir in 0..1000 {
+        let path = folder.root.join(format!("f{dir}"));
+        std::fs::create_dir(&path).unwrap();
+        for file in 0..100 {
+            std::fs::write(path.join(format!("{file}.txt")), format!("line one of {dir}/{file}\nline two\n")).unwrap();
+        }
+    }
+    std::thread::sleep(SETTLE);
+    println!("\nMemory with a folder of 100,000 small files open, in MB");
+    println!("{:<52} {:>8} {:>10} {:>10}", "", "heap", "footprint", "given back");
+    let mut memory = MemorySteps::start();
+    let files = Arc::new(crate::project::walk(&folder.root));
+    assert_eq!(files.len(), 100_000);
+    memory.step("the list of files");
+    let places = crate::workspace::places_to_watch(&folder.root, &files);
+    memory.step("the folders looked at without a watcher");
+    let (sender, _batches) = futures::channel::mpsc::unbounded();
+    let watcher = crate::watcher::Watcher::start(&folder.root, sender).unwrap();
+    memory.step("the watcher");
+    {
+        let mut previous = crate::picker::FileMatches::find(&files, "", None);
+        let typed = "f12/3.txt";
+        for end in 1..=typed.len() {
+            previous = crate::picker::FileMatches::find(&files, &typed[..end], Some(&previous));
+        }
+    }
+    memory.step("go to file, typed and closed");
+    let cache = TextCache::new(DEFAULT_CAP_BYTES, SETTLE);
+    cache.fill(&folder.root, &files, || false);
+    let held = cache.held();
+    memory.step(&format!("the text kept ({} files, counted {:.1} MB)", held.files, held.bytes as f64 / 1_048_576.));
+    let unsaved = std::collections::HashMap::new();
+    let matcher = crate::search::Matcher::new("needle", false).unwrap();
+    crate::search::search_files_in(&cache, &folder.root, &files, &unsaved, &matcher, 2_000, &AtomicBool::new(false));
+    memory.step("searched, each file's stamp checked");
+    cache.set_watched(&folder.root, true);
+    for _ in 0..2 {
+        crate::search::search_files_in(&cache, &folder.root, &files, &unsaved, &matcher, 2_000, &AtomicBool::new(false));
+    }
+    memory.step("searched, watched");
+    drop((cache, places, watcher, files));
+    memory.step("all of it let go");
+    println!("{:<52} {:>8} {:>10.1}", "footprint of the whole process", "", footprint_megabytes());
+}
