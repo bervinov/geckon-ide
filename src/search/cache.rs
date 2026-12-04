@@ -515,7 +515,6 @@ impl TextCache {
             batch: 0..0,
             batch_size: FIRST_BATCH,
             ready: Vec::new(),
-            listed: HashMap::new(),
             pending: Vec::new(),
             pending_bytes: 0,
         }
@@ -695,10 +694,6 @@ pub(crate) struct Reader<'a> {
     batch: Range<usize>,
     batch_size: usize,
     ready: Vec<Ready>,
-    /// The stamps of the folders listed so far in this search, by folder
-    /// relative to `root`; `None` where listing failed and files are asked
-    /// about one by one.
-    listed: HashMap<PathBuf, Option<Listing>>,
     /// Files read in this batch, to be kept together.
     pending: Vec<Pending>,
     pending_bytes: usize,
@@ -800,23 +795,17 @@ impl Reader<'_> {
                 None => self.ready.resize_with(end - start, || Ready::Read),
             }
         }
-        let places: Vec<usize> = unsure.iter().map(|(at, _)| *at).collect();
-        let stamps = self.stamps(&places);
-        let mut confirmed = Vec::new();
-        for ((at, kept), now) in unsure.into_iter().zip(stamps) {
-            if now != Some(kept) {
-                self.ready[at] = Ready::Read;
-            } else if round != 0 {
-                confirmed.push((start + at, kept));
-            }
+        let unchanged = self.unchanged(&unsure);
+        for ((at, _), _) in unsure.iter().zip(&unchanged).filter(|(_, same)| !**same) {
+            self.ready[*at] = Ready::Read;
         }
-        if !confirmed.is_empty() {
+        if round != 0 && unchanged.contains(&true) {
             // Found unchanged while watched: from now on the watcher
             // answers for them.
             let mut state = self.cache.state();
             if let Some(folder) = state.folders.get_mut(self.root).filter(|folder| Arc::ptr_eq(&folder.files, self.files)) {
-                for (at, stamp) in confirmed {
-                    if let Some(slot) = folder.slots.get_mut(at).filter(|slot| slot.is_kept() && slot.stamp == stamp) {
+                for ((at, stamp), _) in unsure.iter().zip(&unchanged).filter(|(_, same)| **same) {
+                    if let Some(slot) = folder.slots.get_mut(start + at).filter(|slot| slot.is_kept() && slot.stamp == *stamp) {
                         slot.round = round;
                     }
                 }
@@ -824,57 +813,62 @@ impl Reader<'_> {
         }
     }
 
-    /// The stamps on disk now of the batch's files at `unsure`, in order;
-    /// `None` for one that is not a file there.
-    fn stamps(&mut self, unsure: &[usize]) -> Vec<Option<Stamp>> {
+    /// Whether each of the batch's kept files, at its place in the batch
+    /// in `unsure`, has on disk now the stamp it was kept with.
+    ///
+    /// A thread that lists a folder compares its files there and then and
+    /// lets the listing go, so that a search holds no more than one listing
+    /// a thread at a time. Keeping every listing until the search ended,
+    /// and a stamp for each file, took 9 MB more with 100,000 files.
+    fn unchanged(&self, unsure: &[(usize, Stamp)]) -> Vec<bool> {
         let (start, files, root) = (self.batch.start, self.files.as_slice(), self.root);
         let folder_of = |at: usize| files[start + at].parent().unwrap_or(Path::new(""));
         // The list is sorted, so a folder's files mostly come one after
         // another: they are taken a run at a time, which saves looking the
         // folder up for each file.
         let mut runs: Vec<(&Path, Range<usize>)> = Vec::new();
-        for (index, at) in unsure.iter().enumerate() {
+        for (index, (at, _)) in unsure.iter().enumerate() {
             let folder = folder_of(*at);
             match runs.last_mut() {
                 Some((last, run)) if *last == folder => run.end = index + 1,
                 _ => runs.push((folder, index..index + 1)),
             }
         }
-        // The folders to list: those with enough of the files in them that
-        // have not been listed in this search yet.
-        let mut wanted: HashMap<&Path, usize> = HashMap::new();
-        for (folder, run) in &runs {
-            *wanted.entry(folder).or_default() += run.len();
+        // The folders to list: those with enough of the files in them.
+        let mut folders: HashMap<&Path, Vec<Range<usize>>> = HashMap::new();
+        for (folder, run) in runs {
+            folders.entry(folder).or_default().push(run);
         }
-        let to_list: Vec<&Path> = wanted
-            .into_iter()
-            .filter(|(folder, count)| *count >= LIST_AT && !self.listed.contains_key(*folder))
-            .map(|(folder, _)| folder)
+        let to_list: Vec<Vec<Range<usize>>> = folders
+            .into_values()
+            .filter(|runs| runs.iter().map(Range::len).sum::<usize>() >= LIST_AT)
             .collect();
-        for (folder, listing) in on_threads(to_list, |folder| list_stamps(&root.join(folder))) {
-            self.listed.insert(folder.to_path_buf(), listing);
-        }
         // Each file from its folder's listing; `None` for those that are
         // not in one, which are asked about alone.
-        let mut stamps: Vec<Option<Option<Stamp>>> = vec![None; unsure.len()];
-        for (folder, run) in runs {
-            let Some(Some(listing)) = self.listed.get(folder) else {
-                continue;
-            };
-            for index in run {
-                let name = files[start + unsure[index]].file_name().unwrap_or_default();
-                stamps[index] = listing.get(name).map(Some);
-            }
-        }
-        let lone: Vec<usize> = (0..unsure.len()).filter(|at| stamps[*at].is_none()).collect();
-        let asked = on_threads(lone, |at| {
-            let metadata = fs::metadata(root.join(&files[start + unsure[at]])).ok();
-            metadata.filter(Metadata::is_file).and_then(|metadata| Stamp::of(&metadata))
+        let mut answers: Vec<Option<bool>> = vec![None; unsure.len()];
+        let listed = on_threads((0..to_list.len()).collect(), |folder| {
+            let runs = &to_list[folder];
+            let listing = list_stamps(&root.join(folder_of(unsure[runs[0].start].0)))?;
+            let compared = runs.iter().flat_map(Range::clone).filter_map(|index| {
+                let (at, kept) = unsure[index];
+                let now = listing.get(files[start + at].file_name().unwrap_or_default())?;
+                Some((index, now == kept))
+            });
+            Some(compared.collect::<Vec<_>>())
         });
-        for (at, stamp) in asked {
-            stamps[at] = Some(stamp);
+        for (index, same) in listed.into_iter().filter_map(|(_, compared)| compared).flatten() {
+            answers[index] = Some(same);
         }
-        stamps.into_iter().map(Option::flatten).collect()
+        let lone: Vec<usize> = (0..unsure.len()).filter(|index| answers[*index].is_none()).collect();
+        let asked = on_threads(lone, |index| {
+            let (at, kept) = unsure[index];
+            let metadata = fs::metadata(root.join(&files[start + at])).ok();
+            metadata.filter(Metadata::is_file).and_then(|metadata| Stamp::of(&metadata)) == Some(kept)
+        });
+        for (index, same) in asked {
+            answers[index] = Some(same);
+        }
+        answers.into_iter().map(|answer| answer == Some(true)).collect()
     }
 }
 
