@@ -419,6 +419,44 @@ and after: find in files kept in memory; launch; FSEvents; and the large
 folder and file (go to file, listing, memory). What each found is written
 here when it is merged.
 
+The large folder and file, done 2026-12-04 (headless, release build, three
+runs each of the old and the new build back to back, while other builds
+ran on the machine; medians):
+
+| What | Before | After | Goal |
+|---|---|---|---|
+| Go to file, one query over 100,000 paths | 13.0-28.9 ms | 0.21-0.96 ms | 3 ms: met |
+| Go to file, typing a query key by key, per key | (as above) | 0.04-0.5 ms, slowest key 1.3-3.9 ms | met |
+| List the folder's files, the disk's cache warm | 121-202 ms | 45-52 ms | 60 ms: met |
+| A 100 MB plain text file: memory | 214 MB | 115 MB | 120 MB: met |
+| The same: opening it | 34-44 ms | 29-31 ms | not slower: met |
+| Git: what changed in that folder | 190-204 ms | 150-169 ms | (no goal) |
+
+- Go to file (`src/picker.rs`): paths that are ASCII, nearly all of them,
+  are matched as bytes with no allocation, on all cores past 4,096 paths;
+  only the 100 shown are sorted; and each key looks only at what the key
+  before matched when the query only grew. Matching runs off the main
+  thread, and Enter pressed before the answer comes matches there and
+  then. A test holds the answers to those of the simple way on 30,000
+  paths of every kind, key by key.
+- Listing (`walk` in `src/project.rs`): `ignore`'s parallel walker on six
+  threads (twelve were slower: the threads wait on each other in the file
+  system), one list per thread, and one sort on all cores with a
+  comparison that gives `Path`'s order without parsing the paths. A test
+  holds the list to the old one with nested `.gitignore`, `.ignore`,
+  negation and names that sort differently by bytes.
+- Memory: the file was read whole into a string and then copied into the
+  rope; macOS kept counting the freed string against geckon. It is now
+  read into the rope a megabyte at a time. The 100 MB figure for Rust was
+  the same cost hidden: measured second, it reused what the first file
+  freed. The rope itself takes 114 MB for 100 MB of text.
+- Git: the status (the 150 ms of it, looking at every file) now runs
+  while the four small questions are asked. `core.untrackedCache=true`
+  saved 4 ms of 158 and would write to the repository's index, so it was
+  left out; `-c core.checkStat=minimal` and `--no-optional-locks` changed
+  nothing measurable. Scanning for untracked files costs about 40 ms of
+  it and cannot be dropped: they are marked in the file list.
+
 ## Left out on purpose
 
 Vim mode, extensions, collaboration, remote development, cloud agents, a model

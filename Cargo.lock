@@ -2000,6 +2000,7 @@ dependencies = [
  "gpui",
  "ignore",
  "image",
+ "rayon",
  "regex",
  "ropey",
  "security-framework",
