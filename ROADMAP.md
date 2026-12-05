@@ -516,6 +516,64 @@ ripgrep beside it for find in files. `scripts/versus.sh` against Zed needs
 the screen unlocked; it runs in the morning if the screen is locked at
 night. The results go into the tables above.
 
+What the night did (all merged 2026-12-05, 350 tests passing):
+
+- Proof: randomized stress tests (`src/project/outside/stress.rs`, seeded,
+  short runs in `cargo test`, long ones with `GECKON_STRESS_SECONDS`) ran
+  about two hours against the kept text, the watched file list and go to
+  file. They found 13 bugs, each fixed with a test of its own: text of a
+  file written while ignored outliving the rule, a folder no longer ignored
+  never watched, `.git/info/exclude` not taken as a rule, listings racing
+  followed changes, changes between listing and watching missed, spellings
+  in other capitals, hard links, a file replaced by an ignored folder, and
+  a quadratic search for where matches sit on a 2 MB line (112 ms to
+  0.14 ms). Still open: a hard link made and removed with no event for the
+  file itself hides its later removal; git's global excludes and
+  `.gitignore` files above the folder are not watched.
+- Launch: 191 ms to 135 ms to the first frame with five tabs restored, 135
+  to 130 ms with a folder and no tabs (time to the frame sent; the screen
+  was locked). Tabs are parsed when first shown, a thread parses the front
+  file and compiles the other languages' queries from the start of `main`,
+  the window opens without AppKit's animation, the fonts are warmed. What
+  is left is mostly AppKit's: about 80 ms before the app is launched.
+- Memory: opening the 100,000-file folder and keeping its text went from
+  36.5 to 15.3 MB; the text kept is now counted by place in the project's
+  list, many texts to a piece. macOS keeps memory the allocator freed
+  counted against the process, so the footprint follows the peak;
+  `MallocSpaceEfficient=1` at launch gives it back (not used yet: unmeasured
+  for typing, and the terminal's children would inherit it).
+
+Measured on the quiet machine, 2026-12-05 03:00 (load 3, nothing else
+building), release build, five rounds, median (lowest-highest):
+
+| What | 100,000 small files | Real code: cargo's sources, 62,206 files, 1.5 GB |
+|---|---|---|
+| List the folder, cache warm | 42.7 ms (41.4-47.7) | 104.7 ms (103.4-107.2) |
+| Go to file, per key | 0.47 ms (0.47-0.50) | 0.38-0.88 ms per query |
+| Find a rare word, first search | 1.88 s (1.86-2.24) | 1.15 s; ripgrep `-l` 2.04 s |
+| The same, searched again | 36.6 ms with stamps, 2.8 ms watched | 735 ms (cap reached: 22,622 files kept) |
+| Text kept in memory | 16.6 MB counted | 256 MB, the cap; 285 MB as the system counts it |
+| Idle for 5 s once kept | 64 µs of processor, 1 wake-up (run alone) | |
+| Keeping everything in the background | 158 s | |
+
+A 100 MB file: opened in 27 ms, typing and undo under 1 µs, 115 MB.
+
+What the measurements say next, in order:
+
+1. On a folder whose text is larger than the cap, the cache keeps whatever
+   was read first, mostly large files, and repeated searches stay at 735 ms
+   while it costs 285 MB. Opening a file costs about 20 µs whatever its
+   size, so per byte kept the small files save the most: 81% of the files
+   in cargo's sources are 16 KB or less and take 184 MB. Keep the smallest
+   files first, and set the cap so that a large folder does not cost more
+   memory than Zed uses for it.
+2. Keeping 100,000 small files in the background takes 158 s, so for the
+   first two and a half minutes searches read from disk. Its pace (lowest
+   priority, a rest every 32 files) was chosen without measuring what it
+   costs the foreground; measure that, then go as fast as costs nothing.
+3. On screen, in the morning: `scripts/versus.sh` against Zed for launch
+   and idle memory, with the screen unlocked.
+
 ## Left out on purpose
 
 Vim mode, extensions, collaboration, remote development, cloud agents, a model
