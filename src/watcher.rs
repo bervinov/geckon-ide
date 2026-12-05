@@ -369,8 +369,13 @@ impl Sorter {
             };
             // A file of more than one name may be told of by a name that
             // is ignored, though another of its names is listed.
-            batch.linked |= flags & (ITEM_IS_HARDLINK | ITEM_IS_LAST_HARDLINK) != 0;
+            let has_links = flags & (ITEM_IS_HARDLINK | ITEM_IS_LAST_HARDLINK) != 0;
+            batch.linked |= has_links;
             if self.drop_ignored(relative, is_dir, moved, &mut batch) {
+                // Ignored now, it may be listed once the rules change.
+                if now == Now::File && has_links && self.linked.len() < LINKED_LOOKED_FOR {
+                    self.linked.insert(relative.to_path_buf());
+                }
                 // The event may be of what was there before as well, the
                 // system telling of both in one: a listed file where an
                 // ignored folder is now is gone all the same.
@@ -403,7 +408,6 @@ impl Sorter {
                 }
                 _ => relative,
             };
-            let has_links = flags & (ITEM_IS_HARDLINK | ITEM_IS_LAST_HARDLINK) != 0;
             if now == Now::File && has_links && self.linked.len() < LINKED_LOOKED_FOR {
                 self.linked.insert(relative.to_path_buf());
             } else if now != Now::File {
@@ -856,6 +860,16 @@ mod tests {
         }
         // Told once.
         assert_eq!(sort_written(&mut sorter, &[folder.path("b.rs")]).changes.len(), 1);
+        // Told of while ignored, and removed before the rules let it be
+        // listed.
+        folder.write("n2.tmp", "");
+        folder.write(".gitignore", "*.tmp\n");
+        sorter.sort([(folder.path(".gitignore").as_path(), flag::ITEM_MODIFIED | flag::ITEM_IS_FILE)]);
+        sorter.sort([(folder.path("n2.tmp").as_path(), linked)]);
+        std::fs::remove_file(folder.path("n2.tmp")).unwrap();
+        folder.write(".gitignore", "");
+        let batch = sort_written(&mut sorter, &[folder.path(".gitignore")]);
+        assert!(batch.changes.contains(&Change { path: "n2.tmp".into(), now: Now::Gone, moved: true }), "{:?}", batch.changes);
     }
 
     #[test]

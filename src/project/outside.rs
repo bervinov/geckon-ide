@@ -119,7 +119,9 @@ impl Project {
         // whatever the watcher before had not told of yet, misses nothing.
         let since = crate::watcher::current_event();
         self.watching = None;
-        self.listings = Listings::default();
+        // The numbers go on rising: a listing begun before is never taken
+        // for one begun after.
+        self.listings.pending.clear();
         let Some(root) = self.root.clone().filter(|_| watching_wanted(cx)) else {
             return;
         };
@@ -766,6 +768,22 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(project.read_with(cx, |project, _| project.files.clone()), Arc::new(vec![PathBuf::from("a.rs")]));
         assert_eq!(text_of(&cache, &folder, "a.rs").as_deref(), Some("two"));
+    }
+
+    #[gpui::test]
+    fn a_listing_begun_before_a_new_watcher_is_not_taken_for_a_later_one(cx: &mut gpui::TestAppContext) {
+        use crate::project::testing::TempProject;
+        let folder = TempProject::new(&[("sub/a.rs", "")]);
+        let project = cx.new(|_| Project::new());
+        project.update(cx, |project, cx| project.set_root(&folder.root, cx).unwrap());
+        cx.run_until_parked();
+        project.update(cx, |project, cx| {
+            project.list_folders(vec![PathBuf::from("sub")], cx);
+            let first = project.listings.pending[Path::new("sub")];
+            project.watch(cx);
+            project.list_folders(vec![PathBuf::from("sub")], cx);
+            assert!(project.listings.pending[Path::new("sub")] > first);
+        });
     }
 
     #[test]
