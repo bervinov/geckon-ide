@@ -67,9 +67,10 @@ pub struct Failure {
 pub enum Outcome {
     /// They ran: how many passed, the failures, and how many were left out.
     Ran { passed: usize, failures: Vec<Failure>, ignored: usize },
-    /// They could not be run, for instance because the code does not build;
-    /// with what the runner said of that.
-    Broken(String),
+    /// They could not be run, for instance because the code does not build:
+    /// what the runner said of that, and the compiler's errors one by one
+    /// where it gave them, each with its place.
+    Broken { said: String, errors: Vec<Failure> },
     /// The runner's output is not read: whether it succeeded, and its end.
     Unread { succeeded: bool, output: String },
 }
@@ -112,7 +113,12 @@ fn read_cargo(output: &str, succeeded: bool) -> Outcome {
         if succeeded {
             return Outcome::Ran { passed: 0, failures: Vec::new(), ignored: 0 };
         }
-        return Outcome::Broken(compiler_errors(output));
+        let errors = compiler_errors(output);
+        let said = match errors.is_empty() {
+            true => last_lines(output, MAX_UNREAD_LINES),
+            false => errors.iter().map(|error| format!("{}\n  at {}", error.name, error.place.as_deref().unwrap_or_default())).collect::<Vec<_>>().join("\n"),
+        };
+        return Outcome::Broken { said, errors };
     }
 
     // Each failure has a section of its own, "---- name stdout ----", with
@@ -185,25 +191,40 @@ fn kept(lines: &[&str]) -> String {
     message
 }
 
-/// The errors the compiler gave, each with where it is, or else the end of
-/// the output.
-fn compiler_errors(output: &str) -> String {
+/// The errors the compiler gave, each as a failure: what it said, where
+/// (path:line:column, as the compiler gives it) and the code it showed.
+fn compiler_errors(output: &str) -> Vec<Failure> {
     let lines: Vec<&str> = output.lines().collect();
     let mut errors = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         if !line.starts_with("error") || line.starts_with("error: could not compile") || line.starts_with("error: aborting") {
             continue;
         }
-        let place = lines[index + 1..].iter().take(3).find_map(|next| next.trim().strip_prefix("--> "));
-        errors.push(match place {
-            Some(place) => format!("{line}\n  at {place}"),
-            None => line.to_string(),
-        });
+        let at = lines[index + 1..].iter().take(3).position(|next| next.trim().starts_with("--> "));
+        let (place, message) = match at {
+            Some(at) => {
+                let after = index + 1 + at;
+                let shown: Vec<&str> = lines[after + 1..].iter().copied().take_while(|next| !next.trim().is_empty()).collect();
+                (lines[after].trim().strip_prefix("--> ").map(str::to_string), kept(&shown))
+            }
+            None => (None, String::new()),
+        };
+        errors.push(Failure { name: line.to_string(), place, message });
     }
-    if errors.is_empty() {
-        return last_lines(output, MAX_UNREAD_LINES);
+    errors
+}
+
+/// The file and the line, if it has one, of a place as a failure gives it:
+/// `path`, `path:line` or `path:line:column`.
+pub fn place_parts(place: &str) -> (&str, Option<usize>) {
+    let number = |part: &str| part.parse::<usize>().ok().filter(|line| *line > 0);
+    let Some((rest, last)) = place.rsplit_once(':').filter(|(_, last)| number(last).is_some()) else {
+        return (place, None);
+    };
+    match rest.rsplit_once(':') {
+        Some((path, line)) if number(line).is_some() => (path, number(line)),
+        _ => (rest, number(last)),
     }
-    errors.join("\n")
 }
 
 /// The pytest summary: `FAILED tests/test_a.py::test_b - AssertionError: …`
@@ -214,7 +235,11 @@ fn read_pytest(output: &str, succeeded: bool) -> Outcome {
         .filter_map(|line| line.strip_prefix("FAILED "))
         .map(|failed| {
             let (name, message) = failed.split_once(" - ").unwrap_or((failed, ""));
-            let place = name.split("::").next().filter(|file| file.ends_with(".py")).map(str::to_string);
+            let file = name.split("::").next().filter(|file| file.ends_with(".py"));
+            let place = file.map(|file| match pytest_line(output, name, file) {
+                Some(line) => format!("{file}:{line}"),
+                None => file.to_string(),
+            });
             Failure { name: name.to_string(), place, message: message.to_string() }
         })
         .collect();
@@ -227,13 +252,28 @@ fn read_pytest(output: &str, succeeded: bool) -> Outcome {
         .unwrap_or(0)
     };
     let errors = counted("error");
-    if errors > 0 && failures.is_empty() && !succeeded {
-        return Outcome::Broken(last_lines(output, MAX_UNREAD_LINES));
-    }
-    if !succeeded && failures.is_empty() && counted("passed") == 0 {
-        return Outcome::Broken(last_lines(output, MAX_UNREAD_LINES));
+    let broken = !succeeded && failures.is_empty() && (errors > 0 || counted("passed") == 0);
+    if broken {
+        return Outcome::Broken { said: last_lines(output, MAX_UNREAD_LINES), errors: Vec::new() };
     }
     Outcome::Ran { passed: counted("passed"), failures, ignored: counted("skipped") }
+}
+
+/// The line of `file` a pytest failure stopped at, from its traceback: the
+/// section under a header of underscores that names the test, whose last
+/// line in the test's file reads `file:line: Error`.
+fn pytest_line(output: &str, name: &str, file: &str) -> Option<usize> {
+    let test = name.rsplit("::").next()?;
+    let lines: Vec<&str> = output.lines().collect();
+    let is_header = |line: &str| line.starts_with("___") || line.starts_with("===");
+    let header = lines.iter().position(|line| {
+        let named = line.trim_matches(|ch: char| ch == '_' || ch == ' ');
+        line.starts_with("___") && (named == test || named.ends_with(&format!(".{test}")))
+    })?;
+    let section = lines[header + 1..].iter().take_while(|line| !is_header(line));
+    section
+        .filter_map(|line| line.strip_prefix(file)?.strip_prefix(':')?.split_once(':')?.0.parse::<usize>().ok())
+        .last()
 }
 
 /// The last `count` lines of `text`.
@@ -267,7 +307,7 @@ pub fn told(outcome: &Outcome) -> String {
             }
             told
         }
-        Outcome::Broken(said) => format!("The tests could not be run:\n{said}\n"),
+        Outcome::Broken { said, .. } => format!("The tests could not be run:\n{said}\n"),
         Outcome::Unread { succeeded: true, output } => format!("The tests passed.\n{output}\n"),
         Outcome::Unread { succeeded: false, output } => format!("The tests failed.\n{output}\n"),
     }
@@ -375,7 +415,16 @@ error[E0308]: mismatched types
 error: could not compile `app` (lib test) due to 1 previous error
 ";
         let outcome = read(Runner::Cargo, output, false);
-        assert_eq!(outcome, Outcome::Broken("error[E0308]: mismatched types\n  at src/lib.rs:2:5".into()));
+        let Outcome::Broken { said, errors } = &outcome else { panic!("not broken: {outcome:?}") };
+        assert_eq!(said, "error[E0308]: mismatched types\n  at src/lib.rs:2:5");
+        assert_eq!(
+            errors,
+            &[Failure {
+                name: "error[E0308]: mismatched types".into(),
+                place: Some("src/lib.rs:2:5".into()),
+                message: "  |\n2 |     \"x\"\n  |     ^^^ expected `i32`, found `&str`".into(),
+            }]
+        );
         assert!(told(&outcome).starts_with("The tests could not be run:\nerror[E0308]"));
     }
 
@@ -401,6 +450,51 @@ FAILED tests/test_stats.py::test_empty - ZeroDivisionError: division by zero
             }
         );
         assert_eq!(read(Runner::Pytest, "....  [100%]\n4 passed, 1 skipped in 0.02s\n", true), Outcome::Ran { passed: 4, failures: Vec::new(), ignored: 1 });
-        assert!(matches!(read(Runner::Pytest, "ERROR collecting tests/test_a.py\n1 error in 0.1s\n", false), Outcome::Broken(_)));
+        assert!(matches!(read(Runner::Pytest, "ERROR collecting tests/test_a.py\n1 error in 0.1s\n", false), Outcome::Broken { .. }));
+    }
+
+    #[test]
+    fn a_pytest_failure_has_the_line_its_traceback_ends_on() {
+        let output = "\
+.F.F                                                                     [100%]
+=================================== FAILURES ===================================
+_________________________________ test_average _________________________________
+
+    def test_average():
+>       assert average([1, 2]) == 4
+E       assert 1.5 == 4
+
+tests/test_stats.py:7: AssertionError
+___________________________ TestEmpty.test_nothing _____________________________
+
+    def test_nothing(self):
+>       helpers.divide(1, 0)
+
+tests/test_stats.py:12: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+    def divide(a, b):
+>       return a / b
+E       ZeroDivisionError: division by zero
+
+tests/helpers.py:2: ZeroDivisionError
+=========================== short test summary info ============================
+FAILED tests/test_stats.py::test_average - assert 1.5 == 4
+FAILED tests/test_stats.py::TestEmpty::test_nothing - ZeroDivisionError: division by zero
+FAILED tests/test_other.py::test_gone - assert False
+2 failed, 2 passed in 0.05s
+";
+        let Outcome::Ran { failures, .. } = read(Runner::Pytest, output, false) else { panic!("not read") };
+        let places: Vec<Option<&str>> = failures.iter().map(|failure| failure.place.as_deref()).collect();
+        assert_eq!(places, [Some("tests/test_stats.py:7"), Some("tests/test_stats.py:12"), Some("tests/test_other.py")]);
+    }
+
+    #[test]
+    fn a_place_is_split_into_its_file_and_line() {
+        assert_eq!(place_parts("src/lib.rs:12"), ("src/lib.rs", Some(12)));
+        assert_eq!(place_parts("src/lib.rs:2:5"), ("src/lib.rs", Some(2)));
+        assert_eq!(place_parts("tests/test_a.py"), ("tests/test_a.py", None));
+        assert_eq!(place_parts("/a:b/c.rs:3"), ("/a:b/c.rs", Some(3)));
+        assert_eq!(place_parts("C:x"), ("C:x", None));
     }
 }
