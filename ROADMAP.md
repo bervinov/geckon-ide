@@ -574,6 +574,37 @@ What the measurements say next, in order:
 3. On screen, in the morning: `scripts/versus.sh` against Zed for launch
    and idle memory, with the screen unlocked.
 
+Items 1 and 2, done 2026-12-05 (merged; 353 tests; the long stress run
+300 s on two seeds, every answer right):
+
+- The smallest files are kept first: files are grouped into classes of
+  doubling size, and a file can push out only files of a larger class, in
+  the background fill and when a search keeps what it read. The fill asks
+  for a folder's sizes in one call and reads smallest first.
+- The cap is now 64 MB, chosen by measurement on cargo's sources (three
+  processes per cap):
+
+  | Cap | Before: files kept, searched again | Now: files kept, searched again (watched) | Now: memory |
+  |---|---|---|---|
+  | 64 MB | 5,244, 1.03-1.12 s | 38,793, 555-561 ms (517-527) | 86-87 MB |
+  | 128 MB | 13,880, 879-953 ms | 47,291, 445-480 ms | 156-158 MB |
+  | 256 MB | 22,622, 730-788 ms | 55,341, 352-366 ms | 297-301 MB |
+
+  Each doubling of the cap saves about 100 ms and costs about 70 MB. With
+  64 MB geckon stays under Zed's 183 MB on the largest folder; past about
+  80 KB a file costs more to read than to open, so no cap short of the
+  whole 1.5 GB makes that folder fast again. A folder of 100,000 small
+  files needs 17 MB and is kept whole.
+- The fill runs at utility priority instead of background: there a 1 ms
+  rest lasted 48 ms. Keeping 100,000 small files takes 26 s instead of
+  157 s, and a search of other files from disk meanwhile takes 60.0 ms
+  against 60.6 ms with nothing filling; resting less often cost such a
+  search up to 78 ms, so it was not taken.
+- Left: with the cache full, each new file list still asks for the sizes
+  of every file not kept before finding that nothing fits (140-160 ms of
+  low-priority work on cargo's sources); reading from a cold disk after a
+  reboot is not measured.
+
 ## Left out on purpose
 
 Vim mode, extensions, collaboration, remote development, cloud agents, a model
