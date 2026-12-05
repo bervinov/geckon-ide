@@ -527,9 +527,8 @@ What the night did (all merged 2026-12-05, 350 tests passing):
   followed changes, changes between listing and watching missed, spellings
   in other capitals, hard links, a file replaced by an ignored folder, and
   a quadratic search for where matches sit on a 2 MB line (112 ms to
-  0.14 ms). Still open: a hard link made and removed with no event for the
-  file itself hides its later removal; git's global excludes and
-  `.gitignore` files above the folder are not watched.
+  0.14 ms). The two left open then were closed on 2026-12-05 (see "The
+  tails of stage 9" below).
 - Launch: 191 ms to 135 ms to the first frame with five tabs restored, 135
   to 130 ms with a folder and no tabs (time to the frame sent; the screen
   was locked). Tabs are parsed when first shown, a thread parses the front
@@ -572,7 +571,7 @@ What the measurements say next, in order:
    priority, a rest every 32 files) was chosen without measuring what it
    costs the foreground; measure that, then go as fast as costs nothing.
 3. On screen, in the morning: `scripts/versus.sh` against Zed for launch
-   and idle memory, with the screen unlocked.
+   and idle memory, with the screen unlocked. Still to do: it needs you.
 
 Items 1 and 2, done 2026-12-05 (merged; 353 tests; the long stress run
 300 s on two seeds, every answer right):
@@ -604,6 +603,36 @@ Items 1 and 2, done 2026-12-05 (merged; 353 tests; the long stress run
   of every file not kept before finding that nothing fits (140-160 ms of
   low-priority work on cargo's sources); reading from a cold disk after a
   reboot is not measured.
+
+#### The tails of stage 9, 2026-12-05 (356 tests)
+
+- A full cache no longer asks again for the sizes of the files it could
+  not keep: they stay in their slots, follow the folder to its next list
+  and go when the file changes. On cargo's sources at the 64 MB cap,
+  filling again after a new list takes 6.4 ms (6.3-8.9) instead of 68 ms
+  (67-75), measured in the test thread's priority; memory and search times
+  unchanged.
+- The rules outside the folder are watched: the `.gitignore` and `.ignore`
+  files of the folders above it, the global excludes file and the git
+  settings that name it, one file each, there or not, and through symbolic
+  links. FSEvents tells of each alone, nothing else of the folders they are
+  in. A change lists the folder again; a change to the settings starts a
+  new watcher, since they may name another file.
+- A hard link made from outside the folder is told of only as a change to
+  the folder the file is in, and the file's removal after it not at all
+  (tried: link made and removed, file removed, nothing told). On such a
+  change, the folder's files with another name, or changed in the last
+  10 s, are followed like other files of more than one name, so their
+  removal is found with the next change of anything else. A removal with
+  nothing else changing after it is still found only when the folder is
+  listed again.
+- Not done, by measurement: parsing the restored tabs ahead in idle time.
+  The 20 largest files of geckon's source (35,765 lines) parse in 116 ms
+  and their trees take 59 MB, about 1.7 KB a line. Parsing every restored
+  tab ahead would save 5-10 ms once per tab, the first time it is shown,
+  and cost tens of megabytes of idle memory, which is one of the measures
+  against Zed. Tabs stay parsed when first shown.
+- CI checks out with `actions/checkout@v5` (Node.js 24).
 
 ## Left out on purpose
 
