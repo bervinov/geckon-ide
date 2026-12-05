@@ -12,7 +12,8 @@ env:
 jobs:
   build:
 
-    runs-on: ubuntu-latest
+    # geckon runs on macOS only: Metal, FSEvents and the Keychain.
+    runs-on: macos-latest
 
     steps:
     - uses: actions/checkout@v4
