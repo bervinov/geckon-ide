@@ -4,8 +4,11 @@
 //! Opening a file is what a search of a large folder spends its time on:
 //! about 20 µs a file on macOS, where matching its text takes well under
 //! one, and more threads do not make the opening faster. Searches fill the
-//! cache as they read, and so does a thread of background priority after a
-//! folder is listed (`warm`).
+//! cache as they read, and so does a thread of low priority after a
+//! folder is listed (`warm`). Since the opening costs about the same
+//! whatever a file's size, per byte kept the small files save the most:
+//! the thread reads the smallest first, and when there is not room for
+//! all, a file is kept at the cost of larger ones only (see `class_of`).
 //!
 //! A kept text is used only while its file is as it was when it was read:
 //! its size, both of its times and its inode must be what the disk says
@@ -36,9 +39,17 @@ use super::MAX_SEARCHED_BYTES;
 use crate::project::compare_paths;
 
 /// How much text is kept at most. A folder of 100,000 source files holds
-/// about 15 MB of it, so this is room for very large projects; past it,
-/// what is already kept stays and the rest is read from disk each time.
-pub const DEFAULT_CAP_BYTES: usize = 256 * 1024 * 1024;
+/// about 17 MB of it, which is all kept. Past the cap the smallest files
+/// are kept and the rest read from disk each time. Measured on cargo's
+/// sources (62,206 files, 1.5 GB), a rare word searched again with the
+/// stamps checked: 1.12 s with nothing kept, 655 ms at 32 MB, 555 ms at 64,
+/// 500 ms at 96, 445 ms at 128, 355 ms at 256, which cost 87, 122, 157 and
+/// 300 MB as the system counts it from 64 MB up. What is not kept is the
+/// large files, whose reading costs more than their opening. At 64 MB the
+/// whole editor with such a folder open stays under the 183 MB Zed takes
+/// with a folder of small files; doubling the cap saves 100 ms and costs
+/// 70 MB more each time.
+pub const DEFAULT_CAP_BYTES: usize = 64 * 1024 * 1024;
 /// What keeping a file costs besides its text: its slot.
 const SLOT_COST: usize = size_of::<Slot>();
 /// A file written more recently than this is not kept. Some file systems
@@ -67,7 +78,16 @@ const STAMP_THREADS: usize = 4;
 /// that it does not compete with opening the window.
 const WARM_DELAY: Duration = Duration::from_secs(1);
 /// ...and rests this long after every few files it reads, whose texts are
-/// kept together in one piece.
+/// kept together in one piece. It runs at utility priority, where the
+/// system lets a rest of 1 ms last about 7. Measured while it read 100,000
+/// small files (`measure_what_filling_costs_the_foreground`), five rounds:
+/// a search of another 5,000 files from disk took 60.6 ms with nothing
+/// filling and 60.0 ms at this pace, 62.4 ms resting every 128 files, 65.3
+/// every 256 and 78.2 with no rest. How late a 1 ms timer fired did not
+/// change at any pace, and going to a file took 0.42 ms against 0.37,
+/// as it did at the background priority used before. Keeping all of it
+/// takes 26 s at this pace, where at background priority it took 157 s:
+/// there the system lets a rest of 1 ms last about 48.
 const WARM_PAUSE: Duration = Duration::from_millis(1);
 const WARM_STRIDE: usize = 32;
 /// The texts a search reads are kept together once they come to this much,
@@ -177,6 +197,26 @@ struct Piece {
     text: Arc<str>,
     /// How many kept files have their text in it.
     files: u32,
+    /// The class of the size of each of them: see `class_of`.
+    class: u8,
+    /// The first and last place in the list of the files in it, which
+    /// bound where to look for them when the piece is let go of whole.
+    first: u32,
+    last: u32,
+}
+
+/// Files are kept by the size of their text, in classes each twice the
+/// size of the one before: under 256 bytes, under 512, and so on. Opening
+/// a file costs about the same whatever its size, so per byte kept a small
+/// file saves more than a large one: when there is not room for all, a
+/// file is kept at the cost of files of a larger class, and never of its
+/// own class or a smaller one. A class, rather than the size itself, so
+/// that the texts of a class can be kept and let go of together, many to
+/// a piece.
+const CLASSES: usize = 16;
+
+fn class_of(len: usize) -> usize {
+    ((usize::BITS - (len >> 8).leading_zeros()) as usize).min(CLASSES - 1)
 }
 
 /// The text of a file as a search gets it: a part of a piece that is kept,
@@ -238,6 +278,9 @@ struct Folder {
     kept: usize,
     /// What the kept slots and their pieces cost.
     bytes: usize,
+    /// What the pieces of each class and their files' slots cost: the
+    /// part of `bytes` that room can be made from.
+    class_bytes: [usize; CLASSES],
     used: Instant,
 }
 
@@ -251,6 +294,7 @@ impl Folder {
             free_pieces: Vec::new(),
             kept: 0,
             bytes: 0,
+            class_bytes: [0; CLASSES],
             used: Instant::now(),
         }
     }
@@ -270,8 +314,10 @@ impl Folder {
             && let Some(piece) = place
         {
             piece.files -= 1;
+            self.class_bytes[piece.class as usize] -= SLOT_COST;
             if piece.files == 0 {
                 self.bytes -= piece.text.len();
+                self.class_bytes[piece.class as usize] -= piece.text.len();
                 *place = None;
                 self.free_pieces.push(slot.piece);
             }
@@ -325,6 +371,97 @@ impl Folder {
             }
         }
         self.slots = slots;
+        // The files of each piece are at other places now.
+        for piece in self.pieces.iter_mut().flatten() {
+            (piece.first, piece.last) = (u32::MAX, 0);
+        }
+        for (at, slot) in self.slots.iter().enumerate() {
+            if let Some(Some(piece)) = self.pieces.get_mut(slot.piece as usize) {
+                piece.first = piece.first.min(at as u32);
+                piece.last = piece.last.max(at as u32);
+            }
+        }
+    }
+
+    /// Makes room for `need` bytes more, within `budget`, by letting go of
+    /// the files of classes larger than `class`, those of the largest
+    /// first. Says whether there is room now. If letting go of all of them
+    /// would not make enough, none is let go of.
+    fn make_room(&mut self, class: usize, need: usize, budget: usize) -> bool {
+        if self.bytes + need <= budget {
+            return true;
+        }
+        let larger: usize = self.class_bytes[class + 1..].iter().sum();
+        if self.bytes - larger + need > budget {
+            return false;
+        }
+        let mut larger: Vec<(u8, u32)> = self
+            .pieces
+            .iter()
+            .enumerate()
+            .filter_map(|(at, piece)| piece.as_ref().filter(|piece| piece.class as usize > class).map(|piece| (piece.class, at as u32)))
+            .collect();
+        larger.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, at) in larger {
+            if self.bytes + need <= budget {
+                break;
+            }
+            let Some(piece) = self.pieces[at as usize].take() else {
+                continue;
+            };
+            let cost = piece.text.len() + piece.files as usize * SLOT_COST;
+            self.bytes -= cost;
+            self.class_bytes[piece.class as usize] -= cost;
+            self.kept -= piece.files as usize;
+            let mut left = piece.files;
+            for slot in &mut self.slots[piece.first as usize..=piece.last as usize] {
+                if slot.piece == at {
+                    *slot = NO_SLOT;
+                    left -= 1;
+                    if left == 0 {
+                        break;
+                    }
+                }
+            }
+            self.free_pieces.push(at);
+        }
+        true
+    }
+
+    /// Keeps the texts of `run`, files of the class `class` whose slots
+    /// say they are in a new piece, in one piece, and empties `run`.
+    fn add_piece(&mut self, class: usize, run: &mut Vec<(usize, Text)>) {
+        let at = self.free_pieces.pop().unwrap_or_else(|| {
+            self.pieces.push(None);
+            self.pieces.len() as u32 - 1
+        });
+        let text = match run.as_slice() {
+            // A file read alone is in an allocation of its own already,
+            // which is used as it is rather than copied.
+            [(_, text)] if text.start == 0 && text.end as usize == text.piece.len() => text.piece.clone(),
+            _ => {
+                let mut joined = String::with_capacity(run.iter().map(|(_, text)| text.len()).sum());
+                for (index, text) in run.iter() {
+                    self.slots[*index].start = joined.len() as u32;
+                    joined.push_str(text);
+                }
+                Arc::from(joined)
+            }
+        };
+        let (mut first, mut last) = (u32::MAX, 0);
+        let files = run.len() as u32;
+        for (index, _) in run.drain(..) {
+            self.slots[index].piece = at;
+            first = first.min(index as u32);
+            last = last.max(index as u32);
+        }
+        self.pieces[at as usize] = Some(Piece {
+            text,
+            files,
+            class: class as u8,
+            first,
+            last,
+        });
     }
 
     /// Lets go of what is kept of `path`, relative to the folder, and of
@@ -411,6 +548,12 @@ struct Pending {
     round: u32,
     /// How many times files had been forgotten before it was read.
     forgotten: u64,
+}
+
+impl Pending {
+    fn len(&self) -> usize {
+        self.text.as_ref().map_or(0, |text| text.len())
+    }
 }
 
 #[derive(Default)]
@@ -582,10 +725,11 @@ impl TextCache {
         }
     }
 
-    /// Keeps the files of `pending`, read from `files` under `root`, in one
-    /// piece: each unless files were forgotten since it was read, or there
-    /// is no room for it, in which case what was kept of it before goes
-    /// too. Says whether there was room for all.
+    /// Keeps the files of `pending`, read from `files` under `root`, a
+    /// piece for each class of size: each unless files were forgotten
+    /// since it was read, or there is no room for it even at the cost of
+    /// larger files, in which case what was kept of it before goes too.
+    /// The smallest are kept first. Says whether there was room for all.
     fn keep(&self, root: &Path, files: &Arc<Vec<PathBuf>>, pending: &mut Vec<Pending>) -> bool {
         if pending.is_empty() {
             return true;
@@ -602,77 +746,85 @@ impl TextCache {
         if folder.slots.is_empty() {
             folder.slots = vec![NO_SLOT; files.len()];
         }
-        let mut text = String::with_capacity(pending.iter().filter_map(|file| file.text.as_ref()).map(|text| text.len()).sum());
-        let mut in_piece = Vec::new();
-        let mut fits = true;
-        for file in pending.drain(..) {
-            if file.forgotten != forgotten {
-                continue;
-            }
+        let budget = self.cap.saturating_sub(others);
+        pending.retain(|file| file.forgotten == forgotten);
+        // What was kept of them before is older than what was just read.
+        for file in pending.iter() {
             folder.remove(file.index);
-            let len = file.text.as_ref().map_or(0, |text| text.len());
-            if others + folder.bytes + SLOT_COST + len > self.cap {
-                fits = false;
+        }
+        // Per byte the smallest save the most, so when there is not room
+        // for all, they are the ones kept; and once one does not fit, no
+        // larger one does.
+        pending.sort_by_key(Pending::len);
+        let mut fits = true;
+        let mut run: Vec<(usize, Text)> = Vec::new();
+        let mut run_class = 0;
+        for file in pending.drain(..) {
+            if folder.slots[file.index].is_kept() {
+                // Read twice for this piece: once is enough.
                 continue;
             }
-            let (place, start) = match &file.text {
-                None => (NOT_SEARCHED, 0),
-                Some(read) if read.is_empty() => (EMPTY, 0),
+            let len = file.len();
+            let class = class_of(len);
+            if !folder.make_room(class, SLOT_COST + len, budget) {
+                fits = false;
+                break;
+            }
+            let piece = match file.text {
+                None => NOT_SEARCHED,
+                Some(read) if read.is_empty() => EMPTY,
                 Some(read) => {
-                    let start = text.len();
-                    text.push_str(read);
-                    in_piece.push(file.index);
-                    (NEW_PIECE, start)
+                    if class != run_class && !run.is_empty() {
+                        folder.add_piece(run_class, &mut run);
+                    }
+                    run_class = class;
+                    run.push((file.index, read));
+                    folder.class_bytes[class] += SLOT_COST + len;
+                    NEW_PIECE
                 }
             };
             folder.slots[file.index] = Slot {
                 stamp: file.stamp,
-                piece: place,
-                start: start as u32,
+                piece,
+                start: 0,
                 len: len as u32,
                 round: file.round,
             };
             folder.kept += 1;
             folder.bytes += SLOT_COST + len;
         }
-        if !in_piece.is_empty() {
-            let piece = folder.free_pieces.pop().unwrap_or_else(|| {
-                folder.pieces.push(None);
-                folder.pieces.len() as u32 - 1
-            });
-            let mut files = 0;
-            for at in in_piece {
-                let slot = &mut folder.slots[at];
-                // Always so, as no file is read twice for one piece.
-                if slot.piece == NEW_PIECE {
-                    slot.piece = piece;
-                    files += 1;
-                }
-            }
-            folder.pieces[piece as usize] = Some(Piece {
-                text: Arc::from(text),
-                files,
-            });
+        if !run.is_empty() {
+            folder.add_piece(run_class, &mut run);
         }
         fits
     }
 
     /// Reads into the cache the files of `files`, under `root`, that it
-    /// does not hold yet, until `stop` says to or there is no more room.
-    /// Gives way to searches, and rests now and then: this is the work done
-    /// in the background after a folder is listed.
+    /// does not hold yet, smallest first, until `stop` says to or there is
+    /// no more room. Gives way to searches, and rests now and then: this is
+    /// the work done in the background after a folder is listed.
     pub(crate) fn fill(&self, root: &Path, files: &Arc<Vec<PathBuf>>, stop: impl Fn() -> bool) {
-        {
+        self.fill_at(root, files, Pace::BACKGROUND, stop);
+    }
+
+    /// `fill`, at `pace`.
+    pub(crate) fn fill_at(&self, root: &Path, files: &Arc<Vec<PathBuf>>, pace: Pace, stop: impl Fn() -> bool) {
+        let missing: Vec<u32> = {
             // Another folder's text goes once it has not been used for a
             // while, to make room for this one's.
             let mut state = self.state();
             state
                 .folders
                 .retain(|folder_root, folder| folder_root == root || folder.used.elapsed() < FOLDER_KEPT_FOR);
-            state.folder(root, files).used = Instant::now();
-        }
-        let mut pending = Vec::with_capacity(WARM_STRIDE);
-        for start in (0..files.len()).step_by(WARM_STRIDE) {
+            let folder = state.folder(root, files);
+            folder.used = Instant::now();
+            (0..files.len()).filter(|at| folder.slots.get(*at).is_none_or(|slot| !slot.is_kept())).map(|at| at as u32).collect()
+        };
+        let Some(order) = smallest_first(root, files, missing, &stop) else {
+            return;
+        };
+        let mut pending = Vec::with_capacity(pace.stride);
+        for stride in order.chunks(pace.stride.max(1)) {
             while self.searching.load(Ordering::SeqCst) > 0 {
                 if stop() {
                     return;
@@ -689,7 +841,7 @@ impl TextCache {
                     // next listing brings the next filling.
                     return;
                 };
-                let stride = start..(start + WARM_STRIDE).min(files.len());
+                let stride = stride.iter().map(|at| *at as usize);
                 stride.filter(|at| folder.slots.get(*at).is_none_or(|slot| !slot.is_kept())).collect()
             };
             for index in missing {
@@ -708,12 +860,69 @@ impl TextCache {
                     });
                 }
             }
+            // The files come smallest first, so once one finds no room, no
+            // later one would.
             if !self.keep(root, files, &mut pending) {
                 return;
             }
-            std::thread::sleep(WARM_PAUSE);
+            if !pace.pause.is_zero() {
+                std::thread::sleep(pace.pause);
+            }
         }
     }
+}
+
+/// How fast `fill` reads: it rests for `pause` after every `stride` files,
+/// whose texts are kept together.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pace {
+    pub stride: usize,
+    pub pause: Duration,
+}
+
+impl Pace {
+    /// The pace of the background thread.
+    pub const BACKGROUND: Self = Self {
+        stride: WARM_STRIDE,
+        pause: WARM_PAUSE,
+    };
+}
+
+/// `missing`, places in `files` under `root`, in the order they are best
+/// kept in: smallest first, since opening a file costs about the same
+/// whatever its size, so that per byte kept the small ones save the most.
+/// A file too large to be searched is kept with no text, which costs only
+/// its slot, so it comes first too, and a file not there comes last. The
+/// sizes are asked for a folder at a time, as stamps are. `None` if `stop`
+/// says to stop meanwhile.
+fn smallest_first(root: &Path, files: &[PathBuf], missing: Vec<u32>, stop: &impl Fn() -> bool) -> Option<Vec<u32>> {
+    let folder_of = |index: u32| files[index as usize].parent().unwrap_or(Path::new(""));
+    // The size and the place of each, in one number that sorts as the pair.
+    let mut sized: Vec<u64> = Vec::with_capacity(missing.len());
+    let mut at = 0;
+    while at < missing.len() {
+        if stop() {
+            return None;
+        }
+        // A run of files of one folder, which in a sorted list is all of
+        // the folder's files.
+        let folder = folder_of(missing[at]);
+        let end = missing[at..].iter().position(|index| folder_of(*index) != folder).map_or(missing.len(), |run| at + run);
+        let listing = if end - at >= LIST_AT { list_stamps(&root.join(folder)) } else { None };
+        for &index in &missing[at..end] {
+            let path = &files[index as usize];
+            let listed = listing.as_ref().and_then(|listing| listing.get(path.file_name().unwrap_or_default()));
+            let len = match listed.map(|stamp| stamp.len).or_else(|| fs::metadata(root.join(path)).ok().map(|metadata| metadata.len())) {
+                Some(len) if len > MAX_SEARCHED_BYTES => 0,
+                Some(len) => len,
+                None => u64::from(u32::MAX),
+            };
+            sized.push(len << 32 | u64::from(index));
+        }
+        at = end;
+    }
+    sized.sort_unstable();
+    Some(sized.into_iter().map(|key| key as u32).collect())
 }
 
 /// Reads a file's stamp and, unless it is too large, binary or not UTF-8,
@@ -1119,7 +1328,7 @@ struct Warmer {
 }
 
 /// Fills the shared cache with the text of `files`, under `root`, on a
-/// thread of background priority, starting a moment from now. A newer call
+/// thread of low priority, starting a moment from now. A newer call
 /// takes the place of this one. Files already kept are not read again, so
 /// calling this whenever the folder is listed costs little.
 pub fn warm(root: PathBuf, files: Arc<Vec<PathBuf>>) {
@@ -1148,10 +1357,10 @@ pub fn warm(root: PathBuf, files: Arc<Vec<PathBuf>>) {
 impl Warmer {
     fn run(&self) {
         #[cfg(target_os = "macos")]
-        // SAFETY: changes only the calling thread's own priority. Background
-        // priority also slows its reading of the disk to give way to others.
+        // SAFETY: changes only the calling thread's own priority. Utility
+        // rather than background priority: see `WARM_PAUSE`.
         unsafe {
-            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0);
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
         }
         loop {
             let (root, files, this_job) = {
@@ -1285,6 +1494,99 @@ mod tests {
         let cache = TextCache::new(cap, Duration::ZERO);
         cache.fill(&folder.root, &files, || false);
         assert_eq!(cache.held(), held);
+    }
+
+    /// A folder of files of many sizes, of which the files `small_*` take
+    /// a few kilobytes in all and the files `large_*` tens of kilobytes
+    /// each; and their list, the large ones first.
+    fn folder_of_sizes() -> (TempProject, Arc<Vec<PathBuf>>) {
+        let mut contents: Vec<(String, String)> = Vec::new();
+        for file in 0..6 {
+            contents.push((format!("large_{file}.txt"), format!("{file}").repeat(20_000 + file * 1_000)));
+        }
+        for file in 0..30 {
+            contents.push((format!("small_{file:02}.txt"), format!("small file {file}\n").repeat(1 + file % 7)));
+        }
+        let borrowed: Vec<(&str, &str)> = contents.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
+        let folder = TempProject::new(&borrowed);
+        let files = Arc::new(contents.into_iter().map(|(name, _)| PathBuf::from(name)).collect());
+        (folder, files)
+    }
+
+    /// The names of the files kept of `files`.
+    fn kept(cache: &TextCache, root: &Path, files: &Arc<Vec<PathBuf>>) -> Vec<String> {
+        let state = cache.state();
+        let slots = &state.folders[root].slots;
+        files.iter().zip(slots).filter(|(_, slot)| slot.is_kept()).map(|(file, _)| file.display().to_string()).collect()
+    }
+
+    fn small_ones(files: &[PathBuf]) -> Vec<String> {
+        files.iter().map(|file| file.display().to_string()).filter(|name| name.starts_with("small")).collect()
+    }
+
+    #[test]
+    fn when_not_all_fit_the_smallest_files_are_kept() {
+        let (folder, files) = folder_of_sizes();
+        // Room for the small files and one large one.
+        let cap = 30 * (SLOT_COST + 120) + 27_000;
+        let cache = TextCache::new(cap, Duration::ZERO);
+        cache.fill(&folder.root, &files, || false);
+        let kept = kept(&cache, &folder.root, &files);
+        assert_eq!(kept[0], "large_0.txt", "{kept:?}");
+        assert_eq!(kept[1..], small_ones(&files));
+        assert!(cache.held().bytes <= cap);
+    }
+
+    #[test]
+    fn a_large_file_read_by_a_search_does_not_push_out_small_ones() {
+        let (folder, files) = folder_of_sizes();
+        let cap = 30 * (SLOT_COST + 120) + 10_000;
+        let cache = TextCache::new(cap, Duration::ZERO);
+        cache.fill(&folder.root, &files, || false);
+        assert_eq!(kept(&cache, &folder.root, &files), small_ones(&files));
+        // Every file is read, and the large ones are not kept.
+        assert_eq!(texts(&cache, &folder.root, &files), texts(&TextCache::new(0, Duration::ZERO), &folder.root, &files));
+        assert_eq!(kept(&cache, &folder.root, &files), small_ones(&files));
+    }
+
+    #[test]
+    fn small_files_take_the_place_of_larger_ones() {
+        let (folder, files) = folder_of_sizes();
+        // Room for two large files, but not for the small ones besides.
+        let cap = 42_000;
+        let cache = TextCache::new(cap, Duration::ZERO);
+        let truth = texts(&TextCache::new(0, Duration::ZERO), &folder.root, &files);
+        // A search reads the large files first, and keeps what fits in its
+        // order: two of the large ones, then no room.
+        let mut reader = cache.reader(&folder.root, &files);
+        for at in 0..6 {
+            reader.text(at);
+            reader.keep_pending();
+        }
+        drop(reader);
+        assert_eq!(kept(&cache, &folder.root, &files), ["large_0.txt", "large_1.txt"]);
+        // The small ones then take the place of a large one, whether read
+        // by the background or by a search.
+        cache.fill(&folder.root, &files, || false);
+        let mut expected = vec!["large_0.txt".to_string()];
+        expected.extend(small_ones(&files));
+        assert_eq!(kept(&cache, &folder.root, &files), expected);
+        assert_eq!(texts(&cache, &folder.root, &files), truth);
+        assert!(cache.held().bytes <= cap);
+
+        let cache = TextCache::new(cap, Duration::ZERO);
+        let mut reader = cache.reader(&folder.root, &files);
+        for at in 0..6 {
+            reader.text(at);
+            reader.keep_pending();
+        }
+        drop(reader);
+        assert_eq!(texts(&cache, &folder.root, &files), truth);
+        assert_eq!(kept(&cache, &folder.root, &files), expected);
+        // What is kept is still right once all of it is let go of.
+        cache.forget(std::slice::from_ref(&folder.root));
+        assert_eq!(cache.held(), Held::default());
+        assert_eq!(texts(&cache, &folder.root, &files), truth);
     }
 
     #[test]

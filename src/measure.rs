@@ -418,3 +418,185 @@ fn measure_memory_of_a_large_folder() {
     memory.step("all of it let go");
     println!("{:<52} {:>8} {:>10.1}", "footprint of the whole process", "", footprint_megabytes());
 }
+
+/// The middle, lowest and highest of `runs` timings of `work`, as shown.
+fn spread(runs: usize, mut work: impl FnMut()) -> String {
+    let mut times: Vec<Duration> = (0..runs)
+        .map(|_| {
+            let start = Instant::now();
+            work();
+            start.elapsed()
+        })
+        .collect();
+    times.sort();
+    format!("{} ({}-{})", shown(times[runs / 2]), shown(times[0]), shown(times[runs - 1]))
+}
+
+/// What keeping the folder's text costs and saves at one cap: the folder
+/// `GECKON_MEASURE_FOLDER`, the cap `GECKON_MEASURE_CAP_MB` (256 if not
+/// set). One cap a run, each in a process of its own, since the memory the
+/// system counts against a process follows the most it ever took.
+#[test]
+#[ignore]
+fn measure_kept_text_at_a_cap() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use crate::search::cache::{SETTLE, TextCache};
+
+    let Some(root) = std::env::var_os("GECKON_MEASURE_FOLDER").map(std::path::PathBuf::from) else {
+        println!("GECKON_MEASURE_FOLDER names no folder; nothing measured");
+        return;
+    };
+    let cap: usize = std::env::var("GECKON_MEASURE_CAP_MB").ok().and_then(|cap| cap.parse().ok()).unwrap_or(256);
+    let files = Arc::new(crate::project::walk(&root));
+    let unsaved = std::collections::HashMap::new();
+    let matcher = crate::search::Matcher::new("unsafe impl Send for", false).unwrap();
+    give_back();
+    let before = footprint_megabytes();
+    let cache = TextCache::new(cap << 20, SETTLE);
+    let start = Instant::now();
+    cache.fill(&root, &files, || false);
+    let filled = start.elapsed();
+    let held = cache.held();
+    let footprint = footprint_megabytes() - before;
+    let search = || {
+        crate::search::search_files_in(&cache, &root, &files, &unsaved, &matcher, 2_000, &AtomicBool::new(false));
+    };
+    let stamped = spread(7, search);
+    cache.set_watched(&root, true);
+    search();
+    let watched = spread(7, search);
+    let after = footprint_megabytes() - before;
+    println!(
+        "cap {cap} MB, {} files: kept {} files, counted {:.1} MB; footprint {footprint:.1} MB once filled, {after:.1} MB after searching; filled in {}; searched again {stamped}; watched {watched}",
+        files.len(),
+        held.files,
+        held.bytes as f64 / 1_048_576.,
+        shown(filled),
+    );
+}
+
+/// Sets the priority of the calling thread, as macOS knows it.
+fn set_priority(class: libc::qos_class_t) {
+    // SAFETY: changes only the calling thread's own priority.
+    unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
+}
+
+/// The value at `fraction` of the way through `times`, which are sorted.
+fn at_fraction(times: &[Duration], fraction: f64) -> Duration {
+    times.get(((times.len() as f64 - 1.) * fraction).round() as usize).copied().unwrap_or_default()
+}
+
+/// What filling the kept text in the background costs the foreground, at
+/// several paces and priorities, while it reads 100,000 small files: going
+/// to a file (on all cores), searching another folder of 5,000 files from
+/// disk, and how late a 1 ms timer fires on a thread of its own; and how
+/// long each takes to keep them all. `GECKON_MEASURE_ROUNDS` rounds (5 if
+/// not set), each going through every pace once, so that whatever else the
+/// machine does falls on all of them alike. Each figure is the median of
+/// the rounds' medians, with the lowest and highest of them.
+#[test]
+#[ignore]
+fn measure_what_filling_costs_the_foreground() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use libc::qos_class_t::{QOS_CLASS_BACKGROUND, QOS_CLASS_DEFAULT, QOS_CLASS_USER_INTERACTIVE, QOS_CLASS_UTILITY};
+
+    use crate::search::cache::{DEFAULT_CAP_BYTES, Pace, SETTLE, TextCache};
+
+    let folder = TempProject::new(&[]);
+    make_repository(&folder, 100_000);
+    let other = TempProject::new(&[]);
+    make_repository(&other, 5_000);
+    std::thread::sleep(SETTLE);
+    let files = Arc::new(crate::project::walk(&folder.root));
+    let other_files = Arc::new(crate::project::walk(&other.root));
+    let rounds: usize = std::env::var("GECKON_MEASURE_ROUNDS").ok().and_then(|rounds| rounds.parse().ok()).unwrap_or(5);
+    // Long enough for a few dozen searches; a filling that takes longer is
+    // stopped there, and its time told from how far it got.
+    let window = Duration::from_secs(4);
+    let pace = |stride, pause_micros| Pace { stride, pause: Duration::from_micros(pause_micros) };
+    let paces = [
+        ("nothing filling", None, Pace::BACKGROUND),
+        ("background, 1 ms rest every 32 files", Some(QOS_CLASS_BACKGROUND), pace(32, 1_000)),
+        ("background, no rest", Some(QOS_CLASS_BACKGROUND), pace(32, 0)),
+        ("utility, 1 ms rest every 32 files", Some(QOS_CLASS_UTILITY), pace(32, 1_000)),
+        ("utility, 1 ms rest every 128 files", Some(QOS_CLASS_UTILITY), pace(128, 1_000)),
+        ("utility, 1 ms rest every 256 files", Some(QOS_CLASS_UTILITY), pace(256, 1_000)),
+        ("utility, 1 ms rest every 512 files", Some(QOS_CLASS_UTILITY), pace(512, 1_000)),
+        ("utility, no rest", Some(QOS_CLASS_UTILITY), pace(32, 0)),
+        ("default, no rest", Some(QOS_CLASS_DEFAULT), pace(32, 0)),
+    ];
+    let matcher = crate::search::Matcher::new("needle_of_hay", false).unwrap();
+    let unsaved = std::collections::HashMap::new();
+    // The foreground's own thread, as the window's main thread is.
+    set_priority(QOS_CLASS_USER_INTERACTIVE);
+    // For each pace, each round: go to file, a search, the timer's
+    // lateness at the median and at 99%, and the time to keep everything.
+    let mut figures: Vec<Vec<[Duration; 5]>> = vec![Vec::new(); paces.len()];
+    for _ in 0..rounds {
+        for (index, (_, priority, pace)) in paces.iter().enumerate() {
+            let cache = TextCache::new(DEFAULT_CAP_BYTES, SETTLE);
+            let stop = AtomicBool::new(false);
+            let filled = AtomicBool::new(priority.is_none());
+            let started = Instant::now();
+            let (mut going, mut searching, mut late, fill_time) = std::thread::scope(|scope| {
+                let filler = priority.map(|priority| {
+                    let (cache, stop, filled, root, files) = (&cache, &stop, &filled, &folder.root, &files);
+                    scope.spawn(move || {
+                        set_priority(priority);
+                        cache.fill_at(root, files, *pace, || stop.load(Ordering::SeqCst));
+                        filled.store(true, Ordering::SeqCst);
+                        started.elapsed()
+                    })
+                });
+                let timer = scope.spawn(|| {
+                    set_priority(QOS_CLASS_USER_INTERACTIVE);
+                    let mut late = Vec::new();
+                    while !stop.load(Ordering::SeqCst) {
+                        let start = Instant::now();
+                        std::thread::sleep(Duration::from_millis(1));
+                        late.push(start.elapsed().saturating_sub(Duration::from_millis(1)));
+                    }
+                    late
+                });
+                let (mut going, mut searching) = (Vec::new(), Vec::new());
+                // While the filling runs, and no longer than the window.
+                while started.elapsed() < window && (going.is_empty() || !filled.load(Ordering::SeqCst)) {
+                    for _ in 0..5 {
+                        let start = Instant::now();
+                        crate::picker::match_files(&files, "mod12file");
+                        going.push(start.elapsed());
+                    }
+                    let start = Instant::now();
+                    let nothing_kept = TextCache::new(0, SETTLE);
+                    crate::search::search_files_in(&nothing_kept, &other.root, &other_files, &unsaved, &matcher, 2_000, &AtomicBool::new(false));
+                    searching.push(start.elapsed());
+                }
+                stop.store(true, Ordering::SeqCst);
+                let fill_time = filler.map(|filler| filler.join().unwrap());
+                (going, searching, timer.join().unwrap(), fill_time)
+            });
+            going.sort();
+            searching.sort();
+            late.sort();
+            // Kept in the time it ran, and so how long all would take.
+            let kept = cache.held().files.max(1);
+            let all = fill_time.map_or(Duration::ZERO, |time| time.mul_f64(files.len() as f64 / kept as f64));
+            figures[index].push([at_fraction(&going, 0.5), at_fraction(&searching, 0.5), at_fraction(&late, 0.5), at_fraction(&late, 0.99), all]);
+        }
+    }
+    println!("\nWhat filling costs the foreground, 100,000 small files, {rounds} rounds");
+    println!("{:<40} {:>22} {:>22} {:>22} {:>22} {:>22}", "", "go to file", "search 5,000 files", "1 ms timer: late", "late, 99%", "keeping all takes");
+    for (index, (name, _, _)) in paces.iter().enumerate() {
+        let mut line = format!("{name:<40}");
+        for figure in 0..5 {
+            let mut times: Vec<Duration> = figures[index].iter().map(|round| round[figure]).collect();
+            times.sort();
+            line += &format!(" {:>22}", format!("{} ({}-{})", shown(times[rounds / 2]), shown(times[0]), shown(times[rounds - 1])));
+        }
+        println!("{line}");
+    }
+}
