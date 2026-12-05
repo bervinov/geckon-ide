@@ -319,7 +319,7 @@ impl Buffer {
     /// Where the bracket pairing with the one at `offset` is, when the
     /// syntax tree knows.
     pub fn bracket_partner(&self, offset: usize) -> Option<usize> {
-        self.syntax.as_ref()?.bracket_partner(offset)
+        self.syntax.as_ref()?.bracket_partner(&self.rope, offset)
     }
 
     pub fn len(&self) -> usize {

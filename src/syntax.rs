@@ -5,10 +5,11 @@
 //! every edit, and colours are looked up only for the bytes on screen, so
 //! neither typing nor scrolling depends on the size of the file.
 
+use std::cell::{Cell, Ref, RefCell};
 use std::cmp::Reverse;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use crate::theme::Role;
 
@@ -323,6 +324,13 @@ impl Language {
         })
     }
 
+    /// Compiles the highlight query now, so that the first text in the
+    /// language does not wait for it. Meant for a thread of its own: the
+    /// query of a large language such as Rust takes some 8 ms to compile.
+    pub fn load_ahead(&self) {
+        self.loaded();
+    }
+
     /// The compiled grammar and query, or `None` if the query does not fit
     /// the grammar. The tests check that this never happens.
     fn loaded(&self) -> Option<&Loaded> {
@@ -345,35 +353,125 @@ impl Language {
     }
 }
 
+/// A tree parsed ahead on another thread, waiting for the buffer that
+/// shows the text it was parsed from.
+enum Ahead {
+    /// Nothing has been parsed ahead, or not yet.
+    Waiting,
+    Parsed {
+        language: &'static str,
+        text: String,
+        tree: Tree,
+    },
+    /// The time for it is past: a tree parsed now would never be taken.
+    Closed,
+}
+
+static PARSED_AHEAD: Mutex<Ahead> = Mutex::new(Ahead::Waiting);
+
+/// Parses the file at `path` on the calling thread, for the buffer that
+/// will show it to take the tree rather than parse the text itself. Meant
+/// for the file the window opens with, on a thread of its own while the
+/// application starts: parsing a file of several thousand lines takes some
+/// 20 ms, which the first frame would otherwise wait for. Whether a tree
+/// was parsed: a folder, or a file in no language geckon highlights, has none.
+pub fn parse_ahead(path: &Path) -> bool {
+    let Some(language) = Language::for_path(path) else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    if text.len() > MAX_HIGHLIGHTED_BYTES {
+        return false;
+    }
+    let Some(loaded) = language.loaded() else {
+        return false;
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&loaded.grammar).is_err() {
+        return false;
+    }
+    let Some(tree) = parser.parse(&text, None) else {
+        return false;
+    };
+    let mut ahead = PARSED_AHEAD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !matches!(*ahead, Ahead::Waiting) {
+        return false;
+    }
+    *ahead = Ahead::Parsed { language: language.name, text, tree };
+    true
+}
+
+/// Lets go of a tree parsed ahead that no buffer has taken, such as one of
+/// a file that changed in the meantime, and of any parsed from now on.
+pub fn stop_parsing_ahead() {
+    *PARSED_AHEAD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Ahead::Closed;
+}
+
+/// The tree parsed ahead, if it was parsed from just this text in this
+/// language. A tree parsed from the same bytes by the same grammar is the
+/// tree the text would have, whichever file they came from.
+fn take_parsed_ahead(language: &Language, rope: &Rope) -> Option<Tree> {
+    let mut ahead = PARSED_AHEAD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Ahead::Parsed { language: name, text, .. } = &*ahead else {
+        return None;
+    };
+    if *name != language.name || *rope != text.as_str() {
+        return None;
+    }
+    match std::mem::replace(&mut *ahead, Ahead::Closed) {
+        Ahead::Parsed { tree, .. } => Some(tree),
+        _ => None,
+    }
+}
+
 /// The syntax tree of one text, kept in step with its edits.
+///
+/// A file's text is parsed only when something about it is first asked,
+/// most often its colours for the first frame that shows it. A tab brought
+/// back with the session is then parsed when it is shown, and the window
+/// does not wait at launch for the parse of every tab behind the one in
+/// front: each takes 5 to 10 ms for a file of a few thousand lines.
 pub struct Syntax {
     language: &'static Language,
     loaded: &'static Loaded,
-    parser: Parser,
-    tree: Option<Tree>,
+    parser: RefCell<Parser>,
+    tree: RefCell<Option<Tree>>,
+    /// The text has not been parsed yet. Until it is, edits need not be
+    /// told to a tree: the first parse reads the text as it is by then.
+    put_off: Cell<bool>,
 }
 
 impl Syntax {
     pub fn new(language: &'static Language, rope: &Rope) -> Option<Self> {
-        let loaded = language.loaded()?;
-        let mut parser = Parser::new();
-        parser.set_language(&loaded.grammar).ok()?;
-        let mut syntax = Self {
-            language,
-            loaded,
-            parser,
-            tree: None,
-        };
-        syntax.parse(rope);
+        let syntax = Self::unparsed(language)?;
+        syntax.tree(rope);
         Some(syntax)
     }
 
-    /// The syntax of a file, if its language is known and it is small enough.
+    /// Like [`Self::new`], but the text is parsed only when the tree is
+    /// first needed.
+    fn unparsed(language: &'static Language) -> Option<Self> {
+        let loaded = language.loaded()?;
+        let mut parser = Parser::new();
+        parser.set_language(&loaded.grammar).ok()?;
+        Some(Self {
+            language,
+            loaded,
+            parser: RefCell::new(parser),
+            tree: RefCell::new(None),
+            put_off: Cell::new(true),
+        })
+    }
+
+    /// The syntax of a file, if its language is known and it is small
+    /// enough. Its text is parsed when the tree is first needed.
     pub fn for_path(path: &Path, rope: &Rope) -> Option<Self> {
         if rope.len_bytes() > MAX_HIGHLIGHTED_BYTES {
             return None;
         }
-        Self::new(Language::for_path(path)?, rope)
+        Self::unparsed(Language::for_path(path)?)
     }
 
     pub fn language(&self) -> &'static Language {
@@ -384,6 +482,9 @@ impl Syntax {
     /// bytes, giving `after`. Only the part of the tree the edit touched is
     /// parsed again.
     pub fn edit(&mut self, before: &Rope, after: &Rope, range: Range<usize>, new_len: usize) {
+        if self.put_off.get() {
+            return;
+        }
         self.note_edit(before, after, range, new_len);
         self.parse(after);
     }
@@ -391,7 +492,7 @@ impl Syntax {
     /// Tells the tree of an edit without parsing yet, for when more edits
     /// follow at once. [`Self::parse`] is to be called after the last.
     pub fn note_edit(&mut self, before: &Rope, after: &Rope, range: Range<usize>, new_len: usize) {
-        if let Some(tree) = &mut self.tree {
+        if let Some(tree) = self.tree.get_mut() {
             let new_end = range.start + new_len;
             tree.edit(&InputEdit {
                 start_byte: range.start,
@@ -404,22 +505,47 @@ impl Syntax {
         }
     }
 
+    /// Brings the tree up to date with the edits it was told of. A text
+    /// not parsed yet stays so until the tree is needed.
     pub fn parse(&mut self, rope: &Rope) {
+        if !self.put_off.get() {
+            self.parse_now(rope);
+        }
+    }
+
+    /// Parses `rope`, again from the tree there is, if any.
+    fn parse_now(&self, rope: &Rope) {
         let mut read = |offset: usize, _: Point| {
             let (chunk, chunk_start, _, _) = rope.chunk_at_byte(offset);
             &chunk.as_bytes()[offset - chunk_start..]
         };
+        let old = self.tree.borrow();
         let tree = self
             .parser
-            .parse_with_options(&mut read, self.tree.as_ref(), None);
-        self.tree = tree;
+            .borrow_mut()
+            .parse_with_options(&mut read, old.as_ref(), None);
+        drop(old);
+        *self.tree.borrow_mut() = tree;
+    }
+
+    /// The tree of `rope`, parsed first if it has not been yet, unless it
+    /// was parsed ahead.
+    fn tree(&self, rope: &Rope) -> Ref<'_, Option<Tree>> {
+        if self.put_off.replace(false) {
+            match take_parsed_ahead(self.language, rope) {
+                Some(tree) => *self.tree.borrow_mut() = Some(tree),
+                None => self.parse_now(rope),
+            }
+        }
+        self.tree.borrow()
     }
 
     /// Where the bracket that pairs with the one at `offset` is, if the
     /// tree has that bracket as a piece of syntax with a partner beside it.
     /// Costs in proportion to the depth of the tree, not to the text.
-    pub fn bracket_partner(&self, offset: usize) -> Option<usize> {
-        let bracket = self.tree.as_ref()?.root_node().descendant_for_byte_range(offset, offset + 1)?;
+    pub fn bracket_partner(&self, rope: &Rope, offset: usize) -> Option<usize> {
+        let tree = self.tree(rope);
+        let bracket = tree.as_ref()?.root_node().descendant_for_byte_range(offset, offset + 1)?;
         if bracket.is_named() || bracket.byte_range() != (offset..offset + 1) {
             return None;
         }
@@ -446,7 +572,8 @@ impl Syntax {
     /// not to the text.
     pub fn tokens(&self, rope: &Rope, range: Range<usize>) -> Vec<Token> {
         let mut tokens = vec![Token::Plain; range.len()];
-        let Some(tree) = &self.tree else {
+        let tree = self.tree(rope);
+        let Some(tree) = tree.as_ref() else {
             return tokens;
         };
         let mut cursor = QueryCursor::new();
@@ -609,5 +736,44 @@ mod tests {
         // A range that starts inside a token still gets that token's colour.
         assert_eq!(syntax.tokens(&rope, 11..12), [Token::Keyword]);
         assert_eq!(syntax.tokens(&rope, 5..5), []);
+    }
+
+    #[test]
+    fn a_file_is_parsed_when_first_asked_about() {
+        let path = Path::new("a.rs");
+        let before = Rope::from_str("fn a() {}\n");
+        let mut syntax = Syntax::for_path(path, &before).unwrap();
+        assert!(syntax.put_off.get() && syntax.tree.borrow().is_none());
+        // An edit before the first parse leaves nothing to update: the
+        // parse reads the text as it is by then.
+        let mut after = before.clone();
+        after.insert(0, "// note\n");
+        syntax.edit(&before, &after, 0..0, 8);
+        assert!(syntax.put_off.get());
+        let fresh = Syntax::new(Language::for_path(path).unwrap(), &after).unwrap();
+        assert_eq!(syntax.tokens(&after, 0..after.len_bytes()), fresh.tokens(&after, 0..after.len_bytes()));
+        assert_eq!(syntax.tokens(&after, 0..2), [Token::Comment; 2]);
+        assert!(!syntax.put_off.get());
+    }
+
+    #[test]
+    fn a_tree_parsed_ahead_is_taken_only_for_its_own_text() {
+        let text = "fn parsed_ahead() { let only_here = 1; }\n";
+        let folder = crate::project::testing::TempProject::new(&[("ahead.rs", text)]);
+        let path = folder.path("ahead.rs");
+        assert!(parse_ahead(&path));
+        let is_waiting = || matches!(*PARSED_AHEAD.lock().unwrap(), Ahead::Parsed { .. });
+        assert!(is_waiting());
+
+        let other = Rope::from_str("fn parsed_ahead() {}\n");
+        let syntax = Syntax::for_path(&path, &other).unwrap();
+        assert_eq!(syntax.tokens(&other, 0..2), [Token::Keyword; 2]);
+        assert!(is_waiting(), "a tree of other text was taken");
+
+        let same = Rope::from_str(text);
+        let syntax = Syntax::for_path(&path, &same).unwrap();
+        let fresh = Syntax::new(Language::for_path(&path).unwrap(), &same).unwrap();
+        assert_eq!(syntax.tokens(&same, 0..text.len()), fresh.tokens(&same, 0..text.len()));
+        assert!(matches!(*PARSED_AHEAD.lock().unwrap(), Ahead::Closed));
     }
 }

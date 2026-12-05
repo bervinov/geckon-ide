@@ -444,7 +444,7 @@ impl Sorter {
         linked.retain(|relative, inode| {
             // What is there in its place may be an ignored folder, which
             // nothing is told of either.
-            let there = std::fs::symlink_metadata(root.join(&*relative)).is_ok_and(|found| found.is_file());
+            let there = std::fs::symlink_metadata(root.join(relative)).is_ok_and(|found| found.is_file());
             if !there {
                 note(batch, seen, relative, Now::Gone, true);
                 left.insert(*inode, relative.clone());

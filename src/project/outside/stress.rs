@@ -479,8 +479,8 @@ fn marked_in(batch: &Batch) -> Option<u64> {
 
 /// The answers found with nothing kept, over the folder listed afresh.
 struct Truth {
-    files: Vec<PathBuf>,
-    texts: Vec<Option<Arc<String>>>,
+    files: Arc<Vec<PathBuf>>,
+    texts: Vec<Option<String>>,
     found: Vec<FileMatches>,
     /// The same with few matches allowed, where a search stops early.
     found_few: Vec<FileMatches>,
@@ -491,19 +491,19 @@ fn matchers() -> Vec<Matcher> {
 }
 
 /// Searches through `cache` as find in files does.
-fn search(cache: &TextCache, root: &Path, files: &[PathBuf], matcher: &Matcher, limit: usize) -> FileMatches {
+fn search(cache: &TextCache, root: &Path, files: &Arc<Vec<PathBuf>>, matcher: &Matcher, limit: usize) -> FileMatches {
     search_files_in(cache, root, files, &HashMap::new(), matcher, limit, &AtomicBool::new(false))
 }
 
 impl Truth {
     fn now(root: &Path, matchers: &[Matcher]) -> Self {
-        let files = walk(root);
+        let files = Arc::new(walk(root));
         // A cache that keeps nothing reads every file from disk each time.
         let nothing = || TextCache::new(0, Duration::ZERO);
         let texts = {
             let cache = nothing();
             let mut reader = cache.reader(root, &files);
-            (0..files.len()).map(|at| reader.text(at)).collect()
+            (0..files.len()).map(|at| reader.text(at).map(|text| text.to_string())).collect()
         };
         let found = matchers.iter().map(|matcher| search(&nothing(), root, &files, matcher, NO_LIMIT)).collect();
         let found_few = matchers.iter().map(|matcher| search(&nothing(), root, &files, matcher, 7)).collect();
@@ -512,12 +512,23 @@ impl Truth {
 
     /// Where `cache` answers otherwise: the file, and how.
     fn differs(&self, cache: &TextCache, root: &Path, matchers: &[Matcher]) -> Option<(PathBuf, String)> {
+        let shown = |text: Option<&str>| text.map(|text| text.chars().take(80).collect::<String>());
         let mut reader = cache.reader(root, &self.files);
         for (at, truth) in self.texts.iter().enumerate() {
             let kept = reader.text(at);
             if kept.as_deref() != truth.as_deref() {
-                let shown = |text: Option<&String>| text.map(|text| text.chars().take(80).collect::<String>());
                 return Some((self.files[at].clone(), format!("its text is {:?}, on disk {:?}", shown(kept.as_deref()), shown(truth.as_deref()))));
+            }
+        }
+        drop(reader);
+        // The same files in another order, which is not sorted: what is
+        // kept is carried over to it, and must be the same.
+        let reversed: Arc<Vec<PathBuf>> = Arc::new(self.files.iter().rev().cloned().collect());
+        let mut reader = cache.reader(root, &reversed);
+        for (at, truth) in self.texts.iter().rev().enumerate() {
+            let kept = reader.text(at);
+            if kept.as_deref() != truth.as_deref() {
+                return Some((reversed[at].clone(), format!("listed out of order, its text is {:?}, on disk {:?}", shown(kept.as_deref()), shown(truth.as_deref()))));
             }
         }
         drop(reader);
@@ -783,7 +794,7 @@ fn run_in_a_window(seed: u64, length: Duration, cx: &mut gpui::TestAppContext) -
         until("the mark to be listed", cx, &|cx| project.read_with(cx, |project, _| project.files().binary_search(&marked).is_ok()));
         let listed = project.read_with(cx, |project, _| project.files());
         let truth = Truth::now(&root, &matchers);
-        if *listed != truth.files {
+        if *listed != *truth.files {
             let extra: Vec<&PathBuf> = listed.iter().filter(|file| !truth.files.contains(file)).collect();
             let missing: Vec<&PathBuf> = truth.files.iter().filter(|file| !listed.contains(file)).collect();
             let path = extra.first().or(missing.first()).map(|path| path.to_path_buf()).unwrap_or_default();

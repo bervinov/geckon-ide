@@ -50,7 +50,7 @@ mod tools;
 mod watcher;
 mod workspace;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use futures::StreamExt;
 
@@ -69,6 +69,7 @@ fn main() {
         crash::install(crash::log_beside(&session));
     }
     let path = std::env::args_os().nth(1).map(PathBuf::from);
+    warm_syntax(path.as_deref());
 
     // Files and folders opened from the Finder, or dropped on the Dock icon,
     // arrive as addresses rather than as arguments, possibly before the
@@ -133,6 +134,8 @@ fn main() {
         )
         .expect("failed to open the main window");
         startup_log::mark("first frame laid out");
+        // The file in front has taken its tree, if it was the file parsed.
+        syntax::stop_parsing_ahead();
         startup_log::finish_when_shown(cx);
         cx.activate(true);
         cx.spawn(async move |cx| {
@@ -156,18 +159,74 @@ fn main() {
 /// Loads the fonts the first frame is drawn with on a thread of its own,
 /// while AppKit gets the application going on the main thread. Loading them
 /// there, in the middle of laying out the first frame, took 3 to 4 ms of the
-/// launch. The code's font is the one the settings name, read here again
+/// launch. Each is then used once to lay out and draw the printable ASCII
+/// characters, the drawings thrown away, which reads the rest of what the
+/// system needs of the font: that took another 1 to 2 ms of the first
+/// frame. The code's font is the one the settings name, read here again
 /// because the main thread reads them only later.
 fn warm_fonts(app: &Application) {
     let text_system = app.text_system();
-    let code_font = settings::default_file().map(|file| settings::Settings::load(&file).0.font_family);
+    let settings = settings::default_file().map(|file| settings::Settings::load(&file).0);
+    let code_font = settings.as_ref().map(|settings| settings.font_family.clone());
+    let code_size = settings.map_or(13., |settings| settings.font_size);
     std::thread::Builder::new()
         .name("fonts".into())
         .spawn(move || {
-            for family in fonts_of_first_frame(code_font) {
-                text_system.resolve_font(&gpui::font(family));
+            let families = fonts_of_first_frame(code_font);
+            for family in &families {
+                text_system.resolve_font(&gpui::font(family.clone()));
             }
             startup_log::mark("fonts loaded");
+            // The panels' text is 12 and 13 points. A Retina display draws
+            // at twice the points; another scale costs only what it did.
+            let mut sizes = vec![12., 13.];
+            if !sizes.contains(&code_size) {
+                sizes.push(code_size);
+            }
+            for family in &families {
+                for &size in &sizes {
+                    text_system.warm_up(&gpui::font(family.clone()), gpui::px(size), 2., WARM_TEXT);
+                }
+            }
+            startup_log::mark("fonts warmed");
+        })
+        .ok();
+}
+
+/// The printable ASCII characters, which most of the first frame is.
+const WARM_TEXT: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+/// Gets the syntax of the files the window opens with ready on a thread of
+/// its own, while AppKit gets the application going on the main thread:
+/// the one asked for, or else the tabs the session brings back. The file in
+/// front is parsed here, for its buffer to take the tree, and the highlight
+/// query of each file's language compiled. The main thread would otherwise
+/// do both in the middle of making the first frame, some 20 ms for a file of
+/// several thousand lines and 8 ms for Rust's query. A query that is being
+/// compiled here when it is wanted there is waited for, not compiled twice;
+/// a tree not ready in time is parsed there again.
+fn warm_syntax(path: Option<&Path>) {
+    let path = path.map(Path::to_path_buf);
+    let session = session::default_file();
+    std::thread::Builder::new()
+        .name("syntax".into())
+        .spawn(move || {
+            let (front, rest) = match path {
+                Some(path) => (Some(path), Vec::new()),
+                None => match session.as_deref().and_then(session::Session::load) {
+                    Some(session) => (session.active, session.tabs.into_iter().chain(session.beside).collect()),
+                    None => (None, Vec::new()),
+                },
+            };
+            if front.as_deref().is_some_and(syntax::parse_ahead) {
+                startup_log::mark("front file parsed");
+            }
+            for file in rest {
+                if let Some(language) = syntax::Language::for_path(&file) {
+                    language.load_ahead();
+                }
+            }
+            startup_log::mark("languages loaded");
         })
         .ok();
 }

@@ -167,6 +167,34 @@ impl TextSystem {
         );
     }
 
+    /// Added for geckon: lays out `text` in `font` at `font_size` and draws
+    /// each of its glyphs once at `scale_factor`, throwing the drawings away,
+    /// so that the system has read the font's files and tables before the
+    /// first frame asks for them. Meant for a thread of its own at launch.
+    pub fn warm_up(&self, font: &Font, font_size: Pixels, scale_factor: f32, text: &str) {
+        let font_id = self.resolve_font(font);
+        let runs = [FontRun {
+            len: text.len(),
+            font_id,
+        }];
+        let layout = self
+            .platform_text_system
+            .layout_line(text, font_size, &runs);
+        for run in &layout.runs {
+            for glyph in &run.glyphs {
+                let params = RenderGlyphParams {
+                    font_id: run.font_id,
+                    glyph_id: glyph.id,
+                    font_size,
+                    subpixel_variant: Point::default(),
+                    scale_factor,
+                    is_emoji: glyph.is_emoji,
+                };
+                self.rasterize_glyph(&params).ok();
+            }
+        }
+    }
+
     /// Get the bounding box for the given font and font size.
     /// A font's bounding box is the smallest rectangle that could enclose all glyphs
     /// in the font. superimposed over one another.

@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) mod cache;
@@ -187,7 +188,7 @@ pub struct FileMatches {
 /// took twice as long (see `ROADMAP.md`).
 pub fn search_files(
     root: &Path,
-    files: &[PathBuf],
+    files: &Arc<Vec<PathBuf>>,
     unsaved: &HashMap<PathBuf, String>,
     query: &Matcher,
     limit: usize,
@@ -200,7 +201,7 @@ pub fn search_files(
 pub fn search_files_in(
     cache: &TextCache,
     root: &Path,
-    files: &[PathBuf],
+    files: &Arc<Vec<PathBuf>>,
     unsaved: &HashMap<PathBuf, String>,
     query: &Matcher,
     limit: usize,
@@ -218,7 +219,7 @@ pub fn search_files_in(
             None => match texts.text(index) {
                 Some(text) => {
                     from_disk = text;
-                    from_disk.as_str()
+                    &*from_disk
                 }
                 None => continue,
             },
@@ -539,10 +540,12 @@ mod tests {
             ("src/b.rs", "// Needle here and needle there\n"),
             ("image.bin", "needle\0binary"),
         ]);
-        let files: Vec<PathBuf> = ["image.bin", "src/a.rs", "src/b.rs", "src/gone.rs"]
-            .iter()
-            .map(PathBuf::from)
-            .collect();
+        let files: Arc<Vec<PathBuf>> = Arc::new(
+            ["image.bin", "src/a.rs", "src/b.rs", "src/gone.rs"]
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+        );
         let cancelled = AtomicBool::new(false);
         let needle = Matcher::new("needle", false).unwrap();
         let found = search_files(&folder.root, &files, &HashMap::new(), &needle, 99, &cancelled);
@@ -588,11 +591,11 @@ mod tests {
         // Nothing waits to be kept: these files were all written just now.
         let cache = TextCache::new(64 * 1024 * 1024, std::time::Duration::ZERO);
         let needle = Matcher::new("needle", false).unwrap();
-        let search = |cache: &TextCache, files: &[PathBuf]| -> Vec<String> {
+        let search = |cache: &TextCache, files: &Arc<Vec<PathBuf>>| -> Vec<String> {
             let found = search_files_in(cache, &folder.root, files, &HashMap::new(), &needle, 99, &AtomicBool::new(false));
             found.matches.iter().map(|m| format!("{}:{} {}", m.path.display(), m.line, m.text)).collect()
         };
-        let listed = crate::project::walk(&folder.root);
+        let listed = Arc::new(crate::project::walk(&folder.root));
         let first = search(&cache, &listed);
         assert_eq!(first, ["src/file_03.rs:2 let needle = 3;", "src/file_07.rs:2 let needle = 7;"]);
         // What .gitignore leaves out is neither searched nor kept.
@@ -608,7 +611,7 @@ mod tests {
         // Searched with the list from before the changes, as happens until
         // the folder is listed again.
         assert_eq!(search(&cache, &listed), ["src/file_01.rs:2 let needle = 1;"]);
-        let listed = crate::project::walk(&folder.root);
+        let listed = Arc::new(crate::project::walk(&folder.root));
         let second = search(&cache, &listed);
         assert_eq!(second, ["src/file_01.rs:2 let needle = 1;", "src/file_12.rs:1 let needle = 12;"]);
         // The same as a search that keeps nothing from before.

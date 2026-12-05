@@ -606,7 +606,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let folder = TempProject::new(&[("a.rs", "one"), ("sub/b.rs", "two")]);
-        let files = vec![PathBuf::from("a.rs"), PathBuf::from("sub/b.rs")];
+        let files = Arc::new(vec![PathBuf::from("a.rs"), PathBuf::from("sub/b.rs")]);
         let cache = Arc::new(TextCache::new(DEFAULT_CAP_BYTES, Duration::ZERO));
         let watcher = Watcher::start_with(&folder.root, {
             let (cache, root) = (cache.clone(), folder.root.clone());
@@ -626,7 +626,7 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "the cache was never told");
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(cache.reader(&folder.root, &files).text(0).as_deref().map(String::as_str), Some("three"));
+        assert_eq!(cache.reader(&folder.root, &files).text(0).as_deref(), Some("three"));
 
         // When the system has lost track, the whole folder goes.
         cache.fill(&folder.root, &files, || false);
@@ -729,7 +729,7 @@ mod tests {
     }
 
     fn text_of(cache: &crate::search::TextCache, folder: &crate::project::testing::TempProject, path: &str) -> Option<String> {
-        let files = [PathBuf::from(path)];
+        let files = Arc::new(vec![PathBuf::from(path)]);
         cache.reader(&folder.root, &files).text(0).map(|text| text.to_string())
     }
 

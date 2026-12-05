@@ -62,6 +62,13 @@ without its examples, and with these changes:
   identifier does not ask AppKit about its tab group or tabbed windows.
   Asking made AppKit build a tab group for the window, about 10 ms of the
   launch, for a window that can never be tabbed.
+- `src/platform/mac/window.rs`, `MacWindow::open`: a normal or floating
+  window comes on screen at once, without the zoom AppKit animates a new
+  window in with. Starting that animation took some 5 ms of the launch.
+- `src/text_system.rs`, `TextSystem::warm_up` (new): lays out a text in a
+  font and draws each of its glyphs once, throwing the drawings away, so
+  that geckon can have the system read the fonts of the first frame on a
+  thread of its own while the application starts.
 - `src/frame_stats.rs`, `on_startup`, with calls in `metal_renderer.rs`,
   `platform/mac/window.rs` and `window.rs`: geckon's startup log is told
   when the shaders are loaded, the pipelines and the renderer made, the
