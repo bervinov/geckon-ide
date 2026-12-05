@@ -22,9 +22,11 @@ Each step says what to do, then what to look at. Keys are the defaults.
    at the window's edge? Make the window narrow, then wide.
 2. Cmd-Shift-O and open `/tmp/geckon-walk`. **Look:** the file
    tree, the empty editor area, the status bar. Anything misaligned?
-3. Cmd-Shift-P, type `theme`, switch the theme a few times. **Look:** does
-   any text become hard to read in one of them? Panels that keep the old
-   colour?
+3. Cmd-Shift-P, type `theme`, choose Switch Theme, and go down the list of
+   32 with the arrows: each shows as you reach it. **Look:** does any text
+   become hard to read in one of them? Panels that keep the old colour?
+   Which do you like, and which would you drop? Escape puts back the one
+   there was.
 
 ## 2. Editing (6 min)
 

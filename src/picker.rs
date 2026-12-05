@@ -40,6 +40,9 @@ pub enum PickerEvent {
     Chosen(usize),
     /// The text typed over a list that is looked up as it is typed.
     Asked(String),
+    /// The choice the keys are on changed, to this one: for a list whose
+    /// choices are shown as they are gone through, such as the themes.
+    Highlighted(usize),
 }
 
 enum Kind {
@@ -141,6 +144,26 @@ impl Picker {
         Self::new(kind, placeholder, cx)
     }
 
+    /// Puts the keys on the choice at `index` of the items, if it is listed.
+    pub fn highlight(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Kind::Choices { matches, .. } = &self.kind
+            && let Some(row) = matches.iter().position(|item| *item == index)
+        {
+            self.selected = row;
+            self.scroll.scroll_to_item(row, ScrollStrategy::Center);
+            cx.notify();
+        }
+    }
+
+    /// Says which choice the keys are on now.
+    fn tell_highlighted(&self, cx: &mut Context<Self>) {
+        if let Kind::Choices { matches, looked_up: false, .. } = &self.kind
+            && let Some(index) = matches.get(self.selected)
+        {
+            cx.emit(PickerEvent::Highlighted(*index));
+        }
+    }
+
     /// Replaces the list of a picker made with [`Self::lookup`].
     pub fn set_choices(&mut self, found: Vec<String>, cx: &mut Context<Self>) {
         if let Kind::Choices { items, matches, .. } = &mut self.kind {
@@ -223,6 +246,7 @@ impl Picker {
         self.query = query;
         self.selected = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.tell_highlighted(cx);
         cx.notify();
     }
 
@@ -249,6 +273,7 @@ impl Picker {
         let count = matches.len() as isize;
         self.selected = (self.selected as isize + step).rem_euclid(count) as usize;
         self.scroll.scroll_to_item(self.selected, ScrollStrategy::Top);
+        self.tell_highlighted(cx);
         cx.notify();
     }
 
@@ -926,6 +951,7 @@ mod tests {
                     PickerEvent::Named(name) => format!("named {name}"),
                     PickerEvent::Chosen(index) => format!("chose {index}"),
                     PickerEvent::Asked(query) => format!("asked {query}"),
+                    PickerEvent::Highlighted(index) => format!("at {index}"),
                 });
             })
             .detach();

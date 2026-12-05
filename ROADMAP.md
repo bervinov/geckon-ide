@@ -699,6 +699,49 @@ and the message outside any test.
 Left for after: Go's `go test` and Jest read; a test at the cursor of an
 npm project, which needs to know the project's test runner.
 
+### 11. Themes (done 2026-12-05)
+
+Why: geckon had two themes, both in the colours of One Dark, so it looked
+like many editors. You asked for about thirty. Each of about a hundred
+colours written by hand for thirty themes would be three thousand numbers
+to keep right; so a theme is a few colours chosen by eye, and the rest is
+worked out from them, with the contrast the tests already ask for made
+sure of, not hoped for.
+
+| Part | Done when |
+|---|---|
+| A theme is data | A ground, a text colour, an accent, nine colours of code and red, green and yellow; the panels, bars, tints, line numbers and the terminal's sixteen colours are worked out from them; a colour that would be hard to read is moved towards the text until it is not. The two themes there are stay exactly as they are |
+| About thirty themes | Of our own, dark and light, each with a name; none copies another editor's theme |
+| Choosing one | Switch Theme opens a list of them all with "auto" first; moving through it shows each at once, Escape puts back the one there was, Enter keeps it in the settings. The settings file and screen take any theme by name |
+| Under test | Every theme passes the contrast checks the two had to: text, glanced-at text, line numbers, tints, the terminal's colours, and the parts of the window told apart |
+
+What was done (367 tests passing):
+
+- `src/theme/specs.rs`: 32 themes, 19 dark and 13 light: the two there
+  were (unchanged, colour for colour), Graphite, Gecko, Midnight, Ember,
+  Deep Sea, Plum, Moss, Carbon, Dusk, Copper, Aurora, Sakura, Arctic, Ink,
+  Coffee, Forest, Violet Night, High Contrast Dark; Paper, Sand, Snow,
+  Mint, Rose, Lavender, Sky, Cream, Stone, Sage, Dawn, High Contrast
+  Light. Each is 14 colours; the 100 roles are worked out once, at the
+  first colour asked for.
+- What is worked out is made readable, not hoped to be: a colour short of
+  the contrast its role needs is moved towards the text's end until it
+  has it, and a tint is made fainter until the text under it reads. On a
+  ground too dark to darken, panels and bars are lightened instead. A
+  light theme's highlights use a clearer yellow than its text does, which
+  would come out brown.
+- Switch Theme lists them all, "auto" first, on the one in force; the
+  arrows and typing show each at once, Escape puts back the one there was,
+  Enter keeps it. The settings file and screen take every name.
+- Under test: the contrast checks over all 32, each name and title once,
+  no two alike in ground and accent, dark grounds dark and light ones
+  light, the list with its preview, Escape and Enter, and the settings.
+- Looked at, but not in geckon: a page that draws a small geckon window in
+  each theme from the worked-out colours, looked over in a browser; one
+  fault found there (brown highlights in light themes) and mended. How they
+  look in the app itself is for you to see (`docs/walkthrough.md`, step 3).
+  `cargo test -- --ignored print_the_themes --nocapture` prints them all.
+
 ## Left out on purpose
 
 Vim mode, extensions, collaboration, remote development, cloud agents, a model

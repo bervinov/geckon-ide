@@ -6,56 +6,104 @@
 //! nothing keeps a colour of its own.
 
 use std::cell::Cell;
+use std::sync::LazyLock;
 
 use gpui::{Rgba, WindowAppearance};
 
-/// A set of colours.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Theme {
-    #[default]
-    Dark,
-    Light,
+mod specs;
+
+/// A set of colours: one of [`Theme::all`], by its place among them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Theme(u8);
+
+impl Theme {
+    /// The dark theme geckon has always had, and the light one.
+    pub const DARK: Theme = Theme(0);
+    pub const LIGHT: Theme = Theme(1);
+
+    /// Every theme, the two first.
+    pub fn all() -> impl Iterator<Item = Theme> {
+        (0..specs::SPECS.len() as u8).map(Theme)
+    }
+
+    /// The name the settings file knows it by.
+    pub fn name(self) -> &'static str {
+        specs::SPECS[self.0 as usize].name
+    }
+
+    /// The name it is shown by.
+    pub fn title(self) -> &'static str {
+        specs::SPECS[self.0 as usize].title
+    }
+
+    /// Whether its ground is dark.
+    pub fn is_dark(self) -> bool {
+        specs::SPECS[self.0 as usize].dark
+    }
+
+    pub fn named(name: &str) -> Option<Theme> {
+        Theme::all().find(|theme| theme.name() == name)
+    }
 }
 
 /// The theme the settings ask for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
-    #[default]
-    Dark,
-    Light,
-    /// Whichever the system is set to.
+    Fixed(Theme),
+    /// The dark theme or the light one, as the system is set.
     Auto,
 }
 
+impl Default for Choice {
+    fn default() -> Self {
+        Choice::Fixed(Theme::DARK)
+    }
+}
+
 impl Choice {
-    /// The names the settings file knows the choices by.
-    pub const NAMES: [(&'static str, Choice); 3] = [("dark", Choice::Dark), ("light", Choice::Light), ("auto", Choice::Auto)];
+    /// Every name the settings file takes: each theme's, then "auto".
+    pub const NAMES: &'static [&'static str] = specs::NAMES;
 
     pub fn named(name: &str) -> Option<Choice> {
-        Self::NAMES.iter().find(|(known, _)| *known == name).map(|(_, choice)| *choice)
+        match name {
+            "auto" => Some(Choice::Auto),
+            name => Theme::named(name).map(Choice::Fixed),
+        }
     }
 
     pub fn name(self) -> &'static str {
-        Self::NAMES.iter().find(|(_, choice)| *choice == self).map_or("dark", |(name, _)| name)
+        match self {
+            Choice::Fixed(theme) => theme.name(),
+            Choice::Auto => "auto",
+        }
     }
 
     /// The theme this choice comes to while the system looks as `system` says.
     pub fn theme(self, system: WindowAppearance) -> Theme {
         match self {
-            Choice::Dark => Theme::Dark,
-            Choice::Light => Theme::Light,
+            Choice::Fixed(theme) => theme,
             Choice::Auto => match system {
-                WindowAppearance::Light | WindowAppearance::VibrantLight => Theme::Light,
-                WindowAppearance::Dark | WindowAppearance::VibrantDark => Theme::Dark,
+                WindowAppearance::Light | WindowAppearance::VibrantLight => Theme::LIGHT,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => Theme::DARK,
             },
         }
     }
 }
 
+/// Every theme's colours, worked out once: by theme, then by role.
+static PALETTES: LazyLock<Vec<[u32; Role::COUNT]>> = LazyLock::new(|| {
+    Theme::all()
+        .map(|theme| match theme {
+            Theme::DARK | Theme::LIGHT => std::array::from_fn(|index| Role::ALL[index].written(theme == Theme::DARK)),
+            theme => specs::palette(&specs::SPECS[theme.0 as usize]),
+        })
+        .collect()
+});
+
 thread_local! {
     // Everything is drawn on one thread, and a test has a thread of its own,
     // so one test's theme is never another's.
-    static CURRENT: Cell<Theme> = const { Cell::new(Theme::Dark) };
+    static CURRENT: Cell<Theme> = const { Cell::new(Theme::DARK) };
 }
 
 /// Makes `theme` the one colours are taken from, from the next frame on.
@@ -79,7 +127,8 @@ pub fn rgba(role: Role) -> Rgba {
 }
 
 /// Lists the roles: for each its name, then its colour in the dark theme and
-/// in the light one, as red, green, blue and opacity.
+/// in the light one geckon has always had, as red, green, blue and opacity.
+/// The other themes work theirs out (see `specs`).
 macro_rules! roles {
     ($($(#[$doc:meta])* $name:ident = $dark:literal, $light:literal;)*) => {
         /// What a colour is for.
@@ -89,15 +138,20 @@ macro_rules! roles {
         }
 
         impl Role {
-            /// Every role, for looking them all over.
-            #[cfg(test)]
+            /// Every role, in order.
             pub const ALL: &'static [Role] = &[$(Role::$name,)*];
+            pub const COUNT: usize = Role::ALL.len();
+
+            /// The colour in the first two themes, as written here.
+            const fn written(self, dark: bool) -> u32 {
+                match self {
+                    $(Role::$name => if dark { $dark } else { $light },)*
+                }
+            }
 
             /// The colour in `theme`, as 0xRRGGBBAA.
-            pub const fn value(self, theme: Theme) -> u32 {
-                match (self, theme) {
-                    $((Role::$name, Theme::Dark) => $dark, (Role::$name, Theme::Light) => $light,)*
-                }
+            pub fn value(self, theme: Theme) -> u32 {
+                PALETTES[theme.0 as usize][self as usize]
             }
         }
     };
@@ -347,11 +401,11 @@ mod tests {
             (LineRemoved, Background),
         ];
         let ansi = Role::ANSI.iter().map(|color| (*color, TerminalBackground));
-        for theme in [Theme::Dark, Theme::Light] {
+        for theme in Theme::all() {
             let check = |pairs: &[(Role, Role)], least: f32| {
                 for (text, ground) in pairs {
                     let found = contrast(text.value(theme), ground.value(theme));
-                    assert!(found >= least, "{theme:?}: {text:?} on {ground:?} is {found:.2}, under {least}");
+                    assert!(found >= least, "{}: {text:?} on {ground:?} is {found:.2}, under {least}", theme.name());
                 }
             };
             check(&read, 6.);
@@ -359,7 +413,7 @@ mod tests {
             check(&seen, 2.4);
             // The terminal's black is the ground itself in the dark theme,
             // as it is in every terminal, so it is left out there.
-            let ansi: Vec<(Role, Role)> = ansi.clone().filter(|(color, _)| *color != Ansi0 || theme == Theme::Light).collect();
+            let ansi: Vec<(Role, Role)> = ansi.clone().filter(|(color, _)| *color != Ansi0 || !theme.is_dark()).collect();
             check(&ansi, 2.9);
         }
     }
@@ -368,48 +422,89 @@ mod tests {
     fn text_shows_through_the_tints_laid_over_it() {
         use Role::*;
         let tints = [Selection, Occurrence, SearchMatch, ActiveSearchMatch, MatchingBracket, AiEdit, ConflictOurs, ConflictTheirs, DiffAdded, DiffRemoved, StoppedLine];
-        for theme in [Theme::Dark, Theme::Light] {
+        for theme in Theme::all() {
             for tint in tints {
                 let ground = over(tint.value(theme), Background.value(theme));
                 let found = contrast(Text.value(theme), ground);
                 // The match a search stands on is the strongest tint, and
                 // still leaves the text under it easy to read.
                 let least = if tint == ActiveSearchMatch { 4.5 } else { 6. };
-                assert!(found >= least, "{theme:?}: text under {tint:?} is {found:.2}");
+                assert!(found >= least, "{}: text under {tint:?} is {found:.2}", theme.name());
                 // And the tint itself can be told from the bare ground.
                 let apart = contrast(ground, Background.value(theme));
-                assert!(apart >= 1.04, "{theme:?}: {tint:?} is {apart:.3} from the ground");
+                assert!(apart >= 1.04, "{}: {tint:?} is {apart:.3} from the ground", theme.name());
             }
             // The parts of the window can be told from each other.
             // The match a search stands on is told from the others.
             let (on, others) = (over(ActiveSearchMatch.value(theme), Background.value(theme)), over(SearchMatch.value(theme), Background.value(theme)));
-            assert!(contrast(on, others) >= 1.25, "{theme:?}: the current match is {:.3} from the others", contrast(on, others));
+            assert!(contrast(on, others) >= 1.25, "{}: the current match is {:.3} from the others", theme.name(), contrast(on, others));
             for (one, other) in [(Background, CurrentLine), (Panel, Hover), (Panel, Selected), (Popup, Selected), (Bar, Background)] {
                 let apart = contrast(one.value(theme), other.value(theme));
-                assert!(apart >= 1.04, "{theme:?}: {one:?} and {other:?} are {apart:.3} apart");
+                assert!(apart >= 1.04, "{}: {one:?} and {other:?} are {apart:.3} apart", theme.name());
             }
         }
     }
 
     #[test]
     fn the_theme_in_force_is_the_one_set() {
-        assert_eq!(current(), Theme::Dark);
+        assert_eq!(current(), Theme::DARK);
         assert_eq!(rgb(Role::Background), gpui::rgb(0x1e1f22));
-        set(Theme::Light);
+        set(Theme::LIGHT);
         assert_eq!(rgb(Role::Background), gpui::rgb(0xfafafa));
         assert_eq!(rgba(Role::ScrollbarThumb), gpui::rgba(0x0000002e));
         assert_eq!(Role::Ansi1.channels(), (0xc4, 0x41, 0x34));
-        set(Theme::Dark);
+        set(Theme::DARK);
         assert_eq!(Role::Ansi1.channels(), (0xe0, 0x6c, 0x75));
 
-        assert_eq!(Choice::named("light"), Some(Choice::Light));
+        let light = Choice::Fixed(Theme::LIGHT);
+        assert_eq!(Choice::named("light"), Some(light));
         assert_eq!(Choice::named("neon"), None);
         assert_eq!(Choice::Auto.name(), "auto");
-        assert_eq!(Choice::Auto.theme(WindowAppearance::Light), Theme::Light);
-        assert_eq!(Choice::Auto.theme(WindowAppearance::VibrantDark), Theme::Dark);
-        assert_eq!(Choice::Light.theme(WindowAppearance::Dark), Theme::Light);
+        assert_eq!(Choice::Auto.theme(WindowAppearance::Light), Theme::LIGHT);
+        assert_eq!(Choice::Auto.theme(WindowAppearance::VibrantDark), Theme::DARK);
+        assert_eq!(light.theme(WindowAppearance::Dark), Theme::LIGHT);
+        let gecko = Theme::named("gecko").unwrap();
+        assert_eq!((gecko.title(), gecko.is_dark(), Choice::named("gecko").unwrap().name()), ("Gecko", true, "gecko"));
+        set(gecko);
+        assert_ne!(rgb(Role::Background), gpui::rgb(0x1e1f22));
+        set(Theme::DARK);
         // Every role has a colour that is not see-through by accident.
-        assert!(Role::ALL.iter().all(|role| role.value(Theme::Dark) & 0xff != 0 && role.value(Theme::Light) & 0xff != 0));
+        assert!(Theme::all().all(|theme| Role::ALL.iter().all(|role| role.value(theme) & 0xff != 0)));
+    }
+
+    #[test]
+    fn there_are_thirty_two_themes_each_named_once_and_of_its_own() {
+        let themes: Vec<Theme> = Theme::all().collect();
+        assert_eq!(themes.len(), 32);
+        assert_eq!(themes.iter().filter(|theme| theme.is_dark()).count(), 19);
+        // The settings take every theme by its name, and "auto".
+        let names: Vec<&str> = themes.iter().map(|theme| theme.name()).chain(["auto"]).collect();
+        assert_eq!(names, Choice::NAMES);
+        let titles: std::collections::HashSet<&str> = themes.iter().map(|theme| theme.title()).collect();
+        assert_eq!(titles.len(), 32);
+        // No two look the same: their grounds and accents differ.
+        let looks: std::collections::HashSet<(u32, u32)> = themes.iter().map(|theme| (Role::Background.value(*theme), Role::Accent.value(*theme))).collect();
+        assert_eq!(looks.len(), 32);
+        // A dark theme's ground is dark and a light one's light.
+        for theme in themes {
+            let ground = luminance(Role::Background.value(theme));
+            assert_eq!(ground < 0.2, theme.is_dark(), "{}: ground {ground:.2}", theme.name());
+        }
+    }
+
+    /// Prints every theme's colours as JSON, for a page that shows them
+    /// side by side: `cargo test -- --ignored print_the_themes --nocapture`.
+    #[test]
+    #[ignore]
+    fn print_the_themes() {
+        let themes: Vec<serde_json::Value> = Theme::all()
+            .map(|theme| {
+                let colours: serde_json::Map<String, serde_json::Value> =
+                    Role::ALL.iter().map(|role| (format!("{role:?}"), format!("#{:08x}", role.value(theme)).into())).collect();
+                serde_json::json!({"name": theme.name(), "title": theme.title(), "dark": theme.is_dark(), "colours": colours})
+            })
+            .collect();
+        println!("THEMES {}", serde_json::Value::Array(themes));
     }
 
     #[test]

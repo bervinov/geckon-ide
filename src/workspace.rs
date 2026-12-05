@@ -289,6 +289,8 @@ enum Naming {
 enum Choosing {
     /// Things the language server offers to do at the cursor.
     CodeActions(Vec<CodeAction>),
+    /// The themes, "auto" first, each shown as the keys reach it.
+    Theme(Vec<crate::theme::Choice>),
     /// A file of the folder, to send along with the next message to the AI.
     ChatFile,
     /// A folder that was open lately, to open again.
@@ -2808,7 +2810,10 @@ impl Workspace {
             match event {
                 PickerEvent::Dismissed => {
                     this.naming = None;
-                    this.choosing = None;
+                    // A theme only looked at gives way to the one there was.
+                    if matches!(this.choosing.take(), Some(Choosing::Theme(_))) {
+                        Settings::get(cx).apply(cx);
+                    }
                 }
                 PickerEvent::Chosen(index) => this.chosen(*index, window, cx),
                 // The list is being looked up as the query is typed: the
@@ -2816,6 +2821,16 @@ impl Workspace {
                 PickerEvent::Asked(query) => {
                     this.picker = Some(picker.clone());
                     this.find_symbols(query, window, cx);
+                    return;
+                }
+                PickerEvent::Highlighted(index) => {
+                    this.picker = Some(picker.clone());
+                    if let Some(Choosing::Theme(choices)) = &this.choosing
+                        && let Some(choice) = choices.get(*index)
+                    {
+                        crate::theme::set(choice.theme(window.appearance()));
+                        cx.refresh_windows();
+                    }
                     return;
                 }
                 PickerEvent::OpenFile(path) => {
@@ -2866,6 +2881,11 @@ impl Workspace {
                 if let Some(symbol) = symbols.get(index) {
                     self.language_servers
                         .update(cx, |servers, cx| servers.go_to_symbol(symbol, cx));
+                }
+            }
+            Some(Choosing::Theme(choices)) => {
+                if let Some(choice) = choices.get(index) {
+                    self.keep_theme(*choice, cx);
                 }
             }
             Some(Choosing::RecentFolder(folders)) => {
@@ -3154,16 +3174,42 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Goes on to the next theme, dark, light, then whichever the system
-    /// is set to, and writes the choice to the settings.
-    fn switch_theme(&mut self, cx: &mut Context<Self>) {
-        use crate::theme::Choice;
+    /// Lists the themes, "auto" first, with the one in force chosen; each
+    /// is shown as the keys reach it.
+    fn switch_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::theme::{Choice, Theme};
+        let choices: Vec<Choice> = std::iter::once(Choice::Auto).chain(Theme::all().map(Choice::Fixed)).collect();
+        let labels = choices
+            .iter()
+            .map(|choice| match choice {
+                Choice::Auto => "Auto".to_string(),
+                Choice::Fixed(theme) => theme.title().to_string(),
+            })
+            .collect();
+        let details = choices
+            .iter()
+            .map(|choice| match choice {
+                Choice::Auto => "geckon Dark or Light, as the system is set".to_string(),
+                Choice::Fixed(theme) if theme.is_dark() => "dark".to_string(),
+                Choice::Fixed(_) => "light".to_string(),
+            })
+            .collect();
+        let now = Settings::get(cx).theme;
+        let picker = cx.new(|cx| {
+            let mut picker = Picker::detailed_choices(labels, details, "Choose a theme…", cx);
+            if let Some(at) = choices.iter().position(|choice| *choice == now) {
+                picker.highlight(at, cx);
+            }
+            picker
+        });
+        self.show_picker(picker, window, cx);
+        self.choosing = Some(Choosing::Theme(choices));
+    }
+
+    /// Keeps a theme: in force, and written to the settings.
+    fn keep_theme(&mut self, choice: crate::theme::Choice, cx: &mut Context<Self>) {
         let mut settings = Settings::get(cx);
-        settings.theme = match settings.theme {
-            Choice::Dark => Choice::Light,
-            Choice::Light => Choice::Auto,
-            Choice::Auto => Choice::Dark,
-        };
+        settings.theme = choice;
         if let Some(file) = cx.try_global::<SettingsFile>().map(|file| file.0.clone()) {
             let name = serde_json::json!(settings.theme.name());
             if let Err(cause) = settings.save_value(&file, "theme", name) {
@@ -4320,7 +4366,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(None, cx)))
             .on_action(cx.listener(|this, _: &ToggleSoftWrap, _, cx| this.toggle_soft_wrap(cx)))
             .on_action(cx.listener(|this, _: &ToggleInlayHints, _, cx| this.toggle_inlay_hints(cx)))
-            .on_action(cx.listener(|this, _: &SwitchTheme, _, cx| this.switch_theme(cx)))
+            .on_action(cx.listener(|this, _: &SwitchTheme, window, cx| this.switch_theme(window, cx)))
             // Files dropped on the window from outside are opened, unless
             // something in it, as the chat does, takes them for itself.
             .on_drop(cx.listener(|this, dropped: &gpui::ExternalPaths, window, cx| {
@@ -7018,20 +7064,38 @@ mod tests {
         cx.simulate_keystrokes("cmd-0");
         assert_eq!(size(&mut cx), usual);
 
-        // The theme goes round dark, light and the system's, is kept in the
-        // settings, and gives the colours from the next frame on.
+        // Switch Theme lists the themes, "auto" first, on the one in force;
+        // each shows as the keys reach it, Escape puts back the one there
+        // was, and Enter keeps one in the settings.
         use crate::theme::{self, Choice, Role, Theme};
-        let switch = |cx: &mut VisualTestContext| {
-            cx.dispatch_action(SwitchTheme);
-            cx.run_until_parked();
-            (cx.update(|_, cx| Settings::get(cx).theme), theme::current())
-        };
-        assert_eq!((theme::current(), theme::rgb(Role::Background)), (Theme::Dark, gpui::rgb(0x1e1f22)));
-        assert_eq!(switch(&mut cx), (Choice::Light, Theme::Light));
+        let in_force = |cx: &mut VisualTestContext| (cx.update(|_, cx| Settings::get(cx).theme), theme::current());
+        assert_eq!((theme::current(), theme::rgb(Role::Background)), (Theme::DARK, gpui::rgb(0x1e1f22)));
+        cx.dispatch_action(SwitchTheme);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down");
+        assert_eq!(in_force(&mut cx), (Choice::Fixed(Theme::DARK), Theme::LIGHT));
         assert_eq!(theme::rgb(Role::Background), gpui::rgb(0xfafafa));
-        assert_eq!(Settings::load(&state.path("settings.json")).0.theme, Choice::Light);
-        assert_eq!(switch(&mut cx).0, Choice::Auto);
-        assert_eq!(switch(&mut cx), (Choice::Dark, Theme::Dark));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(in_force(&mut cx), (Choice::Fixed(Theme::DARK), Theme::DARK));
+        cx.dispatch_action(SwitchTheme);
+        cx.run_until_parked();
+        cx.simulate_input("graphite");
+        let graphite = Theme::named("graphite").unwrap();
+        assert_eq!(theme::current(), graphite);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(in_force(&mut cx), (Choice::Fixed(graphite), graphite));
+        assert_eq!(Settings::load(&state.path("settings.json")).0.theme, Choice::Fixed(graphite));
+        // The list opens on the one in force; up from it is light, then
+        // dark, then auto.
+        cx.dispatch_action(SwitchTheme);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("up up up enter");
+        // Auto follows the system, which a test window says is light.
+        assert_eq!(in_force(&mut cx), (Choice::Auto, Theme::LIGHT));
+        cx.dispatch_action(SwitchTheme);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(in_force(&mut cx), (Choice::Fixed(Theme::DARK), Theme::DARK));
         // Wrapping long lines is switched the same way.
         cx.simulate_keystrokes("alt-z");
         assert!(cx.update(|_, cx| Settings::get(cx).soft_wrap));

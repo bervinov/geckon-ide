@@ -47,7 +47,7 @@ struct Row {
 }
 
 const ROWS: &[Row] = &[
-    Row { key: "theme", label: "Theme", about: "Dark, light, or as the system is set.", kind: Kind::OneOf(&["dark", "light", "auto"]) },
+    Row { key: "theme", label: "Theme", about: "One of 32, dark and light, or \"auto\" for as the system is set. Switch Theme shows them all.", kind: Kind::OneOf(crate::theme::Choice::NAMES) },
     Row { key: "font_family", label: "Font", about: "The font of the code, by family name.", kind: Kind::Typed },
     Row { key: "font_size", label: "Text size", about: "In points. Cmd-+ and Cmd-- change it too.", kind: Kind::Steps(8., 40., 1.) },
     Row { key: "soft_wrap", label: "Wrap long lines", about: "Carry a line too long for the view on in the rows under it.", kind: Kind::Switch },

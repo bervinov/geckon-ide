@@ -66,7 +66,7 @@ impl Default for Settings {
             auto_save: false,
             blame: true,
             sticky_scroll: true,
-            theme: theme::Choice::Dark,
+            theme: theme::Choice::Fixed(theme::Theme::DARK),
             soft_wrap: false,
             inlay_hints: true,
             ai_model: ai::MODEL.to_string(),
@@ -151,7 +151,7 @@ impl Settings {
             Value::Null => {}
             name => match name.as_str().and_then(theme::Choice::named) {
                 Some(choice) => settings.theme = choice,
-                None => return Err("\"theme\" must be \"dark\", \"light\" or \"auto\"".to_string()),
+                None => return Err(format!("\"theme\" must be one of {}", theme::Choice::NAMES.join(", "))),
             },
         }
         match &saved["ai_summarise_at_tokens"] {
@@ -258,8 +258,9 @@ mod tests {
         assert!(!Settings::default().soft_wrap);
         assert!(!Settings::parse(r#"{"inlay_hints": false}"#).unwrap().inlay_hints);
         assert!(Settings::default().inlay_hints);
-        assert_eq!(custom.theme, theme::Choice::Dark);
-        assert_eq!(Settings::parse(r#"{"theme": "light"}"#).unwrap().theme, theme::Choice::Light);
+        assert_eq!(custom.theme, theme::Choice::Fixed(theme::Theme::DARK));
+        assert_eq!(Settings::parse(r#"{"theme": "light"}"#).unwrap().theme, theme::Choice::Fixed(theme::Theme::LIGHT));
+        assert_eq!(Settings::parse(r#"{"theme": "gecko"}"#).unwrap().theme.name(), "gecko");
         assert_eq!(Settings::parse(r#"{"theme": "auto"}"#).unwrap().theme, theme::Choice::Auto);
         assert_eq!(custom.font_family, defaults.font_family);
         assert_eq!(custom.line_height(), 23.);
@@ -291,7 +292,7 @@ mod tests {
         assert_eq!(error(r#"{"font_size": 500}"#), "\"font_size\" must be a number from 6 to 72");
         assert_eq!(error(r#"{"format_on_save": "yes"}"#), "\"format_on_save\" must be true or false");
         assert_eq!(error(r#"{"font_family": ""}"#), "\"font_family\" must be a non-empty string");
-        assert_eq!(error(r#"{"theme": "neon"}"#), "\"theme\" must be \"dark\", \"light\" or \"auto\"");
-        assert_eq!(error(r#"{"theme": 1}"#), "\"theme\" must be \"dark\", \"light\" or \"auto\"");
+        assert!(error(r#"{"theme": "neon"}"#).starts_with("\"theme\" must be one of dark, light, graphite, gecko,"));
+        assert!(error(r#"{"theme": 1}"#).ends_with("contrast-light, auto"));
     }
 }

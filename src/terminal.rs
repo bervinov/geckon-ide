@@ -514,9 +514,9 @@ fn pasted_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 /// A colour made fainter: a third of the way to the ground it is on, which
 /// is towards black in the dark theme and towards white in the light one.
 fn dim(color: Rgb) -> Rgb {
-    let fainter = |value: u8| match theme::current() {
-        theme::Theme::Dark => (u16::from(value) * 2 / 3) as u8,
-        theme::Theme::Light => (u16::from(value) * 2 / 3 + 85) as u8,
+    let fainter = |value: u8| match theme::current().is_dark() {
+        true => (u16::from(value) * 2 / 3) as u8,
+        false => (u16::from(value) * 2 / 3 + 85) as u8,
     };
     Rgb {
         r: fainter(color.r),
