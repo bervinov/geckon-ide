@@ -11,7 +11,8 @@ left is yours: the walk through the app (`docs/walkthrough.md`), the
 on-screen benchmark and a day of use (stage 5), and signing and updates
 (stage 6). Of stage 7, the agent's debugger is done; stage 8, the agent
 saving its work and running the tests until they pass, is done. Under way:
-stage 9, twice as fast as Zed. Then a test panel for the user.
+stage 9, twice as fast as Zed, done but for the comparison on screen.
+Stage 10, a test panel for the user, is done.
 
 ## Where geckon stands
 
@@ -25,7 +26,7 @@ measurements.
 | Languages | tree-sitter colours for 14 languages; LSP for Rust, Go, C/C++, Python, TypeScript: completion, hover, rename, format, quick fixes, references, problems list | language extensions |
 | Git | changes, side-by-side diff, commit of files or single changes, discard or revert one change, branches, push/pull/fetch and fetch in the background, blame, history of the branch and of a file, merge conflicts, stash | rebase, a graph of branches |
 | Debugging | DAP with LLDB: breakpoints with conditions and hit counts, stepping, variables, run to cursor, stdin | other adapters tested for real |
-| AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), saving its own edits, the tests run and their failures read (Cargo, pytest; npm as text) with a cap per turn, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching | checks against a real model, a test panel for the user |
+| AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), saving its own edits, the tests run and their failures read (Cargo, pytest; npm as text) with a cap per turn, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching | checks against a real model |
 | App | settings file and screen, start screen, own keys, themes, session, terminal, benchmark harness, headless measurements, recovery of unsaved text, crash log, optional auto-save | updates, signing |
 
 ## What the survey found
@@ -389,9 +390,7 @@ Done:
 
 What is left, and why:
 
-- A test panel for the user, with the same failures listed and a click to
-  the line, and a Run Tests command. The reading of the output is there;
-  this is the panel and its keys.
+- A test panel for the user: done in stage 10.
 - Not tried with a real model: how often it saves, tests and stops by
   itself is for the day of use to show.
 - Jest, Go and others are not read, only shown. Go's `go test` is the next
@@ -633,6 +632,49 @@ Items 1 and 2, done 2026-12-05 (merged; 353 tests; the long stress run
   and cost tens of megabytes of idle memory, which is one of the measures
   against Zed. Tabs stay parsed when first shown.
 - CI checks out with `actions/checkout@v5` (Node.js 24).
+
+### 10. Tests for the user (done 2026-12-05)
+
+Why: stage 8 taught the assistant to run the tests and read what failed,
+but the user still runs them in the terminal and reads a page of output.
+The reading is done and under test; what is missing is the user's way in.
+It is also what the day of use will lean on most after the editor itself.
+
+What done looks like:
+
+| Part | Done when | Why |
+|---|---|---|
+| A Tests panel in the side bar | It shows the last run: how it went and how long it took, then each failure with where it failed and what it said; a click or Enter goes to the line; Escape goes back to the file | The failures are a list to work through, as the problems are |
+| Run Tests (Cmd-Shift-T), Stop | Everything is saved first, as for debugging, so that what is tested is what is on screen; the run is off the main thread and can be stopped; the panel counts the seconds while it runs | Tests take long enough to want to keep typing, or to give up on |
+| Compiler errors as places | When the code does not build, each error is a row with its place, like a failure | It is the most common reason a run says nothing about the tests |
+| pytest's lines | A pytest failure has its line, read from the traceback, not only its file | Without the line a click only opens the file |
+| The assistant's runs shown too | A run the assistant makes shows in the panel as the user's would | One place for what fails, whoever ran the tests |
+
+Left for after: running the one test at the cursor, Go's `go test` and
+Jest read as Cargo and pytest are.
+
+Done (362 tests passing):
+
+- `src/tests_panel.rs`: the Tests panel in the side bar, its switch in the
+  status bar ("Tests", "Tests …", "Tests ✓", "Tests ✕ 2"), Run Tests
+  (Cmd-Shift-T), Stop Tests and Show Tests in the Debug and View menus and
+  the palette. A run saves every tab first, as debugging does, keeps the
+  keyboard in the file, counts the seconds, and stops with all it started
+  when asked or after 30 minutes. A failure's message shows under it and
+  folds away with the left arrow; Enter or a click on any of its lines
+  goes to the place.
+- Compiler errors are failures of their own, with their place and the
+  code the compiler showed; the assistant is told what it was told before.
+- pytest failures have their line, taken from the traceback's last line in
+  the test's own file, for tests in classes as well.
+- The assistant's runs show in the panel, marked as its own; a run of the
+  user's going on is not pushed aside by them.
+- Under test: the reading of both kinds of output, a stopped run, and the
+  window with real cargo on a small crate: an unsaved line is saved and
+  seen by the tests, typing goes on during the run, and a click on the
+  failure lands on its line.
+- Not looked at on screen: the walkthrough (`docs/walkthrough.md`, step 14)
+  now covers the panel.
 
 ## Left out on purpose
 

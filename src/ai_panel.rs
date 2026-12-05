@@ -480,6 +480,10 @@ pub enum AiPanelEvent {
     PickFile,
     /// The user wants to go through what the assistant changed.
     Review,
+    /// The assistant has begun running the tests, with this command.
+    TestsBegan(String),
+    /// The assistant's run of the tests has ended.
+    TestsRan(crate::tests_panel::Ran),
 }
 
 /// A file the assistant changed in its last turn that changed any, as it

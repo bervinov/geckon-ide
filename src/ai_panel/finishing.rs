@@ -13,7 +13,7 @@ use futures::channel::oneshot;
 use gpui::{App, AppContext, Context, Entity, Task, WeakEntity};
 use serde_json::Value;
 
-use super::{AiPanel, CancelOnDrop, CommandCard, CommandState, Entry, ToolCallCard, file_name};
+use super::{AiPanel, AiPanelEvent, CancelOnDrop, CommandCard, CommandState, Entry, ToolCallCard, file_name};
 use crate::command;
 use crate::editor::Editor;
 use crate::test_runs;
@@ -164,26 +164,27 @@ impl AiPanel {
                 this.update(cx, |this, cx| this.set_command_state(card, CommandState::Refused, cx)).map_err(|_| gone())?;
                 return Err("The user did not allow the tests to be run. Do not try to run them another way; say what you wanted to check, and let them decide.".to_string());
             }
-            this.update(cx, |this, cx| this.set_command_state(card, CommandState::Running, cx)).map_err(|_| gone())?;
+            this.update(cx, |this, cx| {
+                this.set_command_state(card, CommandState::Running, cx);
+                cx.emit(AiPanelEvent::TestsBegan(command.clone()));
+            })
+            .map_err(|_| gone())?;
+            let started = std::time::Instant::now();
             // Stopping the turn drops this task, and with it the run.
             let cancelled = Arc::new(AtomicBool::new(false));
             let _guard = CancelOnDrop(cancelled.clone());
-            let ran = command.clone();
-            let finished = cx.background_spawn(async move { command::run(&ran, &root, TEST_TIMEOUT, &cancelled) }).await;
-            let (headline, told) = match finished {
-                Ok(finished) if finished.timed_out => {
-                    let said = format!("The tests were stopped: they were still running after {} minutes.", TEST_TIMEOUT.as_secs() / 60);
-                    (said.clone(), said)
-                }
-                Ok(finished) => {
-                    let outcome = test_runs::read(runner, &finished.output, finished.exit_code == Some(0));
-                    (test_runs::headline(&outcome), test_runs::told(&outcome))
-                }
-                Err(cause) => {
-                    let said = format!("The tests could not be started: {cause}.");
-                    (said.clone(), said)
-                }
+            let line = command.clone();
+            let finished = cx.background_spawn(async move { command::run(&line, &root, TEST_TIMEOUT, &cancelled) }).await;
+            let result = match finished {
+                Ok(finished) if finished.timed_out => Err(format!("The tests were stopped: they were still running after {} minutes.", TEST_TIMEOUT.as_secs() / 60)),
+                Ok(finished) => Ok(test_runs::read(runner, &finished.output, finished.exit_code == Some(0))),
+                Err(cause) => Err(format!("The tests could not be started: {cause}.")),
             };
+            let (headline, told) = match &result {
+                Ok(outcome) => (test_runs::headline(outcome), test_runs::told(outcome)),
+                Err(said) => (said.clone(), said.clone()),
+            };
+            let ran = crate::tests_panel::Ran { result, took: started.elapsed(), by_assistant: true };
             let mut told = told;
             if !unsaved.is_empty() {
                 told.push_str(&format!(
@@ -194,6 +195,7 @@ impl AiPanel {
             this.update(cx, |this, cx| {
                 let shown: Vec<&str> = told.lines().skip(1).filter(|line| !line.is_empty()).take(SHOWN_TEST_LINES).collect();
                 this.set_command_state(card, CommandState::Finished { output: shown.join("\n"), status: headline }, cx);
+                cx.emit(AiPanelEvent::TestsRan(ran));
                 // Tests may write files the editor has open.
                 this.project.update(cx, |project, cx| project.files_changed(cx));
             })

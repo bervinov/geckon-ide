@@ -53,7 +53,10 @@ Each step says what to do, then what to look at. Keys are the defaults.
     details, the selection.
 13. Break something on purpose (delete a `;`). **Look:** the squiggle, F8 to
     jump to it, Cmd-Shift-M for the problems panel.
-14. Cmd-. on the problem. **Look:** the quick fix list.
+14. Cmd-. on the problem. **Look:** the quick fix list. Then, with the
+    problem still there, Cmd-Shift-T. **Look:** the Tests panel counting
+    the seconds while cargo builds, the compiler's error listed with its
+    place, the "Tests" switch in the status bar; a click on the error.
 
 ## 4. Git (6 min, in the scratch copy)
 

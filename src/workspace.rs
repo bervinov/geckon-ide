@@ -27,6 +27,7 @@ use crate::frame_log;
 use crate::inline_edit::{self, InlineEditEvent};
 use crate::language_servers::{CodeAction, LanguageServers, Problem, Symbol};
 use crate::problems_panel::{ProblemsEvent, ProblemsPanel};
+use crate::tests_panel::{TestsEvent, TestsPanel};
 use crate::palette::{self, Command};
 use crate::picker::{Picker, PickerEvent};
 use crate::project::{Pane, Project, ProjectEvent};
@@ -113,6 +114,9 @@ actions!(
         OpenRecent,
         ShowChanges,
         ShowProblems,
+        ShowTests,
+        RunTests,
+        StopTests,
         ShowFileChanges,
         SwitchBranch,
         NewBranch,
@@ -208,6 +212,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-g", ShowChanges, None),
         KeyBinding::new("cmd-shift-d", ShowDebug, None),
         KeyBinding::new("cmd-shift-m", ShowProblems, None),
+        KeyBinding::new("cmd-shift-t", RunTests, None),
         KeyBinding::new("f5", StartDebugging, None),
         KeyBinding::new("shift-f5", StopDebugging, None),
         KeyBinding::new("cmd-shift-f5", RestartDebugging, None),
@@ -252,6 +257,8 @@ enum SideBar {
     Debug,
     /// What the language servers have found wrong, in every file.
     Problems,
+    /// The last run of the tests.
+    Tests,
 }
 
 /// What the name being asked for in the pop-up is for.
@@ -332,6 +339,7 @@ pub struct Workspace {
     debugger: Entity<Debugger>,
     debug_panel: Entity<DebugPanel>,
     problems_panel: Entity<ProblemsPanel>,
+    tests_panel: Entity<TestsPanel>,
     side_bar: SideBar,
     side_bar_visible: bool,
     side_bar_width: Pixels,
@@ -540,6 +548,14 @@ impl Workspace {
             ProblemsEvent::Dismissed => this.focus_tab(window, cx),
         })
         .detach();
+        let tests_panel = cx.new(|cx| TestsPanel::new(project.clone(), cx));
+        cx.subscribe_in(&tests_panel, window, |this, _, event, window, cx| match event {
+            TestsEvent::Open(path, line) => this.open_test_place(path, *line, window, cx),
+            TestsEvent::Dismissed => this.focus_tab(window, cx),
+        })
+        .detach();
+        // The status bar says how the last run went.
+        cx.observe(&tests_panel, |_, _, cx| cx.notify()).detach();
         let changes_panel = cx.new(|cx| ChangesPanel::new(project.clone(), cx));
         cx.subscribe_in(&changes_panel, window, |this, _, event, window, cx| match event {
             ChangesEvent::Diff(path) => this.show_diff(path, window, cx),
@@ -653,6 +669,7 @@ impl Workspace {
             log_redraws_of(&changes_panel, "by.changes-panel", cx);
             log_redraws_of(&debug_panel, "by.debug-panel", cx);
             log_redraws_of(&problems_panel, "by.problems-panel", cx);
+            log_redraws_of(&tests_panel, "by.tests-panel", cx);
             log_redraws_of(&find_bar, "by.find-bar", cx);
             log_redraws_of(&inline_edit, "by.inline-edit", cx);
             log_redraws_of(&language_servers, "by.language-servers", cx);
@@ -665,6 +682,8 @@ impl Workspace {
                 this.choosing = Some(Choosing::ChatFile);
             }
             AiPanelEvent::Review => this.review_changes(&ReviewChanges, window, cx),
+            AiPanelEvent::TestsBegan(command) => this.tests_panel.update(cx, |panel, cx| panel.began(command.clone(), true, cx)),
+            AiPanelEvent::TestsRan(ran) => this.tests_panel.update(cx, |panel, cx| panel.show(ran.clone(), cx)),
         })
         .detach();
         let housekeeping = cx.spawn_in(window, async move |this, cx| {
@@ -722,6 +741,7 @@ impl Workspace {
             debugger,
             debug_panel,
             problems_panel,
+            tests_panel,
             side_bar: SideBar::Files,
             side_bar_visible: true,
             side_bar_width: px(SIDE_BAR_WIDTH),
@@ -1538,6 +1558,57 @@ impl Workspace {
     }
 
     /// Shows the file a problem is in, with the cursor where it starts.
+    /// Shows the last run of the tests in the side bar, or goes back to
+    /// the file from there.
+    fn show_tests(&mut self, _: &ShowTests, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = self.tests_panel.focus_handle(cx);
+        if self.side_bar == SideBar::Tests && self.side_bar_visible && panel.is_focused(window) {
+            self.focus_tab(window, cx);
+            return;
+        }
+        self.side_bar = SideBar::Tests;
+        self.side_bar_visible = true;
+        window.focus(&panel);
+        cx.notify();
+    }
+
+    /// Cmd-Shift-T: runs the folder's tests, with everything saved first so
+    /// that what is tested is what is on screen, and shows the panel.
+    fn run_tests(&mut self, _: &RunTests, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_all_tabs(cx);
+        match self.tests_panel.update(cx, |panel, cx| panel.run(cx)) {
+            Ok(()) => {
+                self.side_bar = SideBar::Tests;
+                self.side_bar_visible = true;
+                let panel = self.tests_panel.focus_handle(cx);
+                // Typing goes on in the file while the tests run.
+                if self.active_editor(cx).is_none() {
+                    window.focus(&panel);
+                }
+            }
+            Err(said) => self.error = Some(said.into()),
+        }
+        cx.notify();
+    }
+
+    fn stop_tests(&mut self, _: &StopTests, _: &mut Window, cx: &mut Context<Self>) {
+        self.tests_panel.update(cx, |panel, cx| panel.stop(cx));
+    }
+
+    /// Shows where a test failed: its file, at the line if known.
+    fn open_test_place(&mut self, path: &Path, line: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project.read(cx).root().map(Path::to_path_buf) else {
+            return;
+        };
+        self.open_path(&root.join(path), window, cx);
+        if self.error.is_some() {
+            return;
+        }
+        if let (Some(line), Some(editor)) = (line, self.active_editor(cx)) {
+            editor.update(cx, |editor, cx| editor.go_to(line, 1, cx));
+        }
+    }
+
     fn open_problem(&mut self, problem: &Problem, window: &mut Window, cx: &mut Context<Self>) {
         self.open_path(&problem.path, window, cx);
         let on_file = |editor: &Entity<Editor>, cx: &App| editor.read(cx).buffer().path() == Some(problem.path.as_path());
@@ -1765,7 +1836,8 @@ impl Workspace {
         let in_side_bar = self.search_panel.focus_handle(cx).is_focused(window)
             || self.changes_panel.focus_handle(cx).is_focused(window)
             || self.debug_panel.focus_handle(cx).is_focused(window)
-            || self.problems_panel.focus_handle(cx).is_focused(window);
+            || self.problems_panel.focus_handle(cx).is_focused(window)
+            || self.tests_panel.focus_handle(cx).is_focused(window);
         let in_ai_panel = self.ai_panel.read(cx).is_input_focused(window, cx);
         let in_terminal = self
             .terminal
@@ -4088,6 +4160,7 @@ impl Render for Workspace {
         let tabs_beside = is_split.then(|| self.render_tabs(Pane::Second, cx));
         let side_bar_shown = has_folder && self.side_bar_visible;
         // The switch for the list of problems says how many there are.
+        let tests_label: SharedString = self.tests_panel.read(cx).label().into();
         let problems_label: SharedString = match self.language_servers.read(cx).problem_totals() {
             (0, 0) => "Problems".into(),
             (errors, warnings) => format!("Problems ({})", errors + warnings).into(),
@@ -4172,6 +4245,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(Self::show_debug))
             .on_action(cx.listener(Self::show_problems))
+            .on_action(cx.listener(Self::show_tests))
+            .on_action(cx.listener(Self::run_tests))
+            .on_action(cx.listener(Self::stop_tests))
             .on_action(cx.listener(Self::start_debugging))
             .on_action(cx.listener(Self::choose_debug_target))
             .on_action(cx.listener(Self::restart_debugging))
@@ -4246,6 +4322,7 @@ impl Render for Workspace {
                             SideBar::Changes => side_bar.child(kept(self.changes_panel.clone())),
                             SideBar::Debug => side_bar.child(kept(self.debug_panel.clone())),
                             SideBar::Problems => side_bar.child(kept(self.problems_panel.clone())),
+                            SideBar::Tests => side_bar.child(kept(self.tests_panel.clone())),
                         })
                     })
                     .child(
@@ -4415,6 +4492,15 @@ impl Render for Workspace {
                                         this.toggle_panel(Panel::SideBar, window, cx);
                                     } else {
                                         this.show_problems(&ShowProblems, window, cx);
+                                    }
+                                }),
+                            ))
+                            .child(panel_switch("toggle-tests", tests_label, side_bar_shown && self.side_bar == SideBar::Tests).on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    if this.side_bar == SideBar::Tests && this.side_bar_visible {
+                                        this.toggle_panel(Panel::SideBar, window, cx);
+                                    } else {
+                                        this.show_tests(&ShowTests, window, cx);
                                     }
                                 }),
                             ))
@@ -5831,6 +5917,54 @@ mod tests {
         assert!(shown(&mut cx) && in_panel(&mut cx));
         cx.simulate_keystrokes("escape");
         assert!(shown(&mut cx) && !in_panel(&mut cx));
+    }
+
+    /// The tests are real: a small Cargo project with no dependencies,
+    /// built and tested by cargo, which takes about a second.
+    #[gpui::test]
+    fn the_tests_are_run_on_what_is_on_screen_and_their_failures_gone_to(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let library = "pub fn half(value: i32) -> i32 {\n    value / 3\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn half_of_four() {\n        assert_eq!(super::half(4), 2);\n    }\n}\n";
+        let folder = TempProject::new(&[
+            ("Cargo.toml", "[package]\nname = \"halves\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            (".gitignore", "target/\n"),
+            ("src/lib.rs", library),
+        ]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        window.update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("src/lib.rs"), window, cx)).unwrap();
+        cx.run_until_parked();
+        // A line typed and not saved: the failure is a line further down
+        // only if the tests see it.
+        cx.simulate_input("// halves\n");
+        assert_eq!(tabs(window, &mut cx), ["[lib.rs*]"]);
+
+        cx.simulate_keystrokes("cmd-shift-t");
+        let panel = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, cx| workspace.tests_panel.read(cx).lines()).unwrap();
+        let shown = window.update(&mut cx, |workspace, _, _| workspace.side_bar == SideBar::Tests && workspace.side_bar_visible).unwrap();
+        assert!(shown);
+        assert_eq!(tabs(window, &mut cx), ["[lib.rs]"]);
+        let started = std::time::Instant::now();
+        while window.update(&mut cx, |workspace, _, cx| workspace.tests_panel.read(cx).is_running()).unwrap() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(120), "the tests never finished");
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let lines = panel(&mut cx);
+        assert!(lines[0].starts_with("1 of 1 tests failed"), "{lines:?}");
+        assert_eq!(lines[1], "✕ tests::half_of_four  src/lib.rs:10");
+        let switch = window.update(&mut cx, |workspace, _, cx| workspace.tests_panel.read(cx).label()).unwrap();
+        assert_eq!(switch, "Tests ✕ 1");
+
+        // Typing went on in the file meanwhile; a click on the failure
+        // goes to its line.
+        cx.simulate_input("x");
+        assert!(file_text(window, &mut cx).starts_with("// halves\nx"));
+        let on_failure = cx.debug_bounds("test-0").expect("the failures are not on show").center();
+        cx.simulate_click(on_failure, gpui::Modifiers::default());
+        cx.run_until_parked();
+        let line_ten = file_text(window, &mut cx).split_inclusive('\n').take(9).map(str::len).sum::<usize>();
+        assert_eq!(selection(window, &mut cx), line_ten..line_ten);
     }
 
     #[gpui::test]

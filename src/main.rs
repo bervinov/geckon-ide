@@ -31,6 +31,7 @@ mod measure;
 mod palette;
 mod picker;
 mod problems_panel;
+mod tests_panel;
 mod pictures;
 mod project;
 mod recovery;
@@ -324,6 +325,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Terminal", workspace::ToggleTerminal),
                 MenuItem::action("Source Control", workspace::ShowChanges),
                 MenuItem::action("Problems", workspace::ShowProblems),
+                MenuItem::action("Tests", workspace::ShowTests),
                 MenuItem::separator(),
                 MenuItem::action("Move Tab to Other Pane", workspace::MoveTabToOtherPane),
                 MenuItem::action("Focus Other Pane", workspace::FocusOtherPane),
@@ -378,6 +380,9 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Choose What to Debug…", workspace::ChooseDebugTarget),
                 MenuItem::action("Configurations…", workspace::OpenDebugConfigurations),
                 MenuItem::action("Show Debugger", workspace::ShowDebug),
+                MenuItem::separator(),
+                MenuItem::action("Run Tests", workspace::RunTests),
+                MenuItem::action("Stop Tests", workspace::StopTests),
             ],
         },
     ]
