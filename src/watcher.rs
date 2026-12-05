@@ -282,6 +282,10 @@ pub struct Sorter {
     /// system tells nothing of the removal of its last one; so each is
     /// looked for whenever anything else is told, and followed into the
     /// folders moved meanwhile, of whose files nothing is told either.
+    /// A file whose other name was made and removed with nothing told of
+    /// the file itself is not known to have had one: its removal is missed
+    /// until the folder is listed again. Finding a file's other names
+    /// would take reading the whole folder.
     linked: HashMap<PathBuf, u64>,
 }
 
