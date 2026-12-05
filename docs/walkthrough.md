@@ -60,7 +60,10 @@ Each step says what to do, then what to look at. Keys are the defaults.
     the seconds while cargo builds, the compiler's error listed with its
     place, the "Tests" switch in the status bar; a click on the error.
     Mend it, put the cursor in a test and Cmd-Alt-T. **Look:** that test
-    alone runs; "Run again" in the panel.
+    alone runs; "Run again" in the panel. If a Go module or a Node project
+    with `node --test` or Jest is at hand, open it and do the same: a
+    failure listed with its line, Cmd-Alt-T inside a `func TestX` or an
+    `it("…")`.
 
 ## 4. Git (6 min, in the scratch copy)
 

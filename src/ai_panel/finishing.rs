@@ -114,7 +114,7 @@ impl AiPanel {
             return Err("No folder is open, so there are no tests to run.".to_string());
         };
         let Some(runner) = test_runs::runner(&root) else {
-            return Err("geckon does not know how to run this project's tests: it is not a Cargo, pytest or npm project. Use run_command with the project's own test command.".to_string());
+            return Err("geckon does not know how to run this project's tests: it is not a Cargo, Go, pytest or npm project. Use run_command with the project's own test command.".to_string());
         };
         let runs = match self.pending.as_mut() {
             Some(pending) => {
@@ -173,11 +173,11 @@ impl AiPanel {
             // Stopping the turn drops this task, and with it the run.
             let cancelled = Arc::new(AtomicBool::new(false));
             let _guard = CancelOnDrop(cancelled.clone());
-            let line = command.clone();
-            let finished = cx.background_spawn(async move { command::run(&line, &root, TEST_TIMEOUT, &cancelled) }).await;
+            let (line, folder) = (command.clone(), root.clone());
+            let finished = cx.background_spawn(async move { command::run_whole(&line, &folder, TEST_TIMEOUT, &cancelled) }).await;
             let result = match finished {
                 Ok(finished) if finished.timed_out => Err(format!("The tests were stopped: they were still running after {} minutes.", TEST_TIMEOUT.as_secs() / 60)),
-                Ok(finished) => Ok(test_runs::read(runner, &finished.output, finished.exit_code == Some(0))),
+                Ok(finished) => Ok(test_runs::read(runner, &root, &finished.output, finished.exit_code == Some(0))),
                 Err(cause) => Err(format!("The tests could not be started: {cause}.")),
             };
             let (headline, told) = match &result {

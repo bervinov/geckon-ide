@@ -26,7 +26,7 @@ measurements.
 | Languages | tree-sitter colours for 14 languages; LSP for Rust, Go, C/C++, Python, TypeScript: completion, hover, rename, format, quick fixes, references, problems list | language extensions |
 | Git | changes, side-by-side diff, commit of files or single changes, discard or revert one change, branches, push/pull/fetch and fetch in the background, blame, history of the branch and of a file, merge conflicts, stash | rebase, a graph of branches |
 | Debugging | DAP with LLDB: breakpoints with conditions and hit counts, stepping, variables, run to cursor, stdin | other adapters tested for real |
-| AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), saving its own edits, the tests run and their failures read (Cargo, pytest; npm as text) with a cap per turn, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching | checks against a real model |
+| AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), saving its own edits, the tests run and their failures read (Cargo, Go, pytest, Jest, node --test; other npm runners as text) with a cap per turn, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching | checks against a real model |
 | App | settings file and screen, start screen, own keys, themes, session, terminal, benchmark harness, headless measurements, recovery of unsaved text, crash log, optional auto-save | updates, signing |
 
 ## What the survey found
@@ -696,8 +696,30 @@ pytest's node ids; and in the window with real cargo, one test of two
 run alone from inside it and from its attribute, Run Again, the module,
 and the message outside any test.
 
-Left for after: Go's `go test` and Jest read; a test at the cursor of an
-npm project, which needs to know the project's test runner.
+Then, done 2026-12-05: Go and JavaScript. Why: those were the two left
+for after, and after Rust and Python they are what most projects test in.
+
+| Part | Done when |
+|---|---|
+| Go | `go test -json ./...`, read event by event: each failure with the `file_test.go:12` it logged, or the line of its own test file a panic's trace goes through; a test with subtests counted by them; a package that does not build told by the compiler's errors with their places, while the other packages' tests still count |
+| Jest | Known from a test script that runs `jest`, run through `npm test` with `--json --testLocationInResults` and read from that report: the groups and name of each failure, its message without colours or stack, the line of the test file its stack goes through; a test file that cannot be run is a failure that says why |
+| node --test | Known from a test script that runs `node --test`, its report asked for in TAP through `NODE_OPTIONS`, because Node takes no options after the files a script names; failures with their groups, message and line; a file that does not parse says what Node said of it |
+| The test at the cursor | Go: the `func TestX` around the cursor in a `_test.go` file, run alone in its package; Jest and Node: the `describe`, `test` and `it` calls around it with a name in quotes, run by their whole name (Jest also by the file), a group with all of its tests |
+| The whole of what is read | Test runs keep the whole of their output, up to 64 MB, rather than its first 8 KB and last 24 KB, which other commands still keep: a report in JSON is one line, and Go's failures can be anywhere in it |
+
+What was done (374 tests passing): `src/test_runs/go.rs` and
+`src/test_runs/js.rs`; `Syntax::scopes_at` also finds Go's and
+JavaScript's functions and JavaScript's test calls; `command::run_whole`.
+Under test: real `go test` on a module of two packages (a failure, a
+subtest, a panic, a skip, a package that does not build, nothing that
+builds, one test alone) and real `node --test` through npm with a script
+that names its files (failures in and out of a group, quotes in a name, one
+test, a group, a file that does not parse). Jest is not on this Mac, so it
+is read under test from a report written as Jest writes it, not from a
+real run: that waits for your yes to download it.
+
+Left for after: Vitest and Mocha, whose output is still handed over as it
+is; Go's subtests and table tests at the cursor, which run with their test.
 
 ### 11. Themes (done 2026-12-05)
 

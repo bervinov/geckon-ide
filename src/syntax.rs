@@ -428,18 +428,47 @@ fn take_parsed_ahead(language: &Language, rope: &Rope) -> Option<Tree> {
 
 /// The syntax tree of one text, kept in step with its edits.
 ///
-/// The kinds of node that are a function, class or module.
-const SCOPE_KINDS: [&str; 4] = ["function_item", "mod_item", "function_definition", "class_definition"];
+/// The kinds of node that are a function, class or module: Rust's, Python's,
+/// and Go's and JavaScript's functions.
+const SCOPE_KINDS: [&str; 5] = ["function_item", "mod_item", "function_definition", "class_definition", "function_declaration"];
+/// The functions a JavaScript test or group of tests is written with, as in
+/// `describe("sums", () => …)` and `test("adds", () => …)`.
+const TEST_CALLS: [&str; 3] = ["describe", "test", "it"];
 /// The kinds of node written over one: Rust's attributes, Python's decorators.
 const MARK_KINDS: [&str; 2] = ["attribute_item", "decorator"];
+
+/// A JavaScript test or group of tests: `describe`, `test` or `it` (or
+/// one of them with `.only`, `.skip` or the like) called with a name in
+/// quotes, as the function it is and the name.
+fn test_call(node: Node, text: &impl Fn(Node) -> String) -> Option<(&'static str, String)> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let mut callee = node.child_by_field_name("function")?;
+    if callee.kind() == "member_expression" {
+        callee = callee.child_by_field_name("object")?;
+    }
+    let call = TEST_CALLS.iter().copied().find(|call| callee.kind() == "identifier" && text(callee) == *call)?;
+    let arguments = node.child_by_field_name("arguments")?;
+    let first = arguments.named_child(0)?;
+    if !matches!(first.kind(), "string" | "template_string") || first.named_child_count() > first.children(&mut first.walk()).filter(|child| child.kind() == "string_fragment").count() {
+        return None;
+    }
+    let quoted = text(first);
+    let name = quoted.get(1..quoted.len().saturating_sub(1))?.to_string();
+    Some((call, name))
+}
 
 /// A function, class or module around a place in the text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scope {
-    /// What the syntax tree calls it, such as `function_item` or `class_definition`.
+    /// What the syntax tree calls it, such as `function_item` or
+    /// `class_definition`; `call_expression` for a JavaScript test.
     pub kind: &'static str,
+    /// Its name; a JavaScript test's is the text it is called with.
     pub name: String,
-    /// The attributes or decorators over it, as written.
+    /// The attributes or decorators over it, as written; for a JavaScript
+    /// test, the function it is called with: `describe`, `test` or `it`.
     pub marks: Vec<String>,
 }
 
@@ -619,6 +648,10 @@ impl Syntax {
         let mut up = Some(node);
         while let Some(at) = up {
             up = at.parent();
+            if let Some((call, name)) = test_call(at, &text) {
+                scopes.push(Scope { kind: "call_expression", name, marks: vec![call.to_string()] });
+                continue;
+            }
             let Some(kind) = SCOPE_KINDS.iter().copied().find(|kind| *kind == at.kind()) else {
                 continue;
             };
@@ -744,6 +777,16 @@ mod tests {
         assert_eq!(scopes_where("python", python, "assert"), ["class_definition TestSums []", "function_definition test_big [\"@pytest.mark.slow\"]"]);
         assert_eq!(scopes_where("python", python, "pytest.mark"), scopes_where("python", python, "assert"));
         assert!(scopes_where("python", python, "import").is_empty());
+
+        let go = "package sums\n\nfunc TestAdd(t *testing.T) {\n\tt.Run(\"one\", func(t *testing.T) {})\n}\n";
+        assert_eq!(scopes_where("go", go, "t.Run"), ["function_declaration TestAdd []"]);
+
+        let js = "describe('sums', () => {\n  it.only(\"adds\", () => {\n    expect(add(1, 2)).toBe(3);\n  });\n  test(`by ${name}`, () => {});\n});\nfunction helper() {}\n";
+        assert_eq!(scopes_where("javascript", js, "expect"), ["call_expression sums [\"describe\"]", "call_expression adds [\"it\"]"]);
+        // A name worked out when it runs is not one a test can be picked by.
+        assert_eq!(scopes_where("javascript", js, "() => {})"), ["call_expression sums [\"describe\"]"]);
+        assert_eq!(scopes_where("javascript", js, "helper"), ["function_declaration helper []"]);
+        assert_eq!(scopes_where("typescript", "test('typed', () => { const n: number = 1; });\n", "const n"), ["call_expression typed [\"test\"]"]);
     }
 
     #[test]

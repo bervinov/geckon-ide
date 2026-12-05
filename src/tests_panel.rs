@@ -156,7 +156,7 @@ impl TestsPanel {
             return Err("Open a folder first (Cmd-Shift-O): it is the folder's tests that are run.".to_string());
         };
         let Some(runner) = test_runs::runner(&root) else {
-            return Err("geckon does not know how to run this folder's tests: it runs those of Cargo, pytest and npm projects. The terminal (Ctrl-`) runs anything else.".to_string());
+            return Err("geckon does not know how to run this folder's tests: it runs those of Cargo, Go, pytest and npm projects. The terminal (Ctrl-`) runs anything else.".to_string());
         };
         Ok((root, runner))
     }
@@ -171,12 +171,13 @@ impl TestsPanel {
             let (ran, stop) = (command.clone(), stop.clone());
             async move |this, cx| {
                 let flag = stop.clone();
-                let finished = cx.background_spawn(async move { command::run(&ran, &root, TIMEOUT, &flag) }).await;
+                let folder = root.clone();
+                let finished = cx.background_spawn(async move { command::run_whole(&ran, &folder, TIMEOUT, &flag) }).await;
                 let took = started.elapsed();
                 let result = match finished {
                     Ok(_) if stop.load(Ordering::Relaxed) => Err("Stopped.".to_string()),
                     Ok(finished) if finished.timed_out => Err(format!("Stopped: still running after {} minutes.", TIMEOUT.as_secs() / 60)),
-                    Ok(finished) => Ok(test_runs::read(runner, &finished.output, finished.exit_code == Some(0))),
+                    Ok(finished) => Ok(test_runs::read(runner, &root, &finished.output, finished.exit_code == Some(0))),
                     Err(cause) => Err(format!("The tests could not be started: {cause}.")),
                 };
                 this.update(cx, |this, cx| {
@@ -297,7 +298,7 @@ impl TestsPanel {
                     "Cmd-Shift-T runs {} with everything saved first, and lists what fails here. Cmd-Alt-T runs the test at the cursor.",
                     test_runs::command(runner, None)
                 ),
-                None => "geckon runs the tests of Cargo, pytest and npm projects. Open one, then Cmd-Shift-T.".to_string(),
+                None => "geckon runs the tests of Cargo, Go, pytest and npm projects. Open one, then Cmd-Shift-T.".to_string(),
             },
             State::Running { .. } => "What fails will be listed here.".to_string(),
             State::Ran(Ran { result: Ok(Outcome::Ran { failures, .. }), .. }) if failures.is_empty() => "Nothing failed.".to_string(),

@@ -244,7 +244,9 @@ pub fn definitions(has_folder: bool) -> Vec<Value> {
             "name": RUN_TESTS,
             "description": "Run the project's tests and get the ones that failed, each with \
                 where it failed and what it said, or the compiler's errors if the code does \
-                not build. Cargo, pytest and npm projects are known. It runs the files on \
+                not build. Cargo, Go, pytest and npm projects are known; of npm projects, \
+                those that test with Jest or node --test are read test by test, and the \
+                others' output is handed back as it is. It runs the files on \
                 disk, so save your edits with save_files first. The user is asked before \
                 the first run unless they have allowed it for good. Pass a filter to run \
                 only the tests whose names contain it, which is quicker while you work on \

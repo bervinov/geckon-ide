@@ -7,12 +7,23 @@ use std::path::Path;
 
 use crate::syntax::Scope;
 
+mod go;
+mod js;
+
 /// A way of running a project's tests that geckon knows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Runner {
     Cargo,
     Pytest,
-    /// The project's own `npm test`, whose output is not read further.
+    /// `go test`, whose report is read in JSON.
+    Go,
+    /// Jest, through the project's own `npm test`, read in JSON.
+    Jest,
+    /// Node's own test runner (`node --test`), through the project's own
+    /// `npm test`, read in TAP.
+    NodeTest,
+    /// The project's own `npm test` with some other runner, whose output is
+    /// not read further.
     Npm,
 }
 
@@ -21,31 +32,48 @@ pub fn runner(root: &Path) -> Option<Runner> {
     if root.join("Cargo.toml").is_file() {
         return Some(Runner::Cargo);
     }
+    if root.join("go.mod").is_file() {
+        return Some(Runner::Go);
+    }
     let python_config = ["pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "conftest.py"];
     let says_pytest = |file: &&str| fs::read_to_string(root.join(file)).is_ok_and(|text| *file == "pytest.ini" || *file == "conftest.py" || text.contains("pytest"));
     if python_config.iter().any(says_pytest) {
         return Some(Runner::Pytest);
     }
-    let package = fs::read_to_string(root.join("package.json")).ok();
-    let has_test_script = package
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .is_some_and(|package| package["scripts"]["test"].is_string());
-    has_test_script.then_some(Runner::Npm)
+    let package = fs::read_to_string(root.join("package.json")).ok()?;
+    let package = serde_json::from_str::<serde_json::Value>(&package).ok()?;
+    let script = package["scripts"]["test"].as_str()?;
+    let words: Vec<&str> = script.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '&' | '|')).collect();
+    if words.iter().any(|word| *word == "jest" || word.ends_with("/jest")) {
+        Some(Runner::Jest)
+    } else if words.contains(&"node") && words.contains(&"--test") {
+        Some(Runner::NodeTest)
+    } else {
+        Some(Runner::Npm)
+    }
 }
 
 /// The command line that runs the tests, or those whose names contain
 /// `filter`.
 pub fn command(runner: Runner, filter: Option<&str>) -> String {
-    let filter = filter.map(str::trim).filter(|filter| !filter.is_empty()).map(quoted);
-    match (runner, filter) {
+    let filter = filter.map(str::trim).filter(|filter| !filter.is_empty());
+    if runner == Runner::NodeTest {
+        return js::node_command(filter);
+    }
+    match (runner, filter.map(quoted)) {
         // Every test is run even after one fails, so that all of the
         // failures are known at once.
         (Runner::Cargo, None) => "cargo test --no-fail-fast".to_string(),
         (Runner::Cargo, Some(filter)) => format!("cargo test --no-fail-fast {filter}"),
         (Runner::Pytest, None) => "python3 -m pytest -q -rf".to_string(),
         (Runner::Pytest, Some(filter)) => format!("python3 -m pytest -q -rf -k {filter}"),
+        (Runner::Go, None) => "go test -json ./...".to_string(),
+        (Runner::Go, Some(filter)) => format!("go test -json -run {filter} ./..."),
+        (Runner::Jest, None) => js::JEST.to_string(),
+        (Runner::Jest, Some(filter)) => format!("{} -t {filter}", js::JEST),
         (Runner::Npm, None) => "npm test --silent".to_string(),
         (Runner::Npm, Some(filter)) => format!("npm test --silent -- {filter}"),
+        (Runner::NodeTest, _) => unreachable!("handled above"),
     }
 }
 
@@ -65,7 +93,9 @@ pub fn picked(runner: Runner, root: &Path, file: &Path, scopes: &[Scope]) -> Res
     match runner {
         Runner::Cargo => picked_in_rust(root, file, scopes),
         Runner::Pytest => picked_in_pytest(root, file, scopes),
-        Runner::Npm => Err("geckon cannot pick one test of an npm project; Cmd-Shift-T runs them all.".to_string()),
+        Runner::Go => go::picked(root, file, scopes),
+        Runner::Jest | Runner::NodeTest => js::picked(runner, root, file, scopes),
+        Runner::Npm => Err("geckon cannot pick one test of this npm project: it reads Jest and node --test, and this project's test script runs neither. Cmd-Shift-T runs them all.".to_string()),
     }
 }
 
@@ -189,6 +219,32 @@ fn picked_in_pytest(root: &Path, file: &Path, scopes: &[Scope]) -> Result<Picked
     Ok(Picked { command: format!("python3 -m pytest -q -rf {}", quoted(&name)), name })
 }
 
+/// `text` as a regular expression that matches it and nothing else.
+fn regex_escaped(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if "\\.+*?()|[]{}^$".contains(ch) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// `path`, as a runner names it, from the folder `root`, if it is in it.
+/// Runners give the real path, which may differ from the folder's as it
+/// was opened: /private/var for /var on a Mac.
+fn inside(root: &Path, path: &str) -> Option<String> {
+    let path = Path::new(path.strip_prefix("file://").unwrap_or(path));
+    let real = root.canonicalize().ok();
+    [Some(root), real.as_deref()].into_iter().flatten().find_map(|root| path.strip_prefix(root).ok()).map(|inside| inside.to_string_lossy().into_owned())
+}
+
+/// `path` from the folder `root` if it is in it, or else as it is.
+fn relative(root: &Path, path: &str) -> String {
+    inside(root, path).unwrap_or_else(|| path.strip_prefix("file://").unwrap_or(path).to_string())
+}
+
 /// A word for the shell, in single quotes.
 fn quoted(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
@@ -222,11 +278,14 @@ const MAX_MESSAGE_LINES: usize = 12;
 /// The most lines of output handed over when it is not read.
 const MAX_UNREAD_LINES: usize = 80;
 
-/// What a run printed, read as `runner` prints it.
-pub fn read(runner: Runner, output: &str, succeeded: bool) -> Outcome {
+/// What a run in the folder `root` printed, read as `runner` prints it.
+pub fn read(runner: Runner, root: &Path, output: &str, succeeded: bool) -> Outcome {
     match runner {
         Runner::Cargo => read_cargo(output, succeeded),
         Runner::Pytest => read_pytest(output, succeeded),
+        Runner::Go => go::read(root, output, succeeded),
+        Runner::Jest => js::read_jest(root, output, succeeded),
+        Runner::NodeTest => js::read_tap(root, output, succeeded),
         Runner::Npm => Outcome::Unread { succeeded, output: last_lines(output, MAX_UNREAD_LINES) },
     }
 }
@@ -460,6 +519,32 @@ pub fn headline(outcome: &Outcome) -> String {
     told(outcome).lines().next().unwrap_or_default().to_string()
 }
 
+/// What tests of the runners share: running a command as the panel does,
+/// and whether a tool is on the user's PATH, without which the tests that
+/// run it say so and check no further.
+#[cfg(test)]
+mod testing {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use crate::project::testing::TempProject;
+
+    /// What `command` printed in `folder`, and whether it succeeded.
+    pub fn ran(folder: &TempProject, command: &str) -> (String, bool) {
+        let finished = crate::command::run_whole(command, &folder.root, Duration::from_secs(300), &AtomicBool::new(false)).unwrap();
+        (finished.output, finished.exit_code == Some(0))
+    }
+
+    pub fn found(tool: &str) -> bool {
+        let folder = TempProject::new(&[]);
+        let (_, found) = ran(&folder, &format!("command -v {tool}"));
+        if !found {
+            eprintln!("{tool} is not on the PATH, so its tests are not run");
+        }
+        found
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,7 +608,7 @@ test src/lib.rs - average (line 5) ... ok
 
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
 ";
-        let outcome = read(Runner::Cargo, output, false);
+        let outcome = read(Runner::Cargo, Path::new("/p"), output, false);
         assert_eq!(
             outcome,
             Outcome::Ran {
@@ -541,7 +626,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
              \nFAILED tests::average  at src/lib.rs:12\n  assertion `left == right` failed\n    left: 3\n   right: 4\n\
              \nFAILED tests::empty  at src/lib.rs:3\n  attempt to divide by zero\n"
         );
-        assert_eq!(told(&read(Runner::Cargo, "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n", true)), "All 5 tests passed.");
+        assert_eq!(told(&read(Runner::Cargo, Path::new("/p"), "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n", true)), "All 5 tests passed.");
     }
 
     #[test]
@@ -556,7 +641,7 @@ error[E0308]: mismatched types
 
 error: could not compile `app` (lib test) due to 1 previous error
 ";
-        let outcome = read(Runner::Cargo, output, false);
+        let outcome = read(Runner::Cargo, Path::new("/p"), output, false);
         let Outcome::Broken { said, errors } = &outcome else { panic!("not broken: {outcome:?}") };
         assert_eq!(said, "error[E0308]: mismatched types\n  at src/lib.rs:2:5");
         assert_eq!(
@@ -579,7 +664,7 @@ FAILED tests/test_stats.py::test_average - assert 3 == 4
 FAILED tests/test_stats.py::test_empty - ZeroDivisionError: division by zero
 2 failed, 2 passed in 0.05s
 ";
-        let outcome = read(Runner::Pytest, output, false);
+        let outcome = read(Runner::Pytest, Path::new("/p"), output, false);
         assert_eq!(
             outcome,
             Outcome::Ran {
@@ -591,8 +676,8 @@ FAILED tests/test_stats.py::test_empty - ZeroDivisionError: division by zero
                 ignored: 0,
             }
         );
-        assert_eq!(read(Runner::Pytest, "....  [100%]\n4 passed, 1 skipped in 0.02s\n", true), Outcome::Ran { passed: 4, failures: Vec::new(), ignored: 1 });
-        assert!(matches!(read(Runner::Pytest, "ERROR collecting tests/test_a.py\n1 error in 0.1s\n", false), Outcome::Broken { .. }));
+        assert_eq!(read(Runner::Pytest, Path::new("/p"), "....  [100%]\n4 passed, 1 skipped in 0.02s\n", true), Outcome::Ran { passed: 4, failures: Vec::new(), ignored: 1 });
+        assert!(matches!(read(Runner::Pytest, Path::new("/p"), "ERROR collecting tests/test_a.py\n1 error in 0.1s\n", false), Outcome::Broken { .. }));
     }
 
     #[test]
@@ -626,7 +711,7 @@ FAILED tests/test_stats.py::TestEmpty::test_nothing - ZeroDivisionError: divisio
 FAILED tests/test_other.py::test_gone - assert False
 2 failed, 2 passed in 0.05s
 ";
-        let Outcome::Ran { failures, .. } = read(Runner::Pytest, output, false) else { panic!("not read") };
+        let Outcome::Ran { failures, .. } = read(Runner::Pytest, Path::new("/p"), output, false) else { panic!("not read") };
         let places: Vec<Option<&str>> = failures.iter().map(|failure| failure.place.as_deref()).collect();
         assert_eq!(places, [Some("tests/test_stats.py:7"), Some("tests/test_stats.py:12"), Some("tests/test_other.py")]);
     }

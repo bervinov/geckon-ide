@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 /// where builds and test runs say what matters.
 const KEPT_HEAD_BYTES: usize = 8_000;
 const KEPT_TAIL_BYTES: usize = 24_000;
+/// How much of the output of [`run_whole`] is kept: what goes past it is
+/// a runaway, not a report.
+const WHOLE_HEAD_BYTES: usize = 8_000;
+const WHOLE_TAIL_BYTES: usize = 64_000_000;
 
 #[derive(Debug, PartialEq)]
 pub struct Finished {
@@ -25,12 +29,24 @@ pub struct Finished {
 /// Runs `command` in the user's shell with `folder` as the working directory
 /// and waits for it. The command gets no input. It is killed, together with
 /// whatever it started, when `timeout` runs out or `cancelled` is set.
+pub fn run(command: &str, folder: &Path, timeout: Duration, cancelled: &AtomicBool) -> io::Result<Finished> {
+    run_keeping(command, folder, timeout, cancelled, (KEPT_HEAD_BYTES, KEPT_TAIL_BYTES))
+}
+
+/// [`run`], keeping the whole of the output up to 64 MB rather than its
+/// start and end: for output that is read, such as a test runner's report
+/// in JSON, where what matters can be anywhere.
+pub fn run_whole(command: &str, folder: &Path, timeout: Duration, cancelled: &AtomicBool) -> io::Result<Finished> {
+    run_keeping(command, folder, timeout, cancelled, (WHOLE_HEAD_BYTES, WHOLE_TAIL_BYTES))
+}
+
 #[cfg(unix)]
-pub fn run(
+fn run_keeping(
     command: &str,
     folder: &Path,
     timeout: Duration,
     cancelled: &AtomicBool,
+    kept: (usize, usize),
 ) -> io::Result<Finished> {
     use std::os::unix::process::CommandExt;
 
@@ -77,27 +93,28 @@ pub fn run(
     };
     let bytes = output.join().unwrap_or_default();
     Ok(Finished {
-        output: shorten(&String::from_utf8_lossy(&bytes)),
+        output: shorten(&String::from_utf8_lossy(&bytes), kept),
         exit_code: status.code(),
         timed_out,
     })
 }
 
 #[cfg(not(unix))]
-pub fn run(_: &str, _: &Path, _: Duration, _: &AtomicBool) -> io::Result<Finished> {
+fn run_keeping(_: &str, _: &Path, _: Duration, _: &AtomicBool, _: (usize, usize)) -> io::Result<Finished> {
     Err(io::Error::other("running commands is not supported on this system"))
 }
 
-/// Cuts the middle out of output too long to keep whole.
-fn shorten(output: &str) -> String {
-    if output.len() <= KEPT_HEAD_BYTES + KEPT_TAIL_BYTES {
+/// Cuts the middle out of output too long to keep whole, keeping as many
+/// bytes of its start and of its end as `kept` says.
+fn shorten(output: &str, (kept_head, kept_tail): (usize, usize)) -> String {
+    if output.len() <= kept_head + kept_tail {
         return output.to_string();
     }
-    let mut head = KEPT_HEAD_BYTES;
+    let mut head = kept_head;
     while !output.is_char_boundary(head) {
         head -= 1;
     }
-    let mut tail = output.len() - KEPT_TAIL_BYTES;
+    let mut tail = output.len() - kept_tail;
     while !output.is_char_boundary(tail) {
         tail += 1;
     }
@@ -158,10 +175,19 @@ mod tests {
     #[test]
     fn long_output_keeps_its_start_and_end() {
         let output = format!("first\n{}last\n", "x".repeat(100_000));
-        let shortened = shorten(&output);
+        let shortened = shorten(&output, (KEPT_HEAD_BYTES, KEPT_TAIL_BYTES));
         assert!(shortened.len() < 40_000);
         assert!(shortened.starts_with("first\n") && shortened.ends_with("last\n"));
         assert!(shortened.contains("bytes of output left out"));
-        assert_eq!(shorten("short"), "short");
+        assert_eq!(shorten("short", (KEPT_HEAD_BYTES, KEPT_TAIL_BYTES)), "short");
+    }
+
+    #[test]
+    fn output_that_is_read_is_kept_whole() {
+        let folder = TempProject::new(&[]);
+        let never = AtomicBool::new(false);
+        let finished = run_whole("printf 'first\\n'; head -c 100000 /dev/zero | tr '\\0' x; printf 'last\\n'", &folder.root, Duration::from_secs(30), &never).unwrap();
+        assert_eq!(finished.output.len(), 100_011);
+        assert!(finished.output.starts_with("first\n") && finished.output.ends_with("last\n"));
     }
 }
