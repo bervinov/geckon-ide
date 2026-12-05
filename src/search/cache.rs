@@ -153,10 +153,12 @@ impl Stamp {
 struct Slot {
     stamp: Stamp,
     /// The piece the text is in, or what stands in for one: `NOTHING`,
-    /// `NOT_SEARCHED` or `EMPTY`.
+    /// `SIZED`, `NOT_SEARCHED` or `EMPTY`.
     piece: u32,
     /// Where in the piece the text is.
     start: u32,
+    /// The length of the text; for a file only `SIZED`, its size as the
+    /// filling last found it.
     len: u32,
     /// The round of watching in which the file was last read or found
     /// unchanged; 0 if none was under way.
@@ -172,6 +174,14 @@ const NOT_SEARCHED: u32 = u32::MAX - 1;
 const EMPTY: u32 = u32::MAX - 2;
 /// The text is in the piece being made, whose place is not known yet.
 const NEW_PIECE: u32 = u32::MAX - 3;
+/// Nothing is kept of the file, but its size is known: the filling found
+/// it, or the file was let go of to make room. A folder larger than the cap
+/// is listed again after every change to it, and without its sizes each
+/// filling would ask for those of every file it did not keep, 23,000 of
+/// them taking 140-160 ms on cargo's sources, only to find that none fits.
+/// What a size is used for is only the order files are read in, so one the
+/// file no longer has costs nothing worse than a file kept late.
+const SIZED: u32 = u32::MAX - 4;
 
 const NO_SLOT: Slot = Slot {
     stamp: Stamp {
@@ -188,7 +198,12 @@ const NO_SLOT: Slot = Slot {
 
 impl Slot {
     fn is_kept(&self) -> bool {
-        self.piece != NOTHING
+        self.piece != NOTHING && self.piece != SIZED
+    }
+
+    /// The slot of a file of which nothing is kept but its size.
+    fn sized(len: u32) -> Self {
+        Self { piece: SIZED, len, ..NO_SLOT }
     }
 }
 
@@ -332,20 +347,21 @@ impl Folder {
     }
 
     /// Makes `files` the list the slots are for, carrying over what is kept
-    /// of the files on both lists and letting go of the rest.
+    /// of the files on both lists, and their sizes, and letting go of the
+    /// rest.
     fn adopt(&mut self, files: &Arc<Vec<PathBuf>>) {
         if Arc::ptr_eq(&self.files, files) {
             return;
         }
-        let was_sorted = self.kept > 0 && self.sorted();
+        let was_sorted = !self.slots.is_empty() && self.sorted();
         let old_files = std::mem::replace(&mut self.files, files.clone());
         let old_slots = std::mem::take(&mut self.slots);
         self.sorted = None;
-        if self.kept == 0 {
+        if old_slots.is_empty() {
             return;
         }
         let mut slots = vec![NO_SLOT; files.len()];
-        let kept = old_slots.into_iter().enumerate().filter(|(_, slot)| slot.is_kept());
+        let kept = old_slots.into_iter().enumerate().filter(|(_, slot)| slot.piece != NOTHING);
         if was_sorted && self.sorted() {
             // Both lists in the same order: one pass over each.
             let mut at = 0;
@@ -365,7 +381,7 @@ impl Folder {
             let places: HashMap<&Path, usize> = files.iter().enumerate().map(|(at, path)| (path.as_path(), at)).collect();
             for (old, slot) in kept {
                 match places.get(old_files[old].as_path()) {
-                    Some(&at) if !slots[at].is_kept() => slots[at] = slot,
+                    Some(&at) if slots[at].piece == NOTHING => slots[at] = slot,
                     _ => self.let_go(slot),
                 }
             }
@@ -416,7 +432,7 @@ impl Folder {
             let mut left = piece.files;
             for slot in &mut self.slots[piece.first as usize..=piece.last as usize] {
                 if slot.piece == at {
-                    *slot = NO_SLOT;
+                    *slot = Slot::sized(slot.len);
                     left -= 1;
                     if left == 0 {
                         break;
@@ -467,7 +483,8 @@ impl Folder {
     /// Lets go of what is kept of `path`, relative to the folder, and of
     /// everything under it if it is a folder.
     fn forget(&mut self, path: &Path, with_inside: bool) {
-        if self.kept == 0 {
+        // A size known is let go of too: the file may have another now.
+        if self.slots.is_empty() {
             return;
         }
         let files = self.files.clone();
@@ -497,7 +514,7 @@ impl Folder {
             }
             _ => {
                 for (at, file) in files.iter().enumerate() {
-                    if self.slots[at].is_kept() && file.starts_with(path) {
+                    if self.slots[at].piece != NOTHING && file.starts_with(path) {
                         self.remove(at);
                     }
                 }
@@ -508,7 +525,7 @@ impl Folder {
     /// What a search can take from `slot`.
     fn ready(&self, slot: &Slot) -> Ready {
         match slot.piece {
-            NOTHING => Ready::Read,
+            NOTHING | SIZED => Ready::Read,
             NOT_SEARCHED => Ready::Skip,
             EMPTY => Ready::Text(Text::empty()),
             piece => match self.pieces.get(piece as usize) {
@@ -601,6 +618,9 @@ pub struct TextCache {
     /// How many searches are reading files; the background thread waits
     /// for them rather than read the same files at the same time.
     searching: AtomicUsize,
+    /// How many files the filling has asked the sizes of.
+    #[cfg(test)]
+    sizes_asked: AtomicUsize,
 }
 
 /// The cache every search of the editor shares.
@@ -621,6 +641,8 @@ impl TextCache {
             watched: Mutex::default(),
             rounds: AtomicU32::new(0),
             searching: AtomicUsize::new(0),
+            #[cfg(test)]
+            sizes_asked: AtomicUsize::new(0),
         }
     }
 
@@ -766,9 +788,12 @@ impl TextCache {
             }
             let len = file.len();
             let class = class_of(len);
-            if !folder.make_room(class, SLOT_COST + len, budget) {
+            // What does not fit is still known by its size, for the next
+            // filling to read in its place.
+            if !fits || !folder.make_room(class, SLOT_COST + len, budget) {
                 fits = false;
-                break;
+                folder.slots[file.index] = Slot::sized(len as u32);
+                continue;
             }
             let piece = match file.text {
                 None => NOT_SEARCHED,
@@ -809,7 +834,7 @@ impl TextCache {
 
     /// `fill`, at `pace`.
     pub(crate) fn fill_at(&self, root: &Path, files: &Arc<Vec<PathBuf>>, pace: Pace, stop: impl Fn() -> bool) {
-        let missing: Vec<u32> = {
+        let (missing, mut order) = {
             // Another folder's text goes once it has not been used for a
             // while, to make room for this one's.
             let mut state = self.state();
@@ -818,11 +843,41 @@ impl TextCache {
                 .retain(|folder_root, folder| folder_root == root || folder.used.elapsed() < FOLDER_KEPT_FOR);
             let folder = state.folder(root, files);
             folder.used = Instant::now();
-            (0..files.len()).filter(|at| folder.slots.get(*at).is_none_or(|slot| !slot.is_kept())).map(|at| at as u32).collect()
+            // The files whose sizes are known already, as keys in the
+            // order `smallest_first` gives, and the rest.
+            let mut missing: Vec<u32> = Vec::new();
+            let mut sized: Vec<u64> = Vec::new();
+            for at in 0..files.len() {
+                match folder.slots.get(at) {
+                    Some(slot) if slot.is_kept() => {}
+                    Some(Slot { piece: SIZED, len, .. }) => sized.push(u64::from(*len) << 32 | at as u64),
+                    _ => missing.push(at as u32),
+                }
+            }
+            (missing, sized)
         };
-        let Some(order) = smallest_first(root, files, missing, &stop) else {
+        #[cfg(test)]
+        self.sizes_asked.fetch_add(missing.len(), Ordering::SeqCst);
+        let Some(listed) = smallest_first(root, files, missing, &stop) else {
             return;
         };
+        {
+            let mut state = self.state();
+            if let Some(folder) = state.folders.get_mut(root).filter(|folder| Arc::ptr_eq(&folder.files, files)) {
+                if folder.slots.is_empty() {
+                    folder.slots = vec![NO_SLOT; files.len()];
+                }
+                for key in &listed {
+                    let slot = &mut folder.slots[*key as u32 as usize];
+                    if slot.piece == NOTHING {
+                        *slot = Slot::sized((key >> 32) as u32);
+                    }
+                }
+            }
+        }
+        order.extend(listed);
+        order.sort_unstable();
+        let order: Vec<u32> = order.into_iter().map(|key| key as u32).collect();
         let mut pending = Vec::with_capacity(pace.stride);
         for stride in order.chunks(pace.stride.max(1)) {
             while self.searching.load(Ordering::SeqCst) > 0 {
@@ -893,9 +948,10 @@ impl Pace {
 /// whatever its size, so that per byte kept the small ones save the most.
 /// A file too large to be searched is kept with no text, which costs only
 /// its slot, so it comes first too, and a file not there comes last. The
-/// sizes are asked for a folder at a time, as stamps are. `None` if `stop`
-/// says to stop meanwhile.
-fn smallest_first(root: &Path, files: &[PathBuf], missing: Vec<u32>, stop: &impl Fn() -> bool) -> Option<Vec<u32>> {
+/// sizes are asked for a folder at a time, as stamps are. Each comes as one
+/// number, the size above the place, which sorts as the pair. `None` if
+/// `stop` says to stop meanwhile.
+fn smallest_first(root: &Path, files: &[PathBuf], missing: Vec<u32>, stop: &impl Fn() -> bool) -> Option<Vec<u64>> {
     let folder_of = |index: u32| files[index as usize].parent().unwrap_or(Path::new(""));
     // The size and the place of each, in one number that sorts as the pair.
     let mut sized: Vec<u64> = Vec::with_capacity(missing.len());
@@ -922,7 +978,7 @@ fn smallest_first(root: &Path, files: &[PathBuf], missing: Vec<u32>, stop: &impl
         at = end;
     }
     sized.sort_unstable();
-    Some(sized.into_iter().map(|key| key as u32).collect())
+    Some(sized)
 }
 
 /// Reads a file's stamp and, unless it is too large, binary or not UTF-8,
@@ -1587,6 +1643,48 @@ mod tests {
         cache.forget(std::slice::from_ref(&folder.root));
         assert_eq!(cache.held(), Held::default());
         assert_eq!(texts(&cache, &folder.root, &files), truth);
+    }
+
+    #[test]
+    fn a_full_cache_does_not_ask_again_for_the_sizes_of_files_it_could_not_keep() {
+        let (folder, files) = folder_of_sizes();
+        let cap = 30 * (SLOT_COST + 120) + 10_000;
+        let cache = TextCache::new(cap, Duration::ZERO);
+        cache.fill(&folder.root, &files, || false);
+        assert_eq!(cache.sizes_asked.swap(0, Ordering::SeqCst), files.len());
+        assert_eq!(kept(&cache, &folder.root, &files), small_ones(&files));
+
+        // The folder is listed again with a file more: only its size is
+        // asked for, and being small it is kept.
+        folder.write("small_new.txt", "new");
+        let mut more = files.to_vec();
+        more.push(PathBuf::from("small_new.txt"));
+        let more = Arc::new(more);
+        cache.fill(&folder.root, &more, || false);
+        assert_eq!(cache.sizes_asked.swap(0, Ordering::SeqCst), 1);
+        let mut expected = small_ones(&files);
+        expected.push("small_new.txt".into());
+        assert_eq!(kept(&cache, &folder.root, &more), expected);
+
+        // A file let go of is asked about again, the others are not; and
+        // a search still reads every file as it is.
+        cache.forget(&[folder.path("large_0.txt")]);
+        cache.fill(&folder.root, &more, || false);
+        assert_eq!(cache.sizes_asked.swap(0, Ordering::SeqCst), 1);
+        assert_eq!(texts(&cache, &folder.root, &more), texts(&TextCache::new(0, Duration::ZERO), &folder.root, &more));
+
+        // Room made by letting go of small files is taken by the smallest
+        // of the rest, whose sizes are known.
+        let cap = 30 * (SLOT_COST + 120) + 27_000;
+        let cache = TextCache::new(cap, Duration::ZERO);
+        cache.fill(&folder.root, &files, || false);
+        cache.sizes_asked.store(0, Ordering::SeqCst);
+        cache.forget(&small_ones(&files).iter().map(|name| folder.path(name)).collect::<Vec<_>>());
+        cache.fill(&folder.root, &files, || false);
+        assert_eq!(cache.sizes_asked.load(Ordering::SeqCst), 30);
+        let kept = kept(&cache, &folder.root, &files);
+        assert_eq!(kept[0], "large_0.txt", "{kept:?}");
+        assert_eq!(kept[1..], small_ones(&files));
     }
 
     #[test]

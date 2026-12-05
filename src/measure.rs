@@ -468,8 +468,11 @@ fn measure_kept_text_at_a_cap() {
     search();
     let watched = spread(7, search);
     let after = footprint_megabytes() - before;
+    // The folder listed again, as after any change to it: what the filling
+    // then does before it finds there is no more room.
+    let refilled = spread(7, || cache.fill(&root, &Arc::new(files.to_vec()), || false));
     println!(
-        "cap {cap} MB, {} files: kept {} files, counted {:.1} MB; footprint {footprint:.1} MB once filled, {after:.1} MB after searching; filled in {}; searched again {stamped}; watched {watched}",
+        "cap {cap} MB, {} files: kept {} files, counted {:.1} MB; footprint {footprint:.1} MB once filled, {after:.1} MB after searching; filled in {}; searched again {stamped}; watched {watched}; filled again for a new list {refilled}",
         files.len(),
         held.files,
         held.bytes as f64 / 1_048_576.,
