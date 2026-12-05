@@ -613,20 +613,28 @@ mod tests {
             move |batch: Batch| forget_kept_text(&cache, &root, &batch)
         })
         .unwrap();
+        // The system may still tell of the files made just before the
+        // watcher started, late on a slow machine; that has to be over
+        // before anything is kept, or it would let go of the wrong file.
+        for _ in 0..3 {
+            watcher.flush();
+            std::thread::sleep(Duration::from_millis(100));
+        }
         cache.set_watched(&folder.root, true);
         cache.fill(&folder.root, &files, || false);
         assert_eq!(cache.held().files, 2);
 
         // Written by another program: the watcher's own thread lets go of
-        // the file, and the next search reads what is on disk now.
+        // the file, and the next search reads what is on disk now. While
+        // watched, what is kept is not checked against the disk, so only
+        // the watcher telling the cache can bring the new text.
         folder.write("a.rs", "three");
         let start = Instant::now();
-        while cache.held().files != 1 {
+        while cache.reader(&folder.root, &files).text(0).as_deref() != Some("three") {
             watcher.flush();
             assert!(start.elapsed() < Duration::from_secs(5), "the cache was never told");
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(cache.reader(&folder.root, &files).text(0).as_deref(), Some("three"));
 
         // When the system has lost track, the whole folder goes.
         cache.fill(&folder.root, &files, || false);
