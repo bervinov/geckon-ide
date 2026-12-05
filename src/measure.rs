@@ -124,7 +124,7 @@ fn measure_a_very_large_repository() {
     // search, so the measurements wait for the last of them to settle.
     std::thread::sleep(crate::search::cache::SETTLE);
     println!("\nA folder of {FILES} files in {} folders", FILES / 100);
-    let files = timed("list the files, as opening the folder does", || crate::project::walk(&folder.root));
+    let files = std::sync::Arc::new(timed("list the files, as opening the folder does", || crate::project::walk(&folder.root)));
     assert_eq!(files.len(), FILES);
     typical("list them again, the disk's cache warm", 5, |_| {
         crate::project::walk(&folder.root);
@@ -183,7 +183,7 @@ fn measure_a_very_large_repository() {
 /// current costs, and the first search, which reads every file, against
 /// the next ones, which check each file's stamp, and the next ones while a
 /// watcher keeps the text current.
-fn measure_kept_text(root: &std::path::Path, files: &[std::path::PathBuf], queries: &[(&str, bool)]) {
+fn measure_kept_text(root: &std::path::Path, files: &std::sync::Arc<Vec<std::path::PathBuf>>, queries: &[(&str, bool)]) {
     use std::sync::atomic::AtomicBool;
 
     use crate::search::cache::{DEFAULT_CAP_BYTES, SETTLE, TextCache};
@@ -202,7 +202,7 @@ fn measure_kept_text(root: &std::path::Path, files: &[std::path::PathBuf], queri
         }
     });
     typical("  the same, one stat a file (not used; for comparison)", 3, |_| {
-        for path in files {
+        for path in files.iter() {
             std::fs::metadata(root.join(path)).ok();
         }
     });
@@ -229,7 +229,168 @@ fn measure_kept_text(root: &std::path::Path, files: &[std::path::PathBuf], queri
 #[ignore]
 fn measure_geckon_itself() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files = timed("list geckon's own files", || crate::project::walk(root));
+    let files = std::sync::Arc::new(timed("list geckon's own files", || crate::project::walk(root)));
     println!("\ngeckon's own folder: {} files", files.len());
     measure_kept_text(root, &files, &[("needle_of_hay", false)]);
+}
+
+/// What the allocator has handed out and not yet been given back, in bytes,
+/// over every zone of it.
+fn heap_bytes() -> usize {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Statistics {
+        blocks_in_use: u32,
+        size_in_use: usize,
+        max_size_in_use: usize,
+        size_allocated: usize,
+    }
+    unsafe extern "C" {
+        fn malloc_zone_statistics(zone: *mut std::ffi::c_void, statistics: *mut Statistics);
+    }
+    let mut statistics = Statistics::default();
+    // SAFETY: a null zone asks for the sum over all zones; the answer is
+    // written into a value of the layout `malloc_statistics_t` has.
+    unsafe { malloc_zone_statistics(std::ptr::null_mut(), &mut statistics) };
+    statistics.size_in_use
+}
+
+/// Asks the allocator to give the system back the pages it holds free.
+fn give_back() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    // SAFETY: a null zone means every zone, and a goal of 0 means all it can.
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+}
+
+/// The memory taken from one step of opening a folder to the next: what
+/// the allocator handed out, what the system counts against the process,
+/// and what it would count once the allocator gave back its free pages.
+struct MemorySteps {
+    heap: usize,
+    footprint: f64,
+}
+
+impl MemorySteps {
+    fn start() -> Self {
+        give_back();
+        Self { heap: heap_bytes(), footprint: footprint_megabytes() }
+    }
+
+    fn step(&mut self, what: &str) {
+        let (heap, footprint) = (heap_bytes(), footprint_megabytes());
+        give_back();
+        let given_back = footprint_megabytes();
+        println!(
+            "{what:<52} {:>8.1} {:>10.1} {:>10.1}",
+            (heap as f64 - self.heap as f64) / 1_048_576.,
+            footprint - self.footprint,
+            given_back - self.footprint,
+        );
+        self.heap = heap;
+        self.footprint = given_back;
+    }
+}
+
+/// Processor time this process has used, and how often its threads were
+/// woken, so far.
+fn processor_and_wakeups() -> (Duration, u64) {
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    }
+    // SAFETY: `getrusage` fills the value it is given.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    let time = |time: libc::timeval| Duration::from_micros(time.tv_sec as u64 * 1_000_000 + time.tv_usec as u64);
+    // `rusage_info_v2`: after the 16-byte identifier and the two times come
+    // the wake-ups from idle and those from interrupts.
+    let mut info = [0u64; 32];
+    // SAFETY: the buffer is larger than `rusage_info_v2`.
+    unsafe { proc_pid_rusage(std::process::id() as i32, 2, info.as_mut_ptr()) };
+    (time(usage.ru_utime) + time(usage.ru_stime), info[4] + info[5])
+}
+
+/// Where the memory goes with a folder of 100,000 small text files open,
+/// the folder `scripts/versus.sh` opens in geckon and in Zed: the list of
+/// files, the watcher, and the text kept for find in files, in the order
+/// the window comes to them, then what going to a file and searching
+/// leave behind. And whether anything wakes up once the text is kept.
+#[test]
+#[ignore]
+fn measure_memory_of_a_large_folder() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use crate::search::cache::SETTLE;
+
+    let folder = TempProject::new(&[]);
+    for dir in 0..1000 {
+        let path = folder.root.join(format!("f{dir}"));
+        std::fs::create_dir(&path).unwrap();
+        for file in 0..100 {
+            std::fs::write(path.join(format!("{file}.txt")), format!("line one of {dir}/{file}\nline two\n")).unwrap();
+        }
+    }
+    std::thread::sleep(SETTLE);
+    println!("\nMemory with a folder of 100,000 small files open, in MB");
+    println!("{:<52} {:>8} {:>10} {:>10}", "", "heap", "footprint", "given back");
+    let mut memory = MemorySteps::start();
+    let files = Arc::new(crate::project::walk(&folder.root));
+    assert_eq!(files.len(), 100_000);
+    memory.step("the list of files");
+    let places = crate::workspace::places_to_watch(&folder.root, &files);
+    memory.step("the folders looked at without a watcher");
+    let (sender, _batches) = futures::channel::mpsc::unbounded();
+    let watcher = crate::watcher::Watcher::start(&folder.root, sender).unwrap();
+    memory.step("the watcher");
+    // As the window does: the background thread reads every file in.
+    let cache = crate::search::text_cache();
+    crate::search::warm(folder.root.clone(), files.clone());
+    let started = Instant::now();
+    while cache.held().files < files.len() {
+        assert!(started.elapsed() < Duration::from_secs(600), "the text was never all kept");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("{:<52} {:>8} {:>10}", "  (kept in the background in)", "", shown(started.elapsed()));
+    let held = cache.held();
+    memory.step(&format!("the text kept ({} files, counted {:.1} MB)", held.files, held.bytes as f64 / 1_048_576.));
+
+    // Nothing is to run once it is all kept: the background thread waits
+    // for the next folder without looking.
+    std::thread::sleep(Duration::from_millis(500));
+    let (time, wakeups) = processor_and_wakeups();
+    let idle = Duration::from_secs(5);
+    std::thread::sleep(idle);
+    let (time_after, wakeups_after) = processor_and_wakeups();
+    println!(
+        "{:<52} {:>8} {:>10}",
+        format!("idle for {} s: processor time, wake-ups", idle.as_secs()),
+        shown(time_after - time),
+        wakeups_after - wakeups
+    );
+    memory.step("  (idle)");
+
+    {
+        let mut previous = crate::picker::FileMatches::find(&files, "", None);
+        let typed = "f12/3.txt";
+        for end in 1..=typed.len() {
+            previous = crate::picker::FileMatches::find(&files, &typed[..end], Some(&previous));
+        }
+    }
+    memory.step("go to file, typed and closed");
+    let unsaved = std::collections::HashMap::new();
+    let matcher = crate::search::Matcher::new("needle", false).unwrap();
+    crate::search::search_files_in(cache, &folder.root, &files, &unsaved, &matcher, 2_000, &AtomicBool::new(false));
+    memory.step("searched, each file's stamp checked");
+    cache.set_watched(&folder.root, true);
+    for _ in 0..2 {
+        crate::search::search_files_in(cache, &folder.root, &files, &unsaved, &matcher, 2_000, &AtomicBool::new(false));
+    }
+    memory.step("searched, watched");
+    cache.set_watched(&folder.root, false);
+    cache.forget(std::slice::from_ref(&folder.root));
+    drop((places, watcher, files));
+    memory.step("all of it let go");
+    println!("{:<52} {:>8} {:>10.1}", "footprint of the whole process", "", footprint_megabytes());
 }
