@@ -741,6 +741,16 @@ What was done (367 tests passing):
   fault found there (brown highlights in light themes) and mended. How they
   look in the app itself is for you to see (`docs/walkthrough.md`, step 3).
   `cargo test -- --ignored print_the_themes --nocapture` prints them all.
+- The app icon, redrawn (2026-12-05): the gecko's paw the icon already
+  had, chosen by you from four ideas (a paw, an eye whose pupil is a text
+  cursor, a G drawn as a tail, a prompt whose underscore curls into a
+  tail). It is now flat and drawn as numbers in `assets/icon.svg`,
+  instead of a picture with shine painted on: five toes that are wide at
+  the palm and end in pads, in lime on a dark violet square. The toes stay
+  wide for most of their length, so the paw still reads at 16 pixels.
+  `assets/icon.png` is made from it with `scripts/svg.swift`, and already
+  has the shape and the margins of a macOS icon, so `scripts/bundle.sh`
+  keeps it as it is.
 
 ## Left out on purpose
 
