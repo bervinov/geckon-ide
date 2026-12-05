@@ -191,6 +191,71 @@ impl Ignores {
     }
 }
 
+/// The files outside the open folder whose rules say what is listed in it,
+/// whether they are there or not, since one made counts as much as one
+/// changed: the `.gitignore` and `.ignore` files of the folders above it, as
+/// far up as `Ignores` reads them, and the user's global excludes; and the
+/// git settings that say which file those are, a change to which may name
+/// another file to watch.
+#[derive(Debug, Default)]
+pub struct OuterRules {
+    pub files: Vec<PathBuf>,
+    pub settings: Vec<PathBuf>,
+}
+
+impl OuterRules {
+    pub fn of(root: &Path) -> Self {
+        let mut rules = Self::default();
+        for above in root.ancestors().skip(1) {
+            for name in [".gitignore", ".ignore"] {
+                add_by_every_name(&mut rules.files, above.join(name));
+            }
+            if above.join(".git").exists() {
+                break;
+            }
+        }
+        if let Some(global) = ignore::gitignore::gitconfig_excludes_path() {
+            add_by_every_name(&mut rules.files, global);
+        }
+        // Where `ignore` looks for the setting, as git does.
+        let config = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|path| !path.as_os_str().is_empty());
+        let home = std::env::home_dir();
+        match config("GIT_CONFIG_GLOBAL") {
+            Some(global) => add_by_every_name(&mut rules.settings, global),
+            None => {
+                if let Some(home) = &home {
+                    add_by_every_name(&mut rules.settings, home.join(".gitconfig"));
+                }
+                if let Some(xdg) = config("XDG_CONFIG_HOME").or_else(|| Some(home.as_ref()?.join(".config"))) {
+                    add_by_every_name(&mut rules.settings, xdg.join("git/config"));
+                }
+            }
+        }
+        add_by_every_name(&mut rules.settings, config("GIT_CONFIG_SYSTEM").unwrap_or_else(|| PathBuf::from("/etc/gitconfig")));
+        rules
+    }
+
+    /// Every path watched.
+    pub fn all(&self) -> impl Iterator<Item = &PathBuf> {
+        self.files.iter().chain(&self.settings)
+    }
+}
+
+/// Adds `path`, and the path it leads to through symbolic links if that is
+/// another: the system tells of a change by the path that was written, and
+/// settings kept elsewhere and linked to, as dotfiles often are, are written
+/// through either. For a file not there, its folder's links are followed.
+fn add_by_every_name(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    let real = std::fs::canonicalize(&path)
+        .ok()
+        .or_else(|| Some(std::fs::canonicalize(path.parent()?).ok()?.join(path.file_name()?)));
+    for path in [Some(path), real].into_iter().flatten() {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+}
+
 /// The rules of `.gitignore` and `.ignore` in `folder`, if it has any.
 fn rules_in(folder: &Path) -> Option<Gitignore> {
     let mut rules = GitignoreBuilder::new(folder);
@@ -273,6 +338,9 @@ mod flag {
 pub struct Sorter {
     root: PathBuf,
     git_folders: Vec<PathBuf>,
+    /// The files outside the folder whose rules hold in it, which are
+    /// watched with it.
+    outer: OuterRules,
     ignores: Ignores,
     /// The folders the system was asked to leave out. It tells of
     /// everything that is listed only while they stay ignored.
@@ -299,7 +367,14 @@ const MOVED_LOOKED_THROUGH: usize = 10_000;
 
 impl Sorter {
     pub fn new(root: &Path, git_folders: Vec<PathBuf>) -> Self {
-        Self { root: root.to_path_buf(), git_folders, ignores: Ignores::new(root), left_out: Vec::new(), linked: HashMap::new() }
+        Self {
+            root: root.to_path_buf(),
+            git_folders,
+            outer: OuterRules::of(root),
+            ignores: Ignores::new(root),
+            left_out: Vec::new(),
+            linked: HashMap::new(),
+        }
     }
 
     /// The folders right in the open folder that are ignored, `target/`
@@ -327,6 +402,18 @@ impl Sorter {
         let mut batch = Batch::default();
         let mut seen: HashMap<PathBuf, usize> = HashMap::new();
         for (path, flags) in events {
+            // Asked about first: being watched one by one, each is a root
+            // of the stream, whose being made or replaced is told as the
+            // root changing, which for the folder would mean a rescan.
+            let setting = self.outer.settings.iter().any(|file| file == path);
+            if setting || self.outer.files.iter().any(|file| file == path) {
+                self.ignores.forget();
+                batch.rules = true;
+                // Another global excludes file may be named now, to be
+                // watched in place of this one.
+                batch.restart |= setting;
+                continue;
+            }
             if flags & (MUST_SCAN_SUB_DIRS | USER_DROPPED | KERNEL_DROPPED | ROOT_CHANGED | MOUNT | UNMOUNT) != 0 {
                 batch.rescan = true;
                 continue;
@@ -429,7 +516,7 @@ impl Sorter {
         self.look_for_linked(&mut batch, &mut seen);
         if batch.rules {
             let Self { root, ignores, left_out, .. } = self;
-            batch.restart = left_out
+            batch.restart |= left_out
                 .iter()
                 .any(|folder| folder.strip_prefix(&*root).is_ok_and(|name| ignores.ignored(name, true).is_none()));
         }
@@ -562,7 +649,8 @@ impl Watcher {
     }
 
     /// Starts watching `root`, an absolute path with symbolic links
-    /// resolved, and the git folders that belong to it elsewhere. Takes a
+    /// resolved, the git folders that belong to it elsewhere and the files
+    /// of rules outside it (`OuterRules`). Takes a
     /// few milliseconds: run it off the main thread. Each batch that is not
     /// empty goes to `handle`, on the watcher's own thread: what must know
     /// of a change at once, before the main thread gets to it, learns of
@@ -576,6 +664,7 @@ impl Watcher {
             let mut watched = vec![root.to_path_buf()];
             watched.extend(git.iter().cloned());
             let mut sorter = Sorter::new(root, git);
+            watched.extend(sorter.outer.all().cloned());
             let left_out = sorter.left_out();
             let stream = mac::Stream::start(&watched, &left_out, LATENCY_SECONDS, since, move |events| {
                 let batch = sorter.sort(events.iter().map(|(path, flags)| (path.as_path(), *flags)));
@@ -948,6 +1037,51 @@ mod tests {
         let batch = sort_written(&mut sorter, &[folder.path(".git/info/exclude"), folder.path("a.rs")]);
         assert!(batch.rules);
         assert_eq!(batch.changes.iter().map(|change| change.path.as_path()).collect::<Vec<_>>(), [Path::new("a.rs")]);
+    }
+
+    #[test]
+    fn the_rules_above_the_folder_and_the_global_ones_are_watched() {
+        let folder = TempProject::new(&[("repo/.gitignore", "*.log\n"), ("repo/sub/a.rs", ""), ("settings", "")]);
+        std::fs::create_dir_all(folder.path("repo/.git")).unwrap();
+        let root = folder.path("repo/sub");
+        let outer = OuterRules::of(&root);
+        // Up to the top of the repository, there or not, and no further.
+        assert!(outer.files.contains(&folder.path("repo/.gitignore")) && outer.files.contains(&folder.path("repo/.ignore")));
+        assert!(!outer.files.iter().any(|file| file.parent() == Some(folder.root.as_path())), "{outer:?}");
+
+        let mut sorter = Sorter::new(&root, Vec::new());
+        sorter.outer.settings = vec![folder.path("settings")];
+        // Made, or replaced as an editor saves, it is told as a root of
+        // the stream changing: the rules changed, nothing more.
+        let made = flag::ROOT_CHANGED | flag::ITEM_CREATED | flag::ITEM_IS_FILE;
+        let batch = sorter.sort([(folder.path("repo/.ignore").as_path(), made)]);
+        assert!(batch.rules && !batch.rescan && !batch.restart, "{batch:?}");
+        // A setting may name another file to watch.
+        let batch = sort_written(&mut sorter, &[folder.path("settings")]);
+        assert!(batch.rules && batch.restart, "{batch:?}");
+        // The folder's own root changing still means a rescan.
+        assert!(sorter.sort([(root.as_path(), flag::ROOT_CHANGED)]).rescan);
+
+        // Told by the system, which watches them with the folder.
+        let (sender, mut batches) = unbounded();
+        let watcher = Watcher::start(&root, sender).unwrap();
+        folder.write("repo/.gitignore", "*.tmp\n");
+        wait_for(&mut batches, |batch| batch.rules);
+        folder.write("repo/.ignore", "x\n");
+        wait_for(&mut batches, |batch| batch.rules);
+        // What the system still has to tell of these is over first.
+        for _ in 0..3 {
+            watcher.flush();
+            std::thread::sleep(Duration::from_millis(100));
+            while batches.try_recv().is_ok() {}
+        }
+        // Nothing else above the folder is told of.
+        folder.write("repo/other.rs", "");
+        folder.write("repo/sub/b.rs", "");
+        let got = wait_for(&mut batches, |batch| !batch.changes.is_empty());
+        watcher.flush();
+        assert!(!got.rules && !got.rescan, "{got:?}");
+        assert_eq!(got.changes.iter().map(|change| change.path.as_path()).collect::<Vec<_>>(), [Path::new("b.rs")]);
     }
 
     #[test]
