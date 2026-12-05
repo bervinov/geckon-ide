@@ -24,7 +24,7 @@ measurements.
 |---|---|---|
 | Editing | multi-cursor, folds, find/replace, search in files, soft wrap, sticky scroll, two panes | vim mode, snippets of its own |
 | Languages | tree-sitter colours for 14 languages; LSP for Rust, Go, C/C++, Python, TypeScript: completion, hover, rename, format, quick fixes, references, problems list | language extensions |
-| Git | changes, side-by-side diff, commit of files or single changes, discard or revert one change, branches, push/pull/fetch and fetch in the background, blame, history of the branch and of a file, merge conflicts, stash | rebase, a graph of branches |
+| Git | changes, side-by-side diff, commit of files or single changes, discard or revert one change, branches, push/pull/fetch and fetch in the background, blame, history of the branch and of a file, a graph of every branch, merge conflicts, rebase with its conflicts, stash | interactive rebase |
 | Debugging | DAP with LLDB: breakpoints with conditions and hit counts, stepping, variables, run to cursor, stdin | other adapters tested for real |
 | AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), saving its own edits, the tests run and their failures read (Cargo, Go, pytest, Jest, node --test; other npm runners as text) with a cap per turn, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching | checks against a real model |
 | App | settings file and screen, start screen, own keys, themes, session, terminal, benchmark harness, headless measurements, recovery of unsaved text, crash log, optional auto-save | updates, signing |
@@ -773,6 +773,61 @@ What was done (367 tests passing):
   in the middle of a 1024-pixel canvas, as `assets/icon.png`, which
   `scripts/bundle.sh` keeps as it is. It still reads as a paw at 16
   pixels.
+
+### 12. The branch graph and rebase (done 2026-12-06)
+
+Why: the Git row of "Where geckon stands" lacks exactly these two. Today
+the history is a list of one branch's commits in a picker, so how
+branches part and meet cannot be seen; and bringing a branch up to date
+with `main` means a merge commit or the terminal. Both are daily work.
+
+| Part | Done when | Why |
+|---|---|---|
+| The graph | "Git: Branch Graph" lays the commits of every branch out over the editor, the latest first: a line for each branch, a dot for each commit, merges and forks joined; the branches, tags and HEAD named at their commits; the subject, author and when | To see where a branch stands against the others before acting on it |
+| Moving in it | Up and down, Page keys, Home/End; Enter on a commit lists its files and shows what it did to one, as the history does; Escape closes | The commit list's ways, kept |
+| Rebase | From the graph, R on a commit or a branch's label rebases the branch the folder is on onto it; "Git: Rebase onto Branch…" asks for the branch. Changes not committed are put aside and brought back (`--autostash`) | Up to date without a merge commit |
+| Conflicts in a rebase | A rebase stopped at a conflict says so in the changes panel, with the files; they are resolved as a merge's are; "Continue rebase" goes on once no conflict is left, and "Give up rebase" puts everything back | A rebase that stops is the case that needs help, not the one that does not |
+| Under test | The layout of lanes on forks, merges, octopus merges and branches that end; and rebase, its conflicts, continuing and giving up, on local repositories in temporary folders, no network | |
+
+Left out: an interactive rebase (reordering, squashing, editing
+messages): it is a different screen, and the terminal does it today.
+
+What was done (384 tests passing):
+
+- `src/graph.rs` lays the lanes out: a commit takes the lane that waits
+  for it, or the first free one; its first parent goes on in that lane,
+  each other parent joins the lane already waiting for it or a new one;
+  lanes freed at the right are given back. Under test: a line, a branch
+  and its merge, branches never merged, an octopus merge, a history cut
+  short.
+- `git::graph` reads every branch here and elsewhere and the tags (not
+  the stash), in date order with each commit before its parents, with
+  their names; `src/graph_view.rs` draws them over the tabs: lines and
+  curves in eight colours, a dot with a hole at the folder's commit,
+  the names as tags, then subject, author, when and id. Up/Down,
+  Page Up/Down, Home/End, Enter or a double click for the files of a
+  commit (their diff opens over the graph and Escape goes back to it),
+  R to rebase, Escape to close. Ctrl-Alt-G, Git ▸ Branch Graph and the
+  palette open it.
+- `git::rebase` (with `--autostash`), `continue_rebase` and
+  `abort_rebase`. A rebase that stops says so; the snapshot knows the
+  branch being rebased; the changes panel names it, says "rebasing, N
+  files with conflicts" and its button becomes "Continue rebase", which
+  refuses while a conflict is left or a resolved file is not saved. A
+  commit whose change was already there is left out rather than stopping
+  the rebase again. The status bar's links read "Take the base" and
+  "Take yours" in a rebase, where git's "ours" is the other side. "Git:
+  Rebase onto Branch" asks for the branch; Continue and Give Up Rebase
+  are in the Git menu and the palette, giving up asks first.
+- Under test, on repositories in temporary folders: the graph's commits,
+  parents and names; a rebase with a change not committed; a rebase that
+  stops, is given up, is resolved and continued; one whose commit comes
+  to nothing; and in the window, the graph's lanes before, during and
+  after a rebase started with R, the refusal to rebase a branch onto
+  itself, Enter on a commit, the conflict resolved in the editor and the
+  rebase continued.
+- Not looked at on screen: how the lanes and curves look is for you to see
+  (`docs/walkthrough.md`, step 21).
 
 ## Left out on purpose
 

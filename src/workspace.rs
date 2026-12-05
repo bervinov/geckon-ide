@@ -20,6 +20,7 @@ use crate::debug_panel::{DebugPanel, DebugPanelEvent};
 use crate::debugger::{self, Debugger, DebuggerEvent};
 use crate::diff_view::{Against, DiffEvent, DiffView};
 use crate::git::{self, FileStatus};
+use crate::graph_view::{GraphEvent, GraphView};
 use crate::editor::{Editor, Terms};
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::find_bar::{FindBar, FindBarEvent};
@@ -147,6 +148,10 @@ actions!(
         TakeBoth,
         NextConflict,
         AbortMerge,
+        ShowGraph,
+        RebaseOntoBranch,
+        ContinueRebase,
+        AbortRebase,
         ShowHistory,
         ShowFileHistory,
         StashChanges,
@@ -211,6 +216,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-.", FixWithAi, None),
         KeyBinding::new("ctrl-r", OpenRecent, None),
         KeyBinding::new("ctrl-shift-g", ShowChanges, None),
+        KeyBinding::new("ctrl-alt-g", ShowGraph, None),
         KeyBinding::new("cmd-shift-d", ShowDebug, None),
         KeyBinding::new("cmd-shift-m", ShowProblems, None),
         KeyBinding::new("cmd-shift-t", RunTests, None),
@@ -303,6 +309,8 @@ enum Choosing {
     DebugTarget(Vec<String>),
     /// The branches there are to switch to, after the offer to start one.
     Branch(Vec<git::Branch>),
+    /// The branches the one the folder is on can be rebased onto.
+    RebaseOnto(Vec<git::Branch>),
     /// Commits of the history, of the branch or of one file, to see one.
     Commit(Vec<git::Logged>, Option<PathBuf>),
     /// The files a commit changed, to see what it did to one.
@@ -338,6 +346,8 @@ pub struct Workspace {
     review: Option<Review>,
     /// The settings, shown over the tabs until closed.
     settings_view: Option<Entity<SettingsView>>,
+    /// The branch graph, over the tabs until it is closed.
+    graph_view: Option<Entity<GraphView>>,
     /// The branches being asked for, to offer.
     listing_branches: Option<gpui::Task<()>>,
     debugger: Entity<Debugger>,
@@ -425,6 +435,8 @@ const FETCH_LOOK: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How many commits a history offers.
 const HISTORY_LIMIT: usize = 500;
+/// The most commits the branch graph shows.
+const GRAPH_LIMIT: usize = 3000;
 
 /// How often unsaved text is kept aside and the disk is looked at. Where
 /// the open folder is watched, only files outside it are looked at.
@@ -742,6 +754,7 @@ impl Workspace {
             diff: None,
             review: None,
             settings_view: None,
+            graph_view: None,
             listing_branches: None,
             debugger,
             debug_panel,
@@ -1226,7 +1239,10 @@ impl Workspace {
                 }
                 DiffEvent::Closed => {
                     this.diff = None;
-                    this.focus_tab(window, cx);
+                    match &this.graph_view {
+                        Some(graph) => window.focus(&graph.focus_handle(cx)),
+                        None => this.focus_tab(window, cx),
+                    }
                     cx.notify();
                 }
                 DiffEvent::Open(path, line) => {
@@ -2050,9 +2066,10 @@ impl Workspace {
         if self.ai_panel.read(cx).is_input_focused(window, cx) {
             return;
         }
-        match &self.diff {
-            Some(diff) => window.focus(&diff.focus_handle(cx)),
-            None => self.focus_tab(window, cx),
+        match (&self.diff, &self.graph_view) {
+            (Some(diff), _) => window.focus(&diff.focus_handle(cx)),
+            (None, Some(graph)) => window.focus(&graph.focus_handle(cx)),
+            (None, None) => self.focus_tab(window, cx),
         }
     }
 
@@ -2068,6 +2085,7 @@ impl Workspace {
         // and so do the settings.
         self.diff = None;
         self.settings_view = None;
+        self.graph_view = None;
         let opened = self.project.update(cx, |project, cx| project.open(path, cx));
         self.error = opened.err().map(|cause| open_error(path, &cause));
         self.focus_tab(window, cx);
@@ -2924,6 +2942,13 @@ impl Workspace {
                 }
                 Some(_) => {}
             },
+            Some(Choosing::RebaseOnto(branches)) => {
+                if let Some(branch) = branches.get(index) {
+                    let onto = branch.name.clone();
+                    self.focus_active_tab(window, cx);
+                    self.rebase_onto(onto, window, cx);
+                }
+            }
             Some(Choosing::Commit(commits, file)) => {
                 if let Some(commit) = commits.get(index).cloned() {
                     match file {
@@ -2987,6 +3012,159 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 this.update(cx, |this, cx| this.changes_panel.update(cx, |panel, cx| panel.abort_merge(cx))).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// The commits of every branch laid out as a graph over the tabs.
+    fn show_graph(&mut self, _: &ShowGraph, window: &mut Window, cx: &mut Context<Self>) {
+        if self.graph_view.take().is_some() {
+            self.focus_active_tab(window, cx);
+            cx.notify();
+            return;
+        }
+        self.list_graph(None, window, cx);
+    }
+
+    /// Reads the graph afresh and puts it up, with `note` under its heading
+    /// if there is one: what came of something done from it.
+    fn list_graph(&mut self, note: Option<(String, bool)>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project.read(cx).root().map(Path::to_path_buf).filter(|_| self.project.read(cx).branch().is_some()) else {
+            self.error = Some("The open folder is not a git repository.".into());
+            cx.notify();
+            return;
+        };
+        let listing = cx.background_spawn(async move { git::graph(&root, GRAPH_LIMIT) });
+        self.listing_branches = Some(cx.spawn_in(window, async move |this, cx| {
+            let commits = listing.await;
+            this.update_in(cx, |this, window, cx| {
+                this.listing_branches = None;
+                if commits.is_empty() {
+                    this.error = Some("There are no commits to show.".into());
+                    cx.notify();
+                    return;
+                }
+                let graph = cx.new(|cx| GraphView::new(commits, cx));
+                if let Some((note, error)) = note {
+                    graph.update(cx, |graph, cx| graph.set_note(note, error, cx));
+                }
+                this.put_up_graph(graph, window, cx);
+            })
+            .ok();
+        }));
+    }
+
+    fn put_up_graph(&mut self, graph: Entity<GraphView>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(&graph, window, |this, _, event, window, cx| match event {
+            GraphEvent::Open(commit) => this.list_commit_files(commit.clone(), window, cx),
+            GraphEvent::Rebase(onto) => this.rebase_onto(onto.clone(), window, cx),
+            GraphEvent::Closed => {
+                this.graph_view = None;
+                this.focus_active_tab(window, cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        window.focus(&graph.focus_handle(cx));
+        // What was being compared or set gives way to it.
+        self.diff = None;
+        self.settings_view = None;
+        self.graph_view = Some(graph);
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Offers the branches the one the folder is on can be rebased onto.
+    fn rebase_onto_branch(&mut self, _: &RebaseOntoBranch, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project.read(cx).root().map(Path::to_path_buf).filter(|_| self.changes_on_show(cx)) else {
+            return;
+        };
+        let listing = cx.background_spawn(async move { git::branches(&root) });
+        self.listing_branches = Some(cx.spawn_in(window, async move |this, cx| {
+            let branches: Vec<git::Branch> = listing.await.into_iter().filter(|branch| !branch.current).collect();
+            this.update_in(cx, |this, window, cx| {
+                this.listing_branches = None;
+                if branches.is_empty() {
+                    this.error = Some("There is no other branch to rebase onto.".into());
+                    cx.notify();
+                    return;
+                }
+                let names = branches.iter().map(|branch| branch.name.clone()).collect();
+                this.show_picker(cx.new(|cx| Picker::choices(names, "Rebase this branch onto which?", cx)), window, cx);
+                this.choosing = Some(Choosing::RebaseOnto(branches));
+            })
+            .ok();
+        }));
+    }
+
+    /// Rebases the branch the folder is on onto `onto`, a branch or a
+    /// commit, and says how it went in the changes panel and, if it is on
+    /// show, in the graph, which is read afresh.
+    fn rebase_onto(&mut self, onto: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project.read(cx).root().map(Path::to_path_buf) else {
+            return;
+        };
+        let unsaved = self.project.read(cx).unsaved_tabs(cx).len();
+        if unsaved > 0 {
+            let said = "Save the files with unsaved changes first: a rebase rewrites the files on disk.";
+            match &self.graph_view {
+                Some(graph) => graph.update(cx, |graph, cx| graph.set_note(said, true, cx)),
+                None => self.error = Some(said.into()),
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(graph) = &self.graph_view {
+            graph.update(cx, |graph, cx| graph.set_note("Rebasing…", false, cx));
+        }
+        let rebasing = cx.background_spawn(async move { git::rebase(&root, &onto) });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = rebasing.await;
+            this.update_in(cx, |this, window, cx| {
+                this.changes_panel.update(cx, |panel, cx| panel.report(outcome.clone(), cx));
+                this.project.update(cx, |project, cx| project.files_changed(cx));
+                if this.graph_view.is_some() {
+                    let note = match outcome {
+                        Ok(said) => (said, false),
+                        Err(said) => (said, true),
+                    };
+                    this.list_graph(Some(note), window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Goes on with a rebase that stopped at conflicts.
+    fn continue_rebase(&mut self, _: &ContinueRebase, _: &mut Window, cx: &mut Context<Self>) {
+        if self.project.read(cx).git_rebasing().is_none() {
+            self.error = Some("No rebase is under way.".into());
+            cx.notify();
+            return;
+        }
+        self.changes_on_show(cx);
+        self.changes_panel.update(cx, |panel, cx| panel.continue_rebase(cx));
+    }
+
+    /// Gives up a rebase that stopped at conflicts, once the user is sure.
+    fn abort_rebase(&mut self, _: &AbortRebase, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.read(cx).git_rebasing().is_none() {
+            self.error = Some("No rebase is under way.".into());
+            cx.notify();
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Give up the rebase?",
+            Some("The branch and every file go back to what they were before the rebase, and what was resolved so far is lost."),
+            &["Give Up Rebase", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update(cx, |this, cx| this.changes_panel.update(cx, |panel, cx| panel.abort_rebase(cx))).ok();
             }
         })
         .detach();
@@ -4357,6 +4535,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::next_conflict))
             .on_action(cx.listener(Self::abort_merge))
             .on_action(cx.listener(Self::show_history))
+            .on_action(cx.listener(Self::show_graph))
+            .on_action(cx.listener(Self::rebase_onto_branch))
+            .on_action(cx.listener(Self::continue_rebase))
+            .on_action(cx.listener(Self::abort_rebase))
             .on_action(cx.listener(Self::show_file_history))
             .on_action(cx.listener(Self::stash_changes))
             .on_action(cx.listener(Self::unstash))
@@ -4418,8 +4600,14 @@ impl Render for Workspace {
                                     .overflow_hidden()
                                     .flex()
                                     .flex_row()
+                                    // The branch graph lies over the tabs
+                                    // until it is closed.
+                                    .children(self.graph_view.clone().map(|graph| {
+                                        div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "graph".into()).child(kept(graph))
+                                    }))
                                     // What changed in a file lies over the
-                                    // tabs until it is closed.
+                                    // tabs until it is closed, and over the
+                                    // graph it was opened from.
                                     .children(self.diff.clone().map(|diff| {
                                         div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "diff".into()).child(kept(diff))
                                     }))
@@ -4517,6 +4705,12 @@ impl Render for Workspace {
                                 // In a conflict, the ways to resolve it.
                                 (None, _) if conflict.is_some() => {
                                     let (at, of) = conflict.unwrap_or_default();
+                                    // In a rebase, git's "ours" is the base
+                                    // and "theirs" the commit being put on it.
+                                    let (ours, theirs) = match self.project.read(cx).git_rebasing() {
+                                        Some(_) => ("Take the base", "Take yours"),
+                                        None => ("Take ours", "Take theirs"),
+                                    };
                                     let side = |id: &'static str, label: &'static str, side: git::Side| {
                                         div()
                                             .id(id)
@@ -4530,8 +4724,8 @@ impl Render for Workspace {
                                         .flex()
                                         .gap_3()
                                         .child(div().flex_none().child(format!("Conflict {at} of {of}:")))
-                                        .child(side("take-ours", "Take ours", git::Side::Ours))
-                                        .child(side("take-theirs", "Take theirs", git::Side::Theirs))
+                                        .child(side("take-ours", ours, git::Side::Ours))
+                                        .child(side("take-theirs", theirs, git::Side::Theirs))
                                         .child(side("take-both", "Take both", git::Side::Both))
                                 }
                                 // A problem comes with a way to hand it to the assistant.
@@ -5302,6 +5496,115 @@ mod tests {
             .update(cx, |workspace, _, cx| workspace.project.read(cx).root().map(Path::to_path_buf))
             .unwrap();
         assert_eq!(root, Some(folder.root.clone()));
+    }
+
+    #[gpui::test]
+    fn the_graph_shows_the_branches_and_a_branch_is_rebased_from_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let folder = TempProject::new(&[("a.txt", "one\n"), ("b.txt", "b\n")]);
+        crate::git::testing::init_repo(&folder);
+        crate::git::testing::set_author(&folder);
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git").arg("-C").arg(&folder.root).args(args).output().unwrap();
+            assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+            String::from_utf8(done.stdout).unwrap()
+        };
+        // Commits a second apart, for the graph to have them in an order.
+        let commit_at = |message: &str, second: u32| {
+            let date = format!("2030-01-01T00:00:{second:02}");
+            let done = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&folder.root)
+                .args(["commit", "-q", "-am", message])
+                .env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        };
+        // feature changes b and then a; trunk changes a as well.
+        git(&["switch", "-q", "-c", "feature"]);
+        folder.write("b.txt", "b on feature\n");
+        commit_at("Feature b", 1);
+        folder.write("a.txt", "feature\n");
+        commit_at("Feature a", 2);
+        git(&["switch", "-q", "trunk"]);
+        folder.write("a.txt", "trunk\n");
+        commit_at("Trunk a", 3);
+        git(&["switch", "-q", "feature"]);
+
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let graph = |cx: &mut VisualTestContext, said: &dyn Fn(&[String], Option<&str>) -> bool| {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                let seen = window.update(cx, |workspace, _, cx| workspace.graph_view.as_ref().map(|graph| (graph.read(cx).lines(), graph.read(cx).note()))).unwrap();
+                if let Some((lines, note)) = seen
+                    && said(&lines, note.as_deref())
+                {
+                    return (lines, note);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let seen = window.update(cx, |workspace, _, cx| workspace.graph_view.as_ref().map(|graph| (graph.read(cx).lines(), graph.read(cx).note()))).unwrap();
+            panic!("the graph never showed what was waited for: {seen:?}");
+        };
+
+        // Two branches from the first commit: two lanes, the folder's own
+        // commit chosen.
+        cx.dispatch_action(ShowGraph);
+        let (lines, _) = graph(&mut cx, &|lines, _| lines.len() == 4);
+        assert_eq!(lines, ["  ● [trunk] Trunk a", "› │● [feature] Feature a", "  │● Feature b", "  ● first"]);
+
+        // The branch the folder is on is not rebased onto itself.
+        cx.simulate_keystrokes("r");
+        let (_, note) = graph(&mut cx, &|_, note| note.is_some());
+        assert!(note.unwrap().starts_with("That is the branch the folder is on"));
+
+        // Onto trunk: it stops at the conflict in a.txt, which the changes
+        // panel shows, and the side bar is the changes.
+        cx.simulate_keystrokes("up r");
+        let (lines, note) = graph(&mut cx, &|_, note| note.is_some_and(|note| note.starts_with("The rebase stopped")));
+        assert_eq!(note.as_deref(), Some("The rebase stopped at a conflict in 1 file. Resolve them and Continue rebase, or Give up rebase."));
+        assert!(lines.iter().any(|line| line.contains("Feature b") && line.contains("[HEAD]")), "{lines:?}");
+        let panel = window.update(&mut cx, |workspace, _, cx| workspace.changes_panel.read(cx).lines(cx)).unwrap();
+        assert_eq!(panel[..2], ["feature  ·  rebasing, 1 file with conflicts  ·  1 changed file", "Continue rebase"]);
+
+        // Enter on a commit offers its files; Escape goes back to the graph.
+        // Meanwhile the branch is still where it was, and HEAD is on the
+        // commits put on so far.
+        cx.simulate_keystrokes("escape");
+        cx.dispatch_action(ShowGraph);
+        let (lines, _) = graph(&mut cx, &|lines, _| lines.len() == 5);
+        assert_eq!(lines, ["  ● [feature] Feature a", "  ● Feature b", "› │● [HEAD] Feature b", "  │● [trunk] Trunk a", "  ● first"]);
+        cx.simulate_keystrokes("enter");
+        wait_until(&mut cx, |cx| window.update(cx, |workspace, _, _| workspace.picker.is_some() || workspace.diff.is_some()).unwrap());
+        cx.simulate_keystrokes("escape");
+
+        // Resolved and saved, it is continued to the end.
+        window.update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("a.txt"), window, cx)).unwrap();
+        assert!(window.update(&mut cx, |workspace, _, _| workspace.graph_view.is_none()).unwrap());
+        cx.dispatch_action(NextConflict);
+        cx.dispatch_action(TakeBoth);
+        cx.simulate_keystrokes("cmd-s");
+        cx.dispatch_action(ContinueRebase);
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if window.update(&mut cx, |workspace, _, cx| workspace.project.read(cx).git_rebasing().is_none() && !workspace.changes_panel.read(cx).is_busy()).unwrap() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(git(&["log", "--format=%s"]), "Feature a\nFeature b\nTrunk a\nfirst\n");
+        assert_eq!(folder.read("a.txt"), "trunk\nfeature\n");
+
+        // The graph is one line now.
+        cx.dispatch_action(ShowGraph);
+        let (lines, _) = graph(&mut cx, &|lines, _| lines.len() == 4);
+        assert_eq!(lines, ["› ● [feature] Feature a", "  ● Feature b", "  ● [trunk] Trunk a", "  ● first"]);
+        // The same action puts it away.
+        cx.dispatch_action(ShowGraph);
+        assert!(window.update(&mut cx, |workspace, _, _| workspace.graph_view.is_none()).unwrap());
     }
 
     /// Lets the app run until `done` holds. Requests to the model go through

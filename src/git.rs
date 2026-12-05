@@ -57,6 +57,9 @@ pub struct Snapshot {
     /// A merge has stopped to have its conflicts resolved: the next commit
     /// ends it.
     pub merging: bool,
+    /// A rebase has stopped to have its conflicts resolved: the name of the
+    /// branch being rebased, which git is not on meanwhile.
+    pub rebasing: Option<String>,
 }
 
 /// Runs git in `folder` and returns what it printed, if it succeeded.
@@ -104,7 +107,8 @@ fn snapshot_without_files(folder: &Path) -> Snapshot {
     let mut counts = counts.iter().flat_map(|counts| counts.split_whitespace()).map(|count| count.parse().unwrap_or(0));
     let (behind, ahead) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
     let merging = git(folder, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_some();
-    Snapshot { branch, files: HashMap::new(), upstream, ahead, behind, merging }
+    let rebasing = rebased_branch(folder);
+    Snapshot { branch, files: HashMap::new(), upstream, ahead, behind, merging, rebasing }
 }
 
 /// The files `git status --porcelain=v1 -z` says changed, by absolute path:
@@ -376,9 +380,11 @@ fn git_far(folder: &Path, args: &str) -> Result<String, String> {
     }
 }
 
-/// The last line of what git said, which is where it sums up.
+/// The last line of what git said, which is where it sums up. A line it
+/// wrote over with a carriage return, as it does to show progress, counts
+/// as one of its own.
 fn last_line(said: &str) -> Option<String> {
-    said.lines().rev().map(str::trim).find(|line| !line.is_empty()).map(str::to_string)
+    said.split(['\n', '\r']).rev().map(str::trim).find(|line| !line.is_empty()).map(str::to_string)
 }
 
 /// Asks the other side what is new, without changing any file here.
@@ -615,6 +621,191 @@ pub fn files_of_commit(folder: &Path, id: &str) -> Vec<(PathBuf, FileStatus)> {
         files.push((top.join(path), status));
     }
     files
+}
+
+/// A name a commit goes by.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Label {
+    /// The branch the folder is on.
+    Current(String),
+    /// Another branch here.
+    Branch(String),
+    /// A branch elsewhere, as in `origin/main`.
+    Remote(String),
+    Tag(String),
+    /// The folder is on this commit and on no branch.
+    Detached,
+}
+
+impl Label {
+    /// The name as it is written.
+    pub fn name(&self) -> &str {
+        match self {
+            Label::Current(name) | Label::Branch(name) | Label::Remote(name) | Label::Tag(name) => name,
+            Label::Detached => "HEAD",
+        }
+    }
+}
+
+/// A commit of the graph of every branch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphCommit {
+    pub logged: Logged,
+    /// The ids of its parents, the first parent first.
+    pub parents: Vec<String>,
+    /// The branches and tags at it, and HEAD if the folder is on it.
+    pub labels: Vec<Label>,
+}
+
+/// The last `limit` commits of every branch, here and elsewhere, and of
+/// the tags, the latest first and each before its parents.
+pub fn graph(folder: &Path, limit: usize) -> Vec<GraphCommit> {
+    let count = format!("-n{limit}");
+    let args = ["log", "--exclude=refs/stash", "--all", "--date-order", "--decorate=full", &count, "--format=%H%x1f%h%x1f%an%x1f%at%x1f%s%x1f%P%x1f%D%x1e"];
+    let Some(told) = git(folder, &args) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&told)
+        .split('\u{1e}')
+        .filter_map(|entry| {
+            let mut fields = entry.trim_start_matches('\n').split('\u{1f}');
+            let logged = Logged {
+                id: fields.next().filter(|id| !id.is_empty())?.to_string(),
+                short: fields.next()?.to_string(),
+                author: fields.next()?.to_string(),
+                time: fields.next()?.parse().unwrap_or(0),
+                subject: fields.next()?.to_string(),
+            };
+            let parents = fields.next()?.split_whitespace().map(str::to_string).collect();
+            let labels = fields.next().unwrap_or_default().split(", ").filter_map(label).collect();
+            Some(GraphCommit { logged, parents, labels })
+        })
+        .collect()
+}
+
+/// A name as `git log --decorate=full` writes it, if it is one to show.
+fn label(written: &str) -> Option<Label> {
+    let written = written.trim();
+    if written == "HEAD" {
+        return Some(Label::Detached);
+    }
+    if let Some(name) = written.strip_prefix("HEAD -> refs/heads/") {
+        return Some(Label::Current(name.to_string()));
+    }
+    if let Some(name) = written.strip_prefix("tag: refs/tags/") {
+        return Some(Label::Tag(name.to_string()));
+    }
+    if let Some(name) = written.strip_prefix("refs/heads/") {
+        return Some(Label::Branch(name.to_string()));
+    }
+    // What a remote calls its own main branch is not one more.
+    written.strip_prefix("refs/remotes/").filter(|name| !name.ends_with("/HEAD")).map(|name| Label::Remote(name.to_string()))
+}
+
+/// Runs git for a rebase: one that would ask for a message is given the
+/// one it has.
+fn git_rebase(folder: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(args)
+        .env("GIT_EDITOR", "true")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|cause| format!("git could not be run: {cause}"))?;
+    let said = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    match output.status.success() {
+        true => Ok(said.trim().to_string()),
+        false => Err(said.trim().to_string()),
+    }
+}
+
+/// The branch a rebase that has stopped is rebasing, if one has: its name,
+/// or the commit it began on when it was on no branch.
+fn rebased_branch(folder: &Path) -> Option<String> {
+    ["rebase-merge", "rebase-apply"].iter().find_map(|state| {
+        let path = git(folder, &["rev-parse", "--git-path", state])?;
+        let path = folder.join(String::from_utf8_lossy(&path).trim());
+        if !path.is_dir() {
+            return None;
+        }
+        let head = std::fs::read_to_string(path.join("head-name")).unwrap_or_default();
+        let head = head.trim();
+        Some(head.strip_prefix("refs/heads/").unwrap_or(head).to_string())
+    })
+}
+
+/// How a rebase that stopped is told: where, and what to do.
+fn stopped_at_conflicts(folder: &Path) -> String {
+    let count = unmerged(folder).len();
+    let files = if count == 1 { "1 file".to_string() } else { format!("{count} files") };
+    format!("The rebase stopped at a conflict in {files}. Resolve them and Continue rebase, or Give up rebase.")
+}
+
+/// The files with conflicts left to resolve, by absolute path.
+fn unmerged(folder: &Path) -> Vec<PathBuf> {
+    let Some(top) = git(folder, &["rev-parse", "--show-toplevel"]).map(|top| PathBuf::from(String::from_utf8_lossy(&top).trim())) else {
+        return Vec::new();
+    };
+    let listed = git(folder, &["diff", "--name-only", "-z", "--diff-filter=U"]).unwrap_or_default();
+    String::from_utf8_lossy(&listed).split('\0').filter(|name| !name.is_empty()).map(|name| top.join(name)).collect()
+}
+
+/// Puts the commits of the branch the folder is on that `onto` does not
+/// have on top of `onto`, one by one. Changes not committed are put aside
+/// first and brought back after. A conflict stops it: that is told, and
+/// the rebase waits to be continued or given up.
+pub fn rebase(folder: &Path, onto: &str) -> Result<String, String> {
+    if onto.starts_with('-') {
+        return Err(format!("\"{onto}\" is not a branch or a commit."));
+    }
+    if rebased_branch(folder).is_some() {
+        return Err("A rebase is already under way: Continue rebase or Give up rebase first.".to_string());
+    }
+    match git_rebase(folder, &["rebase", "--autostash", onto]) {
+        Ok(said) => Ok(last_line(&said).unwrap_or_else(|| "Rebased.".to_string())),
+        Err(_) if rebased_branch(folder).is_some() => Ok(stopped_at_conflicts(folder)),
+        Err(said) => Err(said),
+    }
+}
+
+/// Goes on with a rebase that stopped at conflicts, once none is left in
+/// its files: they are marked resolved, and the next commits are put on.
+/// A commit whose change is already there, and so has nothing left to
+/// change, is left out.
+pub fn continue_rebase(folder: &Path) -> Result<String, String> {
+    if rebased_branch(folder).is_none() {
+        return Err("No rebase is under way.".to_string());
+    }
+    let files = unmerged(folder);
+    for file in &files {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        if !conflicts(&text).is_empty() {
+            let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            return Err(format!("{name} still has conflicts. Resolve them, save, then Continue rebase."));
+        }
+    }
+    if !files.is_empty() {
+        let mut args = vec!["add", "--"];
+        let names: Vec<String> = files.iter().map(|file| file.to_string_lossy().into_owned()).collect();
+        args.extend(names.iter().map(String::as_str));
+        git_run(folder, &args)?;
+    }
+    let went_on = git_rebase(folder, &["rebase", "--continue"]).or_else(|said| {
+        let emptied = rebased_branch(folder).is_some() && unmerged(folder).is_empty() && git(folder, &["diff", "--cached", "--quiet"]).is_some();
+        if emptied { git_rebase(folder, &["rebase", "--skip"]) } else { Err(said) }
+    });
+    match went_on {
+        Ok(said) => Ok(last_line(&said).unwrap_or_else(|| "Rebased.".to_string())),
+        Err(_) if rebased_branch(folder).is_some() && !unmerged(folder).is_empty() => Ok(stopped_at_conflicts(folder)),
+        Err(said) => Err(said),
+    }
+}
+
+/// Gives up a rebase that stopped: the branch, and the files, go back to
+/// what they were before it.
+pub fn abort_rebase(folder: &Path) -> Result<String, String> {
+    git_rebase(folder, &["rebase", "--abort"]).map(|_| "The rebase was given up; the branch is as it was before it.".to_string())
 }
 
 /// A place where a merge left both sides of a change in a file, between a
@@ -1055,6 +1246,133 @@ mod tests {
     /// Commits everything in the folder with `message`.
     fn commit(folder: &TempProject, message: &str) {
         commit_all(&folder.root, message).unwrap();
+    }
+
+    /// Runs git in the folder, which must succeed.
+    fn run(folder: &TempProject, args: &[&str]) {
+        git_run(&folder.root, args).unwrap_or_else(|said| panic!("git {args:?}: {said}"));
+    }
+
+    #[test]
+    fn the_graph_has_every_branch_with_its_parents_and_names() {
+        let folder = TempProject::new(&[("a.txt", "one\n")]);
+        init_repo(&folder);
+        super::testing::set_author(&folder);
+        run(&folder, &["switch", "-q", "-c", "feature"]);
+        folder.write("b.txt", "feature\n");
+        commit(&folder, "feature work");
+        run(&folder, &["switch", "-q", "trunk"]);
+        folder.write("a.txt", "two\n");
+        commit(&folder, "trunk work");
+        run(&folder, &["tag", "v1"]);
+        run(&folder, &["merge", "-q", "--no-edit", "feature"]);
+        run(&folder, &["stash", "list"]);
+
+        let laid = graph(&folder.root, 100);
+        let subjects: Vec<&str> = laid.iter().map(|commit| commit.logged.subject.as_str()).collect();
+        assert_eq!(subjects.len(), 4, "{subjects:?}");
+        assert_eq!(subjects[0], "Merge branch 'feature' into trunk");
+        assert_eq!(subjects[3], "first");
+        let merge = &laid[0];
+        assert_eq!(merge.labels, [Label::Current("trunk".into())]);
+        assert_eq!(merge.parents.len(), 2);
+        let feature = laid.iter().find(|commit| commit.logged.subject == "feature work").unwrap();
+        assert_eq!(feature.labels, [Label::Branch("feature".into())]);
+        assert_eq!(merge.parents[1], feature.logged.id);
+        assert!(laid.iter().find(|commit| commit.logged.subject == "trunk work").unwrap().labels.contains(&Label::Tag("v1".into())));
+        assert!(laid[3].parents.is_empty());
+
+        // Off any branch, HEAD is named; a branch elsewhere is, but not its HEAD.
+        assert_eq!(label("HEAD"), Some(Label::Detached));
+        assert_eq!(label("refs/remotes/origin/main"), Some(Label::Remote("origin/main".into())));
+        assert_eq!(label("refs/remotes/origin/HEAD"), None);
+        assert_eq!(graph(&folder.root, 2).len(), 2);
+    }
+
+    #[test]
+    fn a_branch_is_rebased_onto_another_and_its_changes_kept() {
+        let folder = TempProject::new(&[("a.txt", "one\n"), ("b.txt", "b\n")]);
+        init_repo(&folder);
+        super::testing::set_author(&folder);
+        run(&folder, &["switch", "-q", "-c", "feature"]);
+        folder.write("b.txt", "b on feature\n");
+        commit(&folder, "feature work");
+        run(&folder, &["switch", "-q", "trunk"]);
+        folder.write("a.txt", "two\n");
+        commit(&folder, "trunk work");
+        run(&folder, &["switch", "-q", "feature"]);
+        // A change not committed comes through.
+        folder.write("c.txt", "not committed\n");
+        folder.write("a.txt", "two\n");
+        assert_eq!(rebase(&folder.root, "trunk").unwrap(), "Successfully rebased and updated refs/heads/feature.");
+        let subjects: Vec<String> = history(&folder.root, None, 10).into_iter().map(|commit| commit.subject).collect();
+        assert_eq!(subjects, ["feature work", "trunk work", "first"]);
+        assert_eq!(folder.read("c.txt"), "not committed\n");
+        assert_eq!(snapshot(&folder.root).rebasing, None);
+        assert!(rebase(&folder.root, "--root").is_err());
+        assert!(rebase(&folder.root, "nowhere").is_err());
+    }
+
+    #[test]
+    fn a_rebase_that_stops_at_a_conflict_is_continued_or_given_up() {
+        let folder = TempProject::new(&[("a.txt", "one\n")]);
+        init_repo(&folder);
+        super::testing::set_author(&folder);
+        run(&folder, &["switch", "-q", "-c", "feature"]);
+        folder.write("a.txt", "feature\n");
+        commit(&folder, "feature changes a");
+        folder.write("b.txt", "more\n");
+        commit(&folder, "feature adds b");
+        run(&folder, &["switch", "-q", "trunk"]);
+        folder.write("a.txt", "trunk\n");
+        commit(&folder, "trunk changes a");
+        run(&folder, &["switch", "-q", "feature"]);
+
+        let said = rebase(&folder.root, "trunk").unwrap();
+        assert_eq!(said, "The rebase stopped at a conflict in 1 file. Resolve them and Continue rebase, or Give up rebase.");
+        let seen = snapshot(&folder.root);
+        assert_eq!(seen.rebasing.as_deref(), Some("feature"));
+        assert_eq!(seen.files.get(&folder.path("a.txt")), Some(&FileStatus::Conflicted));
+        assert!(rebase(&folder.root, "trunk").is_err());
+        // Not while a conflict is left.
+        assert!(continue_rebase(&folder.root).unwrap_err().contains("a.txt still has conflicts"));
+
+        // Given up, all is as it was.
+        abort_rebase(&folder.root).unwrap();
+        assert_eq!(snapshot(&folder.root).rebasing, None);
+        assert_eq!(folder.read("a.txt"), "feature\n");
+
+        // Resolved, it goes on to the end.
+        rebase(&folder.root, "trunk").unwrap();
+        let text = folder.read("a.txt");
+        let conflict = conflicts(&text)[0].clone();
+        folder.write("a.txt", &text.replacen(&text[conflict.whole.clone()], "trunk and feature\n", 1));
+        assert_eq!(continue_rebase(&folder.root).unwrap(), "Successfully rebased and updated refs/heads/feature.");
+        let subjects: Vec<String> = history(&folder.root, None, 10).into_iter().map(|commit| commit.subject).collect();
+        assert_eq!(subjects, ["feature adds b", "feature changes a", "trunk changes a", "first"]);
+        assert_eq!((folder.read("a.txt"), snapshot(&folder.root).rebasing), ("trunk and feature\n".to_string(), None));
+        assert!(continue_rebase(&folder.root).is_err());
+    }
+
+    #[test]
+    fn a_commit_a_rebase_finds_already_there_is_left_out() {
+        let folder = TempProject::new(&[("a.txt", "one\n")]);
+        init_repo(&folder);
+        super::testing::set_author(&folder);
+        run(&folder, &["switch", "-q", "-c", "feature"]);
+        folder.write("a.txt", "feature\n");
+        commit(&folder, "feature changes a");
+        run(&folder, &["switch", "-q", "trunk"]);
+        folder.write("a.txt", "trunk\n");
+        commit(&folder, "trunk changes a");
+        run(&folder, &["switch", "-q", "feature"]);
+        rebase(&folder.root, "trunk").unwrap();
+        // Resolved by taking trunk's side, the commit changes nothing.
+        folder.write("a.txt", "trunk\n");
+        continue_rebase(&folder.root).unwrap();
+        let subjects: Vec<String> = history(&folder.root, None, 10).into_iter().map(|commit| commit.subject).collect();
+        assert_eq!(subjects, ["trunk changes a", "first"]);
+        assert_eq!(snapshot(&folder.root).rebasing, None);
     }
 
     #[test]

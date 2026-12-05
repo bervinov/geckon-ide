@@ -193,6 +193,9 @@ impl ChangesPanel {
 
     /// What the link that commits says.
     fn commit_label(&self, cx: &App) -> String {
+        if self.project.read(cx).git_rebasing().is_some() {
+            return "Continue rebase".to_string();
+        }
         if self.project.read(cx).git_merging() {
             return "Commit merge".to_string();
         }
@@ -229,6 +232,8 @@ impl ChangesPanel {
         let Some(branch) = project.branch() else {
             return "This folder is not a git repository".to_string();
         };
+        // In a rebase git is on no branch: the one being rebased is named.
+        let branch = project.git_rebasing().filter(|rebased| !rebased.is_empty()).unwrap_or(branch);
         let far = match project.git_ahead_behind() {
             Some((0, 0)) | None => String::new(),
             Some((ahead, 0)) => format!(" ↑{ahead}"),
@@ -236,11 +241,16 @@ impl ChangesPanel {
             Some((ahead, behind)) => format!(" ↑{ahead} ↓{behind}"),
         };
         let conflicted = project.git_changes().iter().filter(|(_, status)| *status == FileStatus::Conflicted).count();
-        let merging = match (project.git_merging(), conflicted) {
-            (false, _) => String::new(),
-            (true, 0) => "  ·  merging".to_string(),
-            (true, 1) => "  ·  merging, 1 file with conflicts".to_string(),
-            (true, count) => format!("  ·  merging, {count} files with conflicts"),
+        let doing = match (project.git_merging(), project.git_rebasing().is_some()) {
+            (_, true) => Some("rebasing"),
+            (true, false) => Some("merging"),
+            (false, false) => None,
+        };
+        let merging = match (doing, conflicted) {
+            (None, _) => String::new(),
+            (Some(doing), 0) => format!("  ·  {doing}"),
+            (Some(doing), 1) => format!("  ·  {doing}, 1 file with conflicts"),
+            (Some(doing), count) => format!("  ·  {doing}, {count} files with conflicts"),
         };
         match project.git_change_count() {
             0 => format!("{branch}{far}{merging}  ·  nothing to commit"),
@@ -334,6 +344,28 @@ impl ChangesPanel {
         self.run("Giving up the merge…", git::abort_merge, cx);
     }
 
+    /// Gives up a rebase that stopped at conflicts.
+    pub fn abort_rebase(&mut self, cx: &mut Context<Self>) {
+        self.run("Giving up the rebase…", git::abort_rebase, cx);
+    }
+
+    /// Goes on with a rebase that stopped at conflicts, once those resolved
+    /// in tabs are saved.
+    pub fn continue_rebase(&mut self, cx: &mut Context<Self>) {
+        let project = self.project.read(cx);
+        let unsaved: Vec<String> = project
+            .git_changes()
+            .into_iter()
+            .filter(|(path, status)| *status == FileStatus::Conflicted && project.tab_for_path(path, cx).is_some_and(|tab| project.tabs()[tab].read(cx).buffer().is_dirty()))
+            .map(|(path, _)| project.display_path(&path))
+            .collect();
+        if !unsaved.is_empty() {
+            self.set_status(format!("Save {} first: git takes what is on disk.", unsaved.join(", ")), true, cx);
+            return;
+        }
+        self.run("Continuing the rebase…", git::continue_rebase, cx);
+    }
+
     /// Puts every change aside under `message`.
     pub fn stash(&mut self, message: String, cx: &mut Context<Self>) {
         self.run("Putting the changes aside…", move |root| git::stash(root, &message), cx);
@@ -378,6 +410,10 @@ impl ChangesPanel {
 
     /// Commits the ticked changes under the message in the field.
     fn commit(&mut self, cx: &mut Context<Self>) {
+        if self.project.read(cx).git_rebasing().is_some() {
+            self.continue_rebase(cx);
+            return;
+        }
         if self.project.read(cx).git_merging() {
             self.commit_merge(cx);
             return;

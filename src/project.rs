@@ -178,6 +178,12 @@ impl Project {
         self.git.merging
     }
 
+    /// The branch a rebase that has stopped for its conflicts to be
+    /// resolved is rebasing, if one has.
+    pub fn git_rebasing(&self) -> Option<&str> {
+        self.git.rebasing.as_deref()
+    }
+
     /// The files that differ from the last commit, by path, in order.
     pub fn git_changes(&self) -> Vec<(PathBuf, FileStatus)> {
         let mut changes: Vec<(PathBuf, FileStatus)> =

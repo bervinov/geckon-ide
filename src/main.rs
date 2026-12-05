@@ -20,6 +20,8 @@ mod file_tree;
 mod find_bar;
 mod frame_log;
 mod git;
+mod graph;
+mod graph_view;
 mod inline_edit;
 mod keychain;
 mod keys;
@@ -353,6 +355,11 @@ fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Switch Branch…", workspace::SwitchBranch),
                 MenuItem::action("New Branch…", workspace::NewBranch),
+                MenuItem::separator(),
+                MenuItem::action("Branch Graph", workspace::ShowGraph),
+                MenuItem::action("Rebase onto Branch…", workspace::RebaseOntoBranch),
+                MenuItem::action("Continue Rebase", workspace::ContinueRebase),
+                MenuItem::action("Give Up Rebase", workspace::AbortRebase),
                 MenuItem::separator(),
                 MenuItem::action("Pull", workspace::GitPull),
                 MenuItem::action("Push", workspace::GitPush),

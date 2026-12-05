@@ -83,6 +83,15 @@ Each step says what to do, then what to look at. Keys are the defaults.
     `git checkout -` and change the same line differently, commit,
     `git merge other`. Back in geckon, open the file. **Look:** the two sides
     tinted, the links in the status bar; take ours, theirs, both.
+21. Ctrl-Alt-G (or Git ▸ Branch Graph). **Look:** a lane for each branch,
+    the dots, the curves where `other` parts and is merged, the names at
+    their commits; the folder's own commit picked. Enter on a commit lists
+    its files. Then make a branch that is behind: in the terminal,
+    `git checkout -b late HEAD~2`, change a line, commit. In the graph,
+    move to the branch you came from and press R. **Look:** the note under
+    the heading, the graph read again as one line; and, if you made it
+    conflict, "rebasing" in the changes panel, "Take the base" and "Take
+    yours" in the status bar, then Git ▸ Continue Rebase.
 
 ## 5. Assistant (5 min; costs a few cents of API use)
 
