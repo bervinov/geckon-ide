@@ -186,6 +186,7 @@ pub fn commands() -> Vec<Command> {
         "Open Settings" => workspace::OpenSettings,
         "Open Settings File" => workspace::OpenSettingsFile,
         "Open Keyboard Shortcuts" => workspace::OpenKeys,
+        "Open Snippets" => workspace::OpenSnippets,
         "Open MCP Servers" => workspace::OpenMcpServers,
         "Open Crash Log" => workspace::OpenCrashLog,
         "Quit geckon" => workspace::Quit,

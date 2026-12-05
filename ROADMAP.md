@@ -22,7 +22,7 @@ measurements.
 
 | Area | Has | Does not have |
 |---|---|---|
-| Editing | multi-cursor, folds, find/replace, search in files, soft wrap, sticky scroll, two panes | vim mode, snippets of its own |
+| Editing | multi-cursor, folds, find/replace, search in files, soft wrap, sticky scroll, two panes, snippets (built in, the user's own in VS Code's format, and those of language servers) | vim mode |
 | Languages | tree-sitter colours for 14 languages; LSP for Rust, Go, C/C++, Python, TypeScript: completion, hover, rename, format, quick fixes, references, problems list | language extensions |
 | Git | changes, side-by-side diff, commit of files or single changes, discard or revert one change, branches, push/pull/fetch and fetch in the background, blame, history of the branch and of a file, a graph of every branch, merge conflicts, rebase with its conflicts, stash | interactive rebase |
 | Debugging | DAP with LLDB: breakpoints with conditions and hit counts, stepping, variables, run to cursor, stdin | other adapters tested for real |
@@ -827,7 +827,68 @@ What was done (384 tests passing):
   itself, Enter on a commit, the conflict resolved in the editor and the
   rebase continued.
 - Not looked at on screen: how the lanes and curves look is for you to see
-  (`docs/walkthrough.md`, step 21).
+  (`docs/walkthrough.md`, step 22).
+
+### 13. Snippets (done 2026-12-06)
+
+Why: the Editing row of "Where geckon stands" lacks them, and every editor
+someone would come from has them. Today a language server's snippet is
+flattened to plain text, so `for ${1:item} in ${2:items}` lands without
+anywhere to type: the names have to be found and selected by hand. Small
+shapes typed many times a day (a test, an `if err != nil`, a `describe`)
+are the case snippets are for.
+
+| Part | Done when | Why |
+|---|---|---|
+| The syntax | Bodies are written as VS Code writes them: `$1`, `${1:default}` with others inside it, `${1\|one,two\|}` (the first choice), `$0` for where the cursor ends, `\$` and `\}`, and the variables `TM_SELECTED_TEXT`, `TM_FILENAME`, `TM_FILENAME_BASE` | So the snippets people already have, and those language servers send, work unchanged |
+| Expanding | Tab after a snippet's prefix puts its body in place of the prefix, the lines after the first indented as the line is; an open completion menu and an AI suggestion still take Tab first | Tab is where every other editor expands them |
+| Moving between places | The first place to type is selected; Tab goes to the next, Shift-Tab back, the last Tab to `$0`; a place written twice is typed in at once with a cursor at each; Escape, or moving the cursor away from the place, ends it | The point of a snippet: type the names, not find them |
+| Built in | A few for Rust, Python, Go, JavaScript and TypeScript: a function, a test, a loop, the error check | Useful on the first day, before anyone writes their own |
+| The user's own | `snippets.json` beside the settings, in the format of VS Code's `.code-snippets` files (a name for each, with `prefix`, `body`, `description`, `scope`); "Open Snippets" opens it, saving it puts it in force and says what in it is wrong; one of the user's with the prefix of a built-in one replaces it | A file one can copy snippets into from VS Code; the same way as the keys file |
+| From language servers | Completions sent as snippets keep their places to type in: geckon tells servers it takes snippets, and accepting one expands it as above | rust-analyzer's `fn`, `match` arms and call arguments come as snippets |
+| Under test | The parsing, the indent, the places with their mirrors, Tab, Shift-Tab and Escape, the cursor leaving, undo, the user's file and its errors, a server's snippet | |
+
+Left out: transforms of variables (`${1/(.*)/${1:/upcase}/}`) and the rarer
+variables (dates, clipboard, line numbers): little used, and the text stays
+readable without them; a picker of snippets: the completion menu is where
+they would go, and that is a later step.
+
+What was done (399 tests passing):
+
+- `src/snippets.rs` reads a body into its parts and writes it out for the
+  line it goes on: places with what they hold, places inside places,
+  choices, mirrors that share the first default written, the three
+  variables with their defaults, escapes; anything that is not a place
+  after all stays as text. Lines after the first take the line's indent
+  and tabs become spaces. The built-in sets: 10 for Rust, 7 for Python, 6
+  for Go, 8 for JavaScript, TypeScript and TSX.
+- `src/editor/stops.rs` holds the snippet in hand. Tab after a prefix
+  (the longest that fits, not the end of a longer word; the user's before
+  a built-in one of the same length) expands it as one step to undo and
+  selects the first place, every range of it with a cursor. The places
+  move with every edit and grow with what is typed in the one in hand;
+  Tab and Shift-Tab go between them, the last Tab to `$0`. Escape, undo,
+  new text, or a cursor outside the place ends it, and Tab is Tab again.
+  An open completion menu and an AI suggestion still take Tab first.
+- `snippets.json` beside the settings, in VS Code's `.code-snippets`
+  format; `scope` takes geckon's names and VS Code's (`typescriptreact`,
+  `cpp`, `shellscript`). "Open Snippets" (palette, and geckon ▸
+  Snippets…) writes it out with an example the first time; it is read at
+  start and on every save, and what is wrong with it is named in the
+  status bar.
+- Language servers are told geckon takes snippets; a completion sent as
+  one shows its plain text in the menu and, accepted, gives its places.
+  `lsp::snippet_text`, which flattened them, is gone.
+- Under test: the parsing, mirrors, places inside places, escapes, the
+  indent, variables, the choice of prefix, every built-in body; in the
+  editor, Tab through a Rust `for`, a Go `for` typed in at three places at
+  once, Escape and leaving the place, a plain Tab where there is no
+  snippet, the user's snippet over a built-in one, a server's snippet
+  accepted from the menu, and undo; in the window, the file opened,
+  saved with a slip in it, and its snippet used. The real rust-analyzer
+  test passes with snippets on.
+- Not looked at on screen: the selection at each place (`docs/walkthrough.md`,
+  step 15).
 
 ## Left out on purpose
 

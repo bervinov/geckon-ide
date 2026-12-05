@@ -892,6 +892,7 @@ impl AiPanel {
                     label: part(file.file_name()).unwrap_or_default(),
                     detail: part(file.parent().map(Path::as_os_str)).unwrap_or_default(),
                     insert_text: format!("@{} ", file.display()),
+                    snippet: None,
                     filter_text: String::new(),
                     sort_text: String::new(),
                     source: Value::Null,

@@ -94,6 +94,11 @@ impl SettingsFile {
     pub fn keys(&self) -> PathBuf {
         self.0.with_file_name("keys.json")
     }
+
+    /// The file of the user's own snippets, beside them.
+    pub fn snippets(&self) -> PathBuf {
+        self.0.with_file_name("snippets.json")
+    }
 }
 
 /// The settings file in the user's application support folder.

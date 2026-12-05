@@ -61,6 +61,9 @@ pub struct Completion {
     pub detail: String,
     /// What is put into the file.
     pub insert_text: String,
+    /// The snippet `insert_text` is the plain text of, when it was sent as
+    /// one: accepting it gives its places to type in.
+    pub snippet: Option<String>,
     /// What the typed letters are matched against, in lowercase.
     pub filter_text: String,
     /// The server's ranking: completions sort by this, smallest first.
@@ -330,9 +333,14 @@ impl Editor {
         };
         let item = &menu.items[menu.fitting[menu.selected]];
         let cursor = self.cursor();
-        self.buffer.break_undo_group();
-        self.edit(menu.anchor..cursor, &item.insert_text, cx);
-        self.buffer.break_undo_group();
+        match &item.snippet {
+            Some(body) => self.insert_snippet(menu.anchor..cursor, body, cx),
+            None => {
+                self.buffer.break_undo_group();
+                self.edit(menu.anchor..cursor, &item.insert_text, cx);
+                self.buffer.break_undo_group();
+            }
+        }
         if !item.source.is_null() {
             cx.emit(EditorEvent::CompletionAccepted(item.source.clone()));
         }
@@ -862,6 +870,7 @@ mod tests {
             label: label.to_string(),
             detail: String::new(),
             insert_text: label.to_string(),
+            snippet: None,
             filter_text: label.to_lowercase(),
             sort_text: sort_text.to_string(),
             source: serde_json::Value::Null,

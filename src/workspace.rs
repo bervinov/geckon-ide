@@ -106,6 +106,7 @@ actions!(
         OpenSettings,
         OpenSettingsFile,
         OpenKeys,
+        OpenSnippets,
         OpenMcpServers,
         OpenCrashLog,
         ToggleTerminal,
@@ -2360,6 +2361,7 @@ impl Workspace {
         if self.after_save(result, is_new, window, cx) {
             self.settings_saved(&editor, cx);
             self.keys_saved(&editor, cx);
+            self.snippets_saved(&editor, cx);
             self.mcp_servers_saved(&editor, cx);
             then(self, window, cx);
         }
@@ -2423,6 +2425,40 @@ impl Workspace {
             let written = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, crate::keys::STARTER));
             if let Err(cause) = written {
                 self.error = Some(format!("Could not create the keys file: {cause}").into());
+                cx.notify();
+                return;
+            }
+        }
+        self.open_path(&file, window, cx);
+    }
+
+    /// If the file just saved is the one of the user's own snippets, puts
+    /// them in force, and says what in the file could not be understood.
+    fn snippets_saved(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+        let Some(file) = cx.try_global::<SettingsFile>().map(SettingsFile::snippets) else {
+            return;
+        };
+        if editor.read(cx).buffer().path() != file.canonicalize().ok().as_deref() {
+            return;
+        }
+        let text = editor.read(cx).text();
+        let wrong = crate::snippets::apply(&text, cx);
+        if !wrong.is_empty() {
+            self.error = Some(format!("Some snippets were not taken: {}", wrong.join("; ")).into());
+        }
+        cx.notify();
+    }
+
+    /// Opens the file of the user's own snippets, written out with a word
+    /// on how it is filled in if it does not exist yet. Saving it applies it.
+    fn open_snippets(&mut self, _: &OpenSnippets, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = cx.try_global::<SettingsFile>().map(SettingsFile::snippets) else {
+            return;
+        };
+        if !file.exists() {
+            let written = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, crate::snippets::STARTER));
+            if let Err(cause) = written {
+                self.error = Some(format!("Could not create the snippets file: {cause}").into());
                 cx.notify();
                 return;
             }
@@ -4479,6 +4515,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_settings_file))
             .on_action(cx.listener(Self::open_crash_log))
             .on_action(cx.listener(Self::open_keys))
+            .on_action(cx.listener(Self::open_snippets))
             .on_action(cx.listener(Self::open_mcp_servers))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::show_file_changes))
@@ -5693,6 +5730,7 @@ mod tests {
                 label: label.to_string(),
                 detail: "macro".to_string(),
                 insert_text: label.to_string(),
+                snippet: None,
                 filter_text: label.to_lowercase(),
                 sort_text: label.to_string(),
                 source: serde_json::Value::Null,
@@ -5766,6 +5804,41 @@ mod tests {
         assert_eq!(file_text(window, &mut cx), "one\none\ntwo\n");
         cx.simulate_keystrokes("alt-shift-down");
         assert_eq!(file_text(window, &mut cx), "one\none\none\ntwo\n");
+    }
+
+    #[gpui::test]
+    fn saving_the_snippets_file_puts_them_in_force(cx: &mut TestAppContext) {
+        let state = TempProject::new(&[]);
+        let folder = TempProject::new(&[("a.rs", "fn main() {\n    \n}\n")]);
+        cx.update(|cx| cx.set_global(SettingsFile(state.path("settings.json"))));
+        let window = open(&folder.path("a.rs"), cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let error = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, _| workspace.error.clone()).unwrap().map(|error| error.to_string());
+        let write = |text: &str, cx: &mut VisualTestContext| {
+            window
+                .update(cx, |workspace, _, cx| {
+                    workspace.active_editor(cx).unwrap().update(cx, |editor, cx| {
+                        let all = 0..editor.text().len();
+                        editor.replace(all, text, cx);
+                    })
+                })
+                .unwrap();
+            cx.simulate_keystrokes("cmd-s");
+            cx.run_until_parked();
+        };
+
+        cx.dispatch_action(OpenSnippets);
+        assert_eq!(tabs(window, &mut cx), ["a.rs", "[snippets.json]"]);
+        assert_eq!(file_text(window, &mut cx), crate::snippets::STARTER);
+
+        write("{\"Print\": {\"scope\": \"rust\", \"prefix\": \"dbg\", \"body\": \"dbg!(&$1);\"},\n \"Odd\": {\"body\": \"x\"}}\n", &mut cx);
+        assert_eq!(error(&mut cx).as_deref(), Some("Some snippets were not taken: \"Odd\" has no \"prefix\""));
+        cx.simulate_keystrokes("ctrl-tab");
+        cx.simulate_keystrokes("down cmd-right");
+        cx.simulate_input("dbg");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("total");
+        assert_eq!(file_text(window, &mut cx), "fn main() {\n    dbg!(&total);\n}\n");
     }
 
     #[gpui::test]

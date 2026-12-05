@@ -1538,11 +1538,9 @@ fn completions(result: &Value) -> Vec<Completion> {
                 .as_str()
                 .or(item["insertText"].as_str())
                 .unwrap_or(&label);
-            // Format 2 is a snippet with tab stops, which geckon does not have.
-            let insert_text = match item["insertTextFormat"].as_u64() {
-                Some(2) => lsp::snippet_text(text),
-                _ => text.to_string(),
-            };
+            // Format 2 is a snippet, with places to type in.
+            let snippet = (item["insertTextFormat"].as_u64() == Some(2)).then(|| text.to_string());
+            let insert_text = snippet.as_deref().map_or_else(|| text.to_string(), crate::snippets::plain_text);
             let detail = item["detail"]
                 .as_str()
                 .or(item["labelDetails"]["detail"].as_str())
@@ -1551,6 +1549,7 @@ fn completions(result: &Value) -> Vec<Completion> {
                 // Details can run to several lines; the menu has room for one.
                 detail: detail.lines().next().unwrap_or_default().to_string(),
                 insert_text,
+                snippet,
                 filter_text: item["filterText"].as_str().unwrap_or(&label).to_lowercase(),
                 sort_text: item["sortText"].as_str().unwrap_or(&label).to_string(),
                 source: item.clone(),
@@ -1989,8 +1988,10 @@ mod tests {
         editor.update(cx, |editor, cx| {
             assert_eq!(editor.completion_labels(), ["helper", "hello"]);
             editor.accept_completion_for_test(cx);
-            // The snippet's tab stop is gone from what was inserted.
+            // The snippet's place to end is where the cursor is.
             assert!(editor.text().contains("\thelper()\n"), "{}", editor.text());
+            let cursor = editor.selected_range();
+            assert_eq!(&editor.text()[..cursor.start], "package a\n\nfunc main() {\n\thelper(");
         });
         // The import that belongs with the completion follows by itself.
         wait_until(cx, |cx| editor.read_with(cx, |editor, _| editor.text().contains("import \"fmt\"")));
@@ -2258,9 +2259,12 @@ mod tests {
     #[test]
     fn completions_are_read_from_either_shape_of_answer() {
         let list = json!([{"label": "alpha", "detail": "fn()\nmore"}, {"label": "Beta", "filterText": "beta_filter",
-            "textEdit": {"newText": "beta()"}}, {"detail": "no label"}]);
+            "textEdit": {"newText": "beta()"}}, {"detail": "no label"},
+            {"label": "gamma", "insertText": "gamma(${1:x})$0", "insertTextFormat": 2}]);
         let read = completions(&list);
-        assert_eq!(read.len(), 2);
+        assert_eq!(read.len(), 3);
+        assert_eq!((read[2].insert_text.as_str(), read[2].snippet.as_deref()), ("gamma(x)", Some("gamma(${1:x})$0")));
+        assert_eq!(read[0].snippet, None);
         assert_eq!((read[0].label.as_str(), read[0].detail.as_str(), read[0].insert_text.as_str()), ("alpha", "fn()", "alpha"));
         assert_eq!((read[1].insert_text.as_str(), read[1].filter_text.as_str()), ("beta()", "beta_filter"));
         assert_eq!(completions(&json!({"items": [{"label": "x"}]})).len(), 1);

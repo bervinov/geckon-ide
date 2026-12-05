@@ -367,7 +367,8 @@ pub fn initialize_params(folder: &Path) -> Value {
                 },
                 "completion": {
                     "completionItem": {
-                        "snippetSupport": false,
+                        // Snippets keep their places to type in.
+                        "snippetSupport": true,
                         "insertReplaceSupport": false,
                         // Edits that go with a completion, such as an import,
                         // are asked for when it is accepted.
@@ -605,46 +606,6 @@ pub fn workspace_edits(edit: &Value) -> Vec<(PathBuf, Value)> {
     files
 }
 
-/// The plain text of a completion that was written as a snippet: tab stops
-/// such as `$1` go, and placeholders such as `${1:name}` leave their text.
-pub fn snippet_text(snippet: &str) -> String {
-    let mut text = String::with_capacity(snippet.len());
-    let mut chars = snippet.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => text.extend(chars.next()),
-            '$' if chars.peek().is_some_and(char::is_ascii_digit) => {
-                while chars.peek().is_some_and(char::is_ascii_digit) {
-                    chars.next();
-                }
-            }
-            '$' if chars.peek() == Some(&'{') => {
-                chars.next();
-                // The body up to the matching brace, which may nest.
-                let mut body = String::new();
-                let mut depth = 1;
-                for inner in chars.by_ref() {
-                    match inner {
-                        '{' => depth += 1,
-                        '}' => depth -= 1,
-                        _ => {}
-                    }
-                    if depth == 0 {
-                        break;
-                    }
-                    body.push(inner);
-                }
-                // "1:default" keeps its default; "1" and "1|a,b|" keep nothing.
-                if let Some((_, default)) = body.split_once(':') {
-                    text.push_str(&snippet_text(default));
-                }
-            }
-            other => text.push(other),
-        }
-    }
-    text
-}
-
 #[cfg(test)]
 pub mod testing {
     use std::io::{BufReader, PipeReader, PipeWriter};
@@ -818,16 +779,6 @@ mod tests {
 
         assert_eq!(Encoding::from_capabilities(&json!({"positionEncoding": "utf-8"})), Encoding::Utf8);
         assert_eq!(Encoding::from_capabilities(&json!({})), Encoding::Utf16);
-    }
-
-    #[test]
-    fn snippets_are_reduced_to_their_text() {
-        assert_eq!(snippet_text("println!($0)"), "println!()");
-        assert_eq!(snippet_text("for ${1:item} in ${2:items} {\n\t$0\n}"), "for item in items {\n\t\n}");
-        assert_eq!(snippet_text("${1:fn ${2:name}()}"), "fn name()");
-        assert_eq!(snippet_text("cost: \\$5"), "cost: $5");
-        assert_eq!(snippet_text("${1|one,two|}"), "");
-        assert_eq!(snippet_text("plain"), "plain");
     }
 
     #[test]

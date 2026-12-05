@@ -64,26 +64,33 @@ Each step says what to do, then what to look at. Keys are the defaults.
     with `node --test` or Jest is at hand, open it and do the same: a
     failure listed with its line, Cmd-Alt-T inside a `func TestX` or an
     `it("…")`.
+15. In a Rust file, on an empty line inside a function, type `for` and Tab.
+    **Look:** `item` selected; type a name, Tab to `items`, Tab again to the
+    body; the cursor and the selection at each place. In a Go file, `for`
+    and Tab, then type over `i`: **look** that all three `i` change at once.
+    Then Cmd-Shift-P, "Open Snippets", add one from the file's example and
+    save: **look** that it works at once, and that a slip in the file is
+    named in the status bar.
 
 ## 4. Git (6 min, in the scratch copy)
 
-15. Change two files and save. **Look:** the marks in the gutter, in the file
+16. Change two files and save. **Look:** the marks in the gutter, in the file
     tree, in the tab titles.
-16. Ctrl-Shift-G. **Look:** the changes panel; open a file's diff from it.
+17. Ctrl-Shift-G. **Look:** the changes panel; open a file's diff from it.
     Is the side-by-side view readable, are the colours of added and removed
     lines clear?
-17. In the diff, F7 to the next change, Cmd-Alt-Z to revert one. **Look:**
+18. In the diff, F7 to the next change, Cmd-Alt-Z to revert one. **Look:**
     what moves, where the focus ends up.
-18. Commit one file from the panel. **Look:** the commit message box, what
+19. Commit one file from the panel. **Look:** the commit message box, what
     the panel says afterwards.
-19. Cmd-Shift-P, "Git: Branch History", then "Git: File History". **Look:**
+20. Cmd-Shift-P, "Git: Branch History", then "Git: File History". **Look:**
     the list, opening a commit from it.
-20. Make a conflict: in a terminal in the scratch copy,
+21. Make a conflict: in a terminal in the scratch copy,
     `git checkout -b other`, change line 1 of `ROADMAP.md`, commit,
     `git checkout -` and change the same line differently, commit,
     `git merge other`. Back in geckon, open the file. **Look:** the two sides
     tinted, the links in the status bar; take ours, theirs, both.
-21. Ctrl-Alt-G (or Git ▸ Branch Graph). **Look:** a lane for each branch,
+22. Ctrl-Alt-G (or Git ▸ Branch Graph). **Look:** a lane for each branch,
     the dots, the curves where `other` parts and is merged, the names at
     their commits; the folder's own commit picked. Enter on a commit lists
     its files. Then make a branch that is behind: in the terminal,
@@ -95,24 +102,24 @@ Each step says what to do, then what to look at. Keys are the defaults.
 
 ## 5. Assistant (5 min; costs a few cents of API use)
 
-21. Cmd-L. **Look:** the panel, where the key goes if it is not set.
-22. Ask it to add a comment to two files. **Look:** the cards for each edit,
+23. Cmd-L. **Look:** the panel, where the key goes if it is not set.
+24. Ask it to add a comment to two files. **Look:** the cards for each edit,
     the "Review changes" link; Cmd-Shift-R and go through the review with
     `y`, `u`, `]`.
-23. Select a few lines, Cmd-K, ask for a change. **Look:** the inline box and
+25. Select a few lines, Cmd-K, ask for a change. **Look:** the inline box and
     the result.
-24. Type slowly in a file and pause. **Look:** the grey Tab suggestion, its
+26. Type slowly in a file and pause. **Look:** the grey Tab suggestion, its
     position, Tab to take it.
 
 ## 6. The rest (4 min)
 
-25. Ctrl-` for the terminal; run `ls -la` and `top`, then q. **Look:**
+27. Ctrl-` for the terminal; run `ls -la` and `top`, then q. **Look:**
     colours, the cursor, resizing the panel.
-26. Cmd-Shift-D, F5 on a small Rust program with a breakpoint (F9).
+28. Cmd-Shift-D, F5 on a small Rust program with a breakpoint (F9).
     **Look:** the debug panel, the current line, variables.
-27. Cmd-, for settings; change two settings with the keyboard. **Look:**
+29. Cmd-, for settings; change two settings with the keyboard. **Look:**
     the rows, the descriptions, Esc back.
-28. Quit with an unsaved file, open again. **Look:** what geckon says, the
+30. Quit with an unsaved file, open again. **Look:** what geckon says, the
     text that comes back.
 
 ## What to send back

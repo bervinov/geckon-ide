@@ -42,6 +42,7 @@ mod search;
 mod search_panel;
 mod session;
 mod settings;
+mod snippets;
 mod settings_view;
 mod startup_log;
 mod syntax;
@@ -109,6 +110,7 @@ fn main() {
             // with them shows when the file is opened and saved.
             let file = settings::SettingsFile(file);
             keys::load(&file.keys(), cx);
+            snippets::load(&file.snippets(), cx);
             cx.set_global(file);
             startup_log::mark("keys read");
         }
@@ -251,6 +253,7 @@ fn menus() -> Vec<Menu> {
             items: vec![
                 MenuItem::action("Settings…", workspace::OpenSettings),
                 MenuItem::action("Keyboard Shortcuts…", workspace::OpenKeys),
+                MenuItem::action("Snippets…", workspace::OpenSnippets),
                 MenuItem::action("MCP Servers…", workspace::OpenMcpServers),
                 MenuItem::separator(),
                 MenuItem::action("Quit geckon", workspace::Quit),

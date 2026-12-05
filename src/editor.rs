@@ -30,6 +30,7 @@ mod folds;
 mod intel;
 mod pinned;
 mod rows;
+mod stops;
 
 pub use breakpoints::Terms;
 pub use intel::{Completion, CompletionView, Diagnostic, InlayHint, Severity, Signature};
@@ -606,6 +607,8 @@ pub struct Editor {
     /// How the line could go on, as suggested by the AI: the offset it
     /// belongs at, which is the cursor, and the text.
     suggestion: Option<(usize, SharedString)>,
+    /// A snippet being filled in, with its places to type in.
+    snippet: Option<stops::SnippetSession>,
     /// The pair of brackets at the cursor, with the text version and cursor
     /// it was found for.
     bracket_match: Option<((u64, usize), Option<(usize, usize)>)>,
@@ -676,6 +679,7 @@ impl Editor {
             signature: None,
             hover_timer: None,
             suggestion: None,
+            snippet: None,
             bracket_match: None,
             git_base: None,
             git_blame: None,
@@ -817,6 +821,7 @@ impl Editor {
         self.reveal = None;
         self.highlights.clear();
         self.auto_closers.clear();
+        self.snippet = None;
         self.diagnostics.clear();
         self.inlay_hints.clear();
         self.completions = None;
@@ -1053,6 +1058,7 @@ impl Editor {
         self.goal_column = None;
         self.highlights.clear();
         self.auto_closers.clear();
+        self.snippet = None;
         self.diagnostics.clear();
         self.inlay_hints.clear();
         self.completions = None;
@@ -1120,6 +1126,7 @@ impl Editor {
             highlight.range = rebase(&highlight.range, edited, new_len);
         }
         self.rebase_folds(edited, new_len);
+        self.rebase_snippet(edited, new_len);
         // The other cursors stay on their text when it is edited elsewhere.
         for selection in &mut self.extra {
             selection.range = rebase(&selection.range, edited, new_len);
@@ -1441,6 +1448,11 @@ impl Editor {
         if self.close_signature(cx) || self.close_hover(cx) || self.close_suggestion(cx) {
             return;
         }
+        // Escape leaves a snippet as it is, with one cursor.
+        if self.end_snippet(cx) {
+            self.drop_other_cursors(cx);
+            return;
+        }
         // With several cursors, Escape goes back to one.
         if self.drop_other_cursors(cx) {
             return;
@@ -1493,6 +1505,9 @@ impl Editor {
         }
         if self.mode == Mode::Code && self.selection_spans_lines() {
             self.indent_lines(cx);
+            return;
+        }
+        if self.expand_snippet(cx) {
             return;
         }
         let position = self.buffer.offset_to_position(self.selected_range.start);
@@ -1578,6 +1593,7 @@ impl Editor {
         self.highlights.clear();
         self.auto_closers.clear();
         self.extra.clear();
+        self.snippet = None;
         self.rebase_folds_through(&undone.changes);
         self.rebase_breakpoints(&undone.changes);
         self.selected_range = undone.cursor..undone.cursor;
@@ -1965,14 +1981,24 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &Newline, _, cx| this.at_each(cx, |this, cx| this.enter(cx))))
             .on_action(cx.listener(|this, _: &LineBreak, _, cx| this.at_each(cx, |this, cx| this.line_break(cx))))
             .on_action(cx.listener(|this, _: &Escape, _, cx| this.escape(cx)))
-            .on_action(cx.listener(|this, _: &Indent, _, cx| this.at_each(cx, |this, cx| this.indent(cx))))
+            .on_action(cx.listener(|this, _: &Indent, _, cx| {
+                // In a snippet Tab goes to its next place, once for all
+                // the cursors that place has.
+                if !this.go_to_stop(true, cx) {
+                    this.at_each(cx, |this, cx| this.indent(cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
             .on_action(cx.listener(|this, _: &Cut, _, cx| this.cut(cx)))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
             .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
             .on_action(cx.listener(|this, _: &Redo, _, cx| this.redo(cx)))
             .on_action(cx.listener(|this, _: &ToggleComment, _, cx| this.on_each_line(cx, |this, cx| this.toggle_comment(cx))))
-            .on_action(cx.listener(|this, _: &Outdent, _, cx| this.on_each_line(cx, |this, cx| this.outdent(cx))))
+            .on_action(cx.listener(|this, _: &Outdent, _, cx| {
+                if !this.go_to_stop(false, cx) {
+                    this.on_each_line(cx, |this, cx| this.outdent(cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &MoveLineUp, _, cx| this.on_each_line(cx, |this, cx| this.move_lines(false, cx))))
             .on_action(cx.listener(|this, _: &MoveLineDown, _, cx| {
                 this.each_cursor(Each::LineFromBelow, cx, |this, _, cx| this.move_lines(true, cx))
