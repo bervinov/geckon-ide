@@ -350,10 +350,9 @@ pub struct Sorter {
     /// system tells nothing of the removal of its last one; so each is
     /// looked for whenever anything else is told, and followed into the
     /// folders moved meanwhile, of whose files nothing is told either.
-    /// A file whose other name was made and removed with nothing told of
-    /// the file itself is not known to have had one: its removal is missed
-    /// until the folder is listed again. Finding a file's other names
-    /// would take reading the whole folder.
+    /// A name made elsewhere is told of only as a change to the folder of
+    /// the file, whose files changed lately are then followed too (see
+    /// `find_linked_in`).
     linked: HashMap<PathBuf, u64>,
 }
 
@@ -362,8 +361,13 @@ pub struct Sorter {
 const LINKED_LOOKED_FOR: usize = 1000;
 
 /// How many entries of a moved folder are looked through at most for the
-/// files of more than one name that left their place.
+/// files of more than one name that left their place, and of a folder told
+/// of for files that may have been given another name.
 const MOVED_LOOKED_THROUGH: usize = 10_000;
+
+/// A file changed this long ago or less, in a folder told of as changed,
+/// may have had another name made and removed meanwhile.
+const LINKED_RECENT_SECONDS: i64 = 10;
 
 impl Sorter {
     pub fn new(root: &Path, git_folders: Vec<PathBuf>) -> Self {
@@ -430,6 +434,9 @@ impl Sorter {
             let Ok(relative) = path.strip_prefix(&self.root) else {
                 continue;
             };
+            if flags & (ITEM_IS_DIR | ITEM_INODE_META_MOD) == ITEM_IS_DIR | ITEM_INODE_META_MOD {
+                self.find_linked_in(relative);
+            }
             if relative.as_os_str().is_empty() {
                 continue;
             }
@@ -521,6 +528,39 @@ impl Sorter {
                 .any(|folder| folder.strip_prefix(&*root).is_ok_and(|name| ignores.ignored(name, true).is_none()));
         }
         batch
+    }
+
+    /// Notes the files right in `folder`, relative, that may have been given
+    /// another name: those that have one, and those changed a moment ago,
+    /// whose other name may be gone again already. A name made for a file
+    /// elsewhere, outside the folder or where nothing is watched, is told of
+    /// only as a change to the folder the file is in, and from then on its
+    /// removal is not told at all; so its files are looked for, as other
+    /// files of more than one name are, whenever anything else is told.
+    fn find_linked_in(&mut self, folder: &Path) {
+        use std::os::unix::fs::MetadataExt;
+        if self.linked.len() >= LINKED_LOOKED_FOR || self.ignores.ignored(folder, true).is_some() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(self.root.join(folder)) else {
+            return;
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |now| now.as_secs() as i64);
+        for entry in entries.flatten().take(MOVED_LOOKED_THROUGH) {
+            let Ok(found) = entry.metadata() else {
+                continue;
+            };
+            if !found.is_file() || (found.nlink() < 2 && now - found.ctime() > LINKED_RECENT_SECONDS) {
+                continue;
+            }
+            let relative = folder.join(entry.file_name());
+            if self.ignores.ignored(&relative, false).is_none() {
+                self.linked.insert(relative, found.ino());
+                if self.linked.len() >= LINKED_LOOKED_FOR {
+                    return;
+                }
+            }
+        }
     }
 
     /// Notes as gone the files of more than one name that are no longer
@@ -1098,6 +1138,31 @@ mod tests {
         let batch = sort_written(&mut sorter, &[folder.path(".gitignore")]);
         assert!(batch.rules && batch.restart);
         assert!(!batch.is_empty());
+    }
+
+    #[test]
+    fn a_file_given_a_name_elsewhere_is_followed_to_its_removal() {
+        let folder = TempProject::new(&[("sub/a.rs", "a"), ("sub/old.rs", "old"), ("top.rs", "top")]);
+        let elsewhere = TempProject::new(&[]);
+        let (sender, mut batches) = unbounded();
+        let watcher = Watcher::start(&folder.root, sender).unwrap();
+        // A name made for each outside the folder, and removed at once:
+        // the system tells only of the folders the files are in, if that.
+        for (file, link) in [("sub/a.rs", "a"), ("top.rs", "top")] {
+            std::fs::hard_link(folder.path(file), elsewhere.path(link)).unwrap();
+            std::fs::remove_file(elsewhere.path(link)).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        watcher.flush();
+        while batches.try_recv().is_ok() {}
+        // Their removal is not told of either, but found with the next
+        // change of anything else.
+        std::fs::remove_file(folder.path("sub/a.rs")).unwrap();
+        std::fs::remove_file(folder.path("top.rs")).unwrap();
+        folder.write("other.rs", "");
+        let gone = |batch: &Batch, path: &str| batch.changes.contains(&Change { path: path.into(), now: Now::Gone, moved: true });
+        let got = wait_for(&mut batches, |batch| gone(batch, "sub/a.rs") && gone(batch, "top.rs"));
+        assert!(!gone(&got, "sub/old.rs"));
     }
 
     #[test]
