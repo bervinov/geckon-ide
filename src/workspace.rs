@@ -21,6 +21,7 @@ use crate::debugger::{self, Debugger, DebuggerEvent};
 use crate::diff_view::{Against, DiffEvent, DiffView};
 use crate::git::{self, FileStatus};
 use crate::graph_view::{GraphEvent, GraphView};
+use crate::rebase_view::{PlanEvent, RebasePlanView};
 use crate::editor::{Editor, Terms};
 use crate::file_tree::{FileTree, FileTreeEvent};
 use crate::find_bar::{FindBar, FindBarEvent};
@@ -151,6 +152,7 @@ actions!(
         AbortMerge,
         ShowGraph,
         RebaseOntoBranch,
+        InteractiveRebase,
         ContinueRebase,
         AbortRebase,
         ShowHistory,
@@ -349,6 +351,8 @@ pub struct Workspace {
     settings_view: Option<Entity<SettingsView>>,
     /// The branch graph, over the tabs until it is closed.
     graph_view: Option<Entity<GraphView>>,
+    /// The plan of an interactive rebase, over the graph it was made from.
+    rebase_plan: Option<Entity<RebasePlanView>>,
     /// The branches being asked for, to offer.
     listing_branches: Option<gpui::Task<()>>,
     debugger: Entity<Debugger>,
@@ -756,6 +760,7 @@ impl Workspace {
             review: None,
             settings_view: None,
             graph_view: None,
+            rebase_plan: None,
             listing_branches: None,
             debugger,
             debug_panel,
@@ -2067,10 +2072,11 @@ impl Workspace {
         if self.ai_panel.read(cx).is_input_focused(window, cx) {
             return;
         }
-        match (&self.diff, &self.graph_view) {
-            (Some(diff), _) => window.focus(&diff.focus_handle(cx)),
-            (None, Some(graph)) => window.focus(&graph.focus_handle(cx)),
-            (None, None) => self.focus_tab(window, cx),
+        match (&self.diff, &self.rebase_plan, &self.graph_view) {
+            (Some(diff), _, _) => window.focus(&diff.focus_handle(cx)),
+            (None, Some(plan), _) => window.focus(&plan.focus_handle(cx)),
+            (None, None, Some(graph)) => window.focus(&graph.focus_handle(cx)),
+            (None, None, None) => self.focus_tab(window, cx),
         }
     }
 
@@ -2087,6 +2093,7 @@ impl Workspace {
         self.diff = None;
         self.settings_view = None;
         self.graph_view = None;
+        self.rebase_plan = None;
         let opened = self.project.update(cx, |project, cx| project.open(path, cx));
         self.error = opened.err().map(|cause| open_error(path, &cause));
         self.focus_tab(window, cx);
@@ -3056,6 +3063,7 @@ impl Workspace {
     /// The commits of every branch laid out as a graph over the tabs.
     fn show_graph(&mut self, _: &ShowGraph, window: &mut Window, cx: &mut Context<Self>) {
         if self.graph_view.take().is_some() {
+            self.rebase_plan = None;
             self.focus_active_tab(window, cx);
             cx.notify();
             return;
@@ -3095,6 +3103,7 @@ impl Workspace {
         cx.subscribe_in(&graph, window, |this, _, event, window, cx| match event {
             GraphEvent::Open(commit) => this.list_commit_files(commit.clone(), window, cx),
             GraphEvent::Rebase(onto) => this.rebase_onto(onto.clone(), window, cx),
+            GraphEvent::Plan(base) => this.plan_rebase(base.clone(), window, cx),
             GraphEvent::Closed => {
                 this.graph_view = None;
                 this.focus_active_tab(window, cx);
@@ -3106,9 +3115,17 @@ impl Workspace {
         // What was being compared or set gives way to it.
         self.diff = None;
         self.settings_view = None;
+        self.rebase_plan = None;
         self.graph_view = Some(graph);
         self.error = None;
         cx.notify();
+    }
+
+    /// An interactive rebase starts from a commit chosen in the graph: it
+    /// is put up, saying so.
+    fn interactive_rebase(&mut self, _: &InteractiveRebase, window: &mut Window, cx: &mut Context<Self>) {
+        let note = "Choose the commit to start from and press I: the commits after it are the ones to tidy.".to_string();
+        self.list_graph(Some((note, false)), window, cx);
     }
 
     /// Offers the branches the one the folder is on can be rebased onto.
@@ -3166,6 +3183,84 @@ impl Workspace {
                         Err(said) => (said, true),
                     };
                     this.list_graph(Some(note), window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Lists the commits after `base` for an interactive rebase, in a plan
+    /// over the graph; what keeps it from being made is said in the graph.
+    fn plan_rebase(&mut self, base: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project.read(cx).root().map(Path::to_path_buf) else {
+            return;
+        };
+        let listing = cx.background_spawn({
+            let base = base.clone();
+            async move { (git::rebase_plan(&root, &base), git::short_id(&root, &base)) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (planned, short) = listing.await;
+            this.update_in(cx, |this, window, cx| match planned {
+                Ok(commits) => {
+                    let plan = cx.new(|cx| RebasePlanView::new((base, short), commits, cx));
+                    cx.subscribe_in(&plan, window, |this, plan, event, window, cx| match event {
+                        PlanEvent::Run(steps) => {
+                            let base = plan.read(cx).base().to_string();
+                            this.run_rebase_plan(base, steps.clone(), window, cx);
+                        }
+                        PlanEvent::Closed => {
+                            this.rebase_plan = None;
+                            this.focus_active_tab(window, cx);
+                            cx.notify();
+                        }
+                    })
+                    .detach();
+                    window.focus(&plan.focus_handle(cx));
+                    this.rebase_plan = Some(plan);
+                    cx.notify();
+                }
+                Err(said) => {
+                    if let Some(graph) = &this.graph_view {
+                        graph.update(cx, |graph, cx| graph.set_note(said, true, cx));
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Runs the plan of an interactive rebase, and says how it went in the
+    /// changes panel and in the graph, which is read afresh.
+    fn run_rebase_plan(&mut self, base: String, steps: Vec<(String, git::Action)>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project.read(cx).root().map(Path::to_path_buf) else {
+            return;
+        };
+        if !self.project.read(cx).unsaved_tabs(cx).is_empty() {
+            if let Some(plan) = &self.rebase_plan {
+                plan.update(cx, |plan, cx| plan.set_note("Save the files with unsaved changes first: a rebase rewrites the files on disk.", cx));
+            }
+            return;
+        }
+        let rebasing = cx.background_spawn(async move { git::rebase_interactive(&root, &base, &steps) });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = rebasing.await;
+            this.update_in(cx, |this, window, cx| {
+                // A plan that came to nothing stays to be put right.
+                if let (Err(said), Some(plan)) = (&outcome, &this.rebase_plan) {
+                    let said = said.clone();
+                    plan.update(cx, |plan, cx| plan.set_note(said, cx));
+                }
+                this.changes_panel.update(cx, |panel, cx| panel.report(outcome.clone(), cx));
+                this.project.update(cx, |project, cx| project.files_changed(cx));
+                if outcome.is_ok() {
+                    this.rebase_plan = None;
+                    if this.graph_view.is_some() {
+                        let said = outcome.unwrap_or_default();
+                        this.list_graph(Some((said, false)), window, cx);
+                    }
                 }
             })
             .ok();
@@ -4574,6 +4669,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_history))
             .on_action(cx.listener(Self::show_graph))
             .on_action(cx.listener(Self::rebase_onto_branch))
+            .on_action(cx.listener(Self::interactive_rebase))
             .on_action(cx.listener(Self::continue_rebase))
             .on_action(cx.listener(Self::abort_rebase))
             .on_action(cx.listener(Self::show_file_history))
@@ -4641,6 +4737,11 @@ impl Render for Workspace {
                                     // until it is closed.
                                     .children(self.graph_view.clone().map(|graph| {
                                         div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "graph".into()).child(kept(graph))
+                                    }))
+                                    // The plan of an interactive rebase lies
+                                    // over the graph it was made from.
+                                    .children(self.rebase_plan.clone().map(|plan| {
+                                        div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "rebase-plan".into()).child(kept(plan))
                                     }))
                                     // What changed in a file lies over the
                                     // tabs until it is closed, and over the
@@ -5641,6 +5742,97 @@ mod tests {
         assert_eq!(lines, ["› ● [feature] Feature a", "  ● Feature b", "  ● [trunk] Trunk a", "  ● first"]);
         // The same action puts it away.
         cx.dispatch_action(ShowGraph);
+        assert!(window.update(&mut cx, |workspace, _, _| workspace.graph_view.is_none()).unwrap());
+    }
+
+    #[gpui::test]
+    fn commits_are_tidied_in_an_interactive_rebase_planned_from_the_graph(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let folder = TempProject::new(&[("a.txt", "one\n")]);
+        crate::git::testing::init_repo(&folder);
+        crate::git::testing::set_author(&folder);
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git").arg("-C").arg(&folder.root).args(args).output().unwrap();
+            assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+            String::from_utf8(done.stdout).unwrap()
+        };
+        for (second, (file, message)) in [("b.txt", "Add b"), ("c.txt", "Add c"), ("d.txt", "Fix b")].into_iter().enumerate() {
+            folder.write(file, &format!("{message}\n"));
+            git(&["add", "-A"]);
+            let date = format!("2030-01-01T00:00:{:02}", second + 1);
+            let done = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&folder.root)
+                .args(["commit", "-q", "-m", message])
+                .env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date)
+                .output()
+                .unwrap();
+            assert!(done.status.success());
+        }
+
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let wait_for = |cx: &mut VisualTestContext, done: &dyn Fn(&Workspace, &App) -> bool| {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if window.update(cx, |workspace, _, cx| done(workspace, cx)).unwrap() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("never came to pass");
+        };
+        let plan = |cx: &mut VisualTestContext| {
+            window.update(cx, |workspace, _, cx| workspace.rebase_plan.as_ref().map(|plan| (plan.read(cx).lines(), plan.read(cx).note()))).unwrap()
+        };
+        cx.dispatch_action(ShowGraph);
+        wait_for(&mut cx, &|workspace, cx| workspace.graph_view.as_ref().is_some_and(|graph| graph.read(cx).lines().len() == 4));
+
+        // On the folder's own commit there is nothing after it to tidy.
+        cx.simulate_keystrokes("i");
+        wait_for(&mut cx, &|workspace, cx| workspace.graph_view.as_ref().is_some_and(|graph| graph.read(cx).note().is_some()));
+        let note = window.update(&mut cx, |workspace, _, cx| workspace.graph_view.as_ref().unwrap().read(cx).note()).unwrap();
+        assert_eq!(note.as_deref(), Some("No commit of this branch comes after that one."));
+
+        // From the first commit: the three after it, oldest first. The
+        // command puts the graph up again, saying how.
+        cx.dispatch_action(InteractiveRebase);
+        wait_for(&mut cx, &|workspace, cx| workspace.graph_view.as_ref().is_some_and(|graph| graph.read(cx).note().is_some_and(|note| note.starts_with("Choose the commit"))));
+        cx.simulate_keystrokes("end i");
+        wait_for(&mut cx, &|workspace, _| workspace.rebase_plan.is_some());
+        let (lines, _) = plan(&mut cx).unwrap();
+        assert_eq!(lines.iter().map(|line| line.split(' ').filter(|word| word.len() != 7).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>(), ["› pick Add b", "  pick Add c", "  pick Fix b"]);
+
+        // A fixup with nothing above it is refused.
+        cx.simulate_keystrokes("f enter");
+        assert_eq!(plan(&mut cx).unwrap().1.as_deref(), Some("The first commit kept cannot be a fixup: there is no commit before it to join."));
+        // "Fix b" moved up under "Add b" and folded into it; "Add b" said better.
+        cx.simulate_keystrokes("p end alt-up f up r");
+        let editor = window.update(&mut cx, |workspace, _, cx| workspace.rebase_plan.as_ref().unwrap().read(cx).message_editor()).unwrap().expect("no message to rewrite");
+        assert_eq!(editor.read_with(&cx, |editor, _| editor.text()), "Add b");
+        cx.simulate_input("Add the b file");
+        cx.simulate_keystrokes("shift-enter shift-enter");
+        cx.simulate_input("With a body.");
+        cx.simulate_keystrokes("enter");
+        let words = |cx: &mut VisualTestContext| plan(cx).unwrap().0.iter().map(|line| line.split(' ').filter(|word| word.len() != 7).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
+        assert_eq!(words(&mut cx), ["› reword Add the b file", "  fixup Fix b", "  pick Add c"]);
+        // Typing in the message moved nothing in the list.
+        cx.simulate_keystrokes("enter");
+        wait_for(&mut cx, &|workspace, _| workspace.rebase_plan.is_none());
+        assert_eq!(git(&["log", "--format=%B%x1e"]).split('\u{1e}').map(str::trim).filter(|m| !m.is_empty()).collect::<Vec<_>>(), ["Add c", "Add the b file\n\nWith a body.", "first"]);
+        assert!(folder.path("d.txt").exists());
+        // The graph comes back with what came of it.
+        wait_for(&mut cx, &|workspace, cx| workspace.graph_view.as_ref().is_some_and(|graph| graph.read(cx).lines().len() == 3));
+        let note = window.update(&mut cx, |workspace, _, cx| workspace.graph_view.as_ref().unwrap().read(cx).note()).unwrap();
+        assert_eq!(note.as_deref(), Some("Successfully rebased and updated refs/heads/trunk."));
+
+        // Escape goes from a plan back to the graph.
+        cx.simulate_keystrokes("end i");
+        wait_for(&mut cx, &|workspace, _| workspace.rebase_plan.is_some());
+        cx.simulate_keystrokes("escape");
+        assert!(window.update(&mut cx, |workspace, _, _| workspace.rebase_plan.is_none() && workspace.graph_view.is_some()).unwrap());
+        cx.simulate_keystrokes("escape");
         assert!(window.update(&mut cx, |workspace, _, _| workspace.graph_view.is_none()).unwrap());
     }
 

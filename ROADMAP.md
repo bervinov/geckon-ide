@@ -24,7 +24,7 @@ measurements.
 |---|---|---|
 | Editing | multi-cursor, folds, find/replace, search in files, soft wrap, sticky scroll, two panes, snippets (built in, the user's own in VS Code's format, and those of language servers) | vim mode |
 | Languages | tree-sitter colours for 14 languages; LSP for Rust, Go, C/C++, Python, TypeScript: completion, hover, rename, format, quick fixes, references, problems list | language extensions |
-| Git | changes, side-by-side diff, commit of files or single changes, discard or revert one change, branches, push/pull/fetch and fetch in the background, blame, history of the branch and of a file, a graph of every branch, merge conflicts, rebase with its conflicts, stash | interactive rebase |
+| Git | changes, side-by-side diff, commit of files or single changes, discard or revert one change, branches, push/pull/fetch and fetch in the background, blame, history of the branch and of a file, a graph of every branch, merge conflicts, rebase with its conflicts, interactive rebase, stash | stopping at a commit to change it in a rebase |
 | Debugging | DAP with LLDB: breakpoints with conditions and hit counts, stepping, variables, run to cursor, stdin | other adapters tested for real |
 | AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), saving its own edits, the tests run and their failures read (Cargo, Go, pytest, Jest, node --test; other npm runners as text) with a cap per turn, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching | checks against a real model |
 | App | settings file and screen, start screen, own keys, themes, session, terminal, benchmark harness, headless measurements, recovery of unsaved text, crash log, optional auto-save | updates, signing |
@@ -889,6 +889,61 @@ What was done (399 tests passing):
   test passes with snippets on.
 - Not looked at on screen: the selection at each place (`docs/walkthrough.md`,
   step 15).
+
+### 14. Interactive rebase (done 2026-12-06)
+
+Why: it is the one thing the Git row of "Where geckon stands" still lacks,
+and stage 12 left it out. Before a branch is pushed or merged its commits
+are tidied: "fix typo" folded into the commit it fixes, two commits put
+the other way round, a message said better, an experiment dropped. Today
+that means the terminal and git's todo file in a text editor, which is
+where people get lost (one wrong word and the rebase does something else).
+
+| Part | Done when | Why |
+|---|---|---|
+| Starting it | In the branch graph, I on a commit lists the commits of the branch the folder is on that come after it, oldest first, as git does | The graph is where one sees which commits to tidy and where they start |
+| The plan | Each commit has what is to be done with it: pick, reword, squash (into the one above, both messages kept), fixup (into the one above, its message dropped), drop; P, R, S, F, D set it; Alt-Up and Alt-Down move a commit; what each will become is plain to see | git's todo file, without its syntax |
+| Rewording | R opens the commit's message below the list to be rewritten there; Enter keeps it | A message is written once, before the rebase, not in an editor git opens half-way |
+| Running it | Enter runs the plan; changes not committed are put aside and brought back. A plan that cannot work (a squash with nothing above it) says so and does not start. Commits after a merge are refused: the plan is for a straight line | |
+| Conflicts | A conflict stops it as a plain rebase stops: resolved in the editor, Continue rebase or Give up rebase, and a message rewritten before it still applies after | Reordering is what makes conflicts |
+| Under test | Reordering, dropping, squashing, fixing up, rewording, a plan refused, a conflict continued, on local repositories in temporary folders; the plan's keys; and in the window, a plan made from the graph and run | |
+
+Left out: "edit" (stopping at a commit to change its files) and "exec":
+they need the rebase to wait while the user works, which the conflict
+path does only for conflicts; splitting a commit; `--rebase-merges`.
+
+What was done (403 tests passing):
+
+- `git::rebase_plan` lists the commits after the one chosen, oldest first,
+  with their whole messages; it refuses a commit that is not the
+  branch's, one with nothing after it, and a merge among those after it.
+  `git::rebase_interactive` writes git's todo file itself and hands it to
+  `git rebase -i --autostash` as the sequence editor's work, so no editor
+  opens. A new message is kept in git's folder and put on with
+  `git commit --amend -F` right after its commit is made, which is why it
+  survives a conflict that stops the rebase before it. Squash keeps both
+  messages, fixup the first. `git::plan_problem` refuses a squash or a
+  fixup with no kept commit before it, before anything is touched.
+- `src/rebase_view.rs` is the plan over the graph: what each commit gets,
+  in colour; "↑" on those that join the one above and what becomes of
+  them; P, R, S, F, D; Alt-Up and Alt-Down to reorder; R opens the
+  message under the list, Enter keeps it (back to pick if unchanged),
+  Escape leaves it. Enter runs the plan; Escape goes back to the graph.
+- I in the graph makes a plan from the commit chosen; "Git: Interactive
+  Rebase" (palette and Git menu) puts the graph up saying so. What came
+  of it is said in the changes panel and under the graph, which is read
+  afresh; a plan that came to nothing stays up with why. A conflict goes
+  the way of a plain rebase's.
+- Under test, on repositories in temporary folders: reordering, dropping,
+  squashing, fixing up and rewording in one plan, with a change not
+  committed kept through it; plans refused (a squash first, no commits
+  after, not the branch's commit, past a merge); everything dropped; a
+  reorder that conflicts twice, continued, with its new message kept. In
+  the window: the graph's I with nothing after the commit, the command,
+  the plan's keys, a refused fixup, a message rewritten in two
+  paragraphs, the plan run and the graph read again, Escape back.
+- Not looked at on screen: the plan and its message box
+  (`docs/walkthrough.md`, step 23).
 
 ## Left out on purpose
 

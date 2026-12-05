@@ -36,6 +36,7 @@ mod problems_panel;
 mod tests_panel;
 mod pictures;
 mod project;
+mod rebase_view;
 mod recovery;
 mod rules;
 mod search;
@@ -361,6 +362,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Branch Graph", workspace::ShowGraph),
                 MenuItem::action("Rebase onto Branch…", workspace::RebaseOntoBranch),
+                MenuItem::action("Interactive Rebase…", workspace::InteractiveRebase),
                 MenuItem::action("Continue Rebase", workspace::ContinueRebase),
                 MenuItem::action("Give Up Rebase", workspace::AbortRebase),
                 MenuItem::separator(),

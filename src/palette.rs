@@ -149,6 +149,7 @@ pub fn commands() -> Vec<Command> {
         "Git: Branch History" => workspace::ShowHistory,
         "Git: Branch Graph" => workspace::ShowGraph,
         "Git: Rebase onto Branch" => workspace::RebaseOntoBranch,
+        "Git: Interactive Rebase" => workspace::InteractiveRebase,
         "Git: Continue Rebase" => workspace::ContinueRebase,
         "Git: Abort Rebase" => workspace::AbortRebase,
         "Git: File History" => workspace::ShowFileHistory,

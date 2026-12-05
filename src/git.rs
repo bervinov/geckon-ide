@@ -808,6 +808,154 @@ pub fn abort_rebase(folder: &Path) -> Result<String, String> {
     git_rebase(folder, &["rebase", "--abort"]).map(|_| "The rebase was given up; the branch is as it was before it.".to_string())
 }
 
+/// The short id git gives a commit, or the start of `id` if it cannot.
+pub fn short_id(folder: &Path, id: &str) -> String {
+    git(folder, &["rev-parse", "--short", "--end-of-options", id])
+        .map(|short| String::from_utf8_lossy(&short).trim().to_string())
+        .unwrap_or_else(|| id.chars().take(7).collect())
+}
+
+/// A commit an interactive rebase can redo.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedCommit {
+    pub id: String,
+    pub short: String,
+    pub subject: String,
+    /// The whole message.
+    pub message: String,
+}
+
+/// What an interactive rebase does with a commit.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    /// Keeps it as it is.
+    Pick,
+    /// Keeps it with this message.
+    Reword(String),
+    /// Joins it to the commit kept before it, with both messages.
+    Squash,
+    /// Joins it to the commit kept before it, whose message stays.
+    Fixup,
+    /// Leaves it out.
+    Drop,
+}
+
+impl Action {
+    /// The word git's todo file has for it.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Action::Pick => "pick",
+            Action::Reword(_) => "reword",
+            Action::Squash => "squash",
+            Action::Fixup => "fixup",
+            Action::Drop => "drop",
+        }
+    }
+}
+
+/// The commits of the branch the folder is on that come after `base`,
+/// oldest first: what an interactive rebase from `base` redoes. Refused
+/// when `base` is not among the branch's commits or a merge comes after it.
+pub fn rebase_plan(folder: &Path, base: &str) -> Result<Vec<PlannedCommit>, String> {
+    if base.starts_with('-') {
+        return Err(format!("\"{base}\" is not a commit."));
+    }
+    if rebased_branch(folder).is_some() {
+        return Err("A rebase is already under way: Continue rebase or Give up rebase first.".to_string());
+    }
+    if git(folder, &["merge-base", "--is-ancestor", base, "HEAD"]).is_none() {
+        return Err("That commit is not one of this branch's: choose one under the folder's own commit.".to_string());
+    }
+    let range = format!("{base}..HEAD");
+    let listed = git(folder, &["log", "--reverse", "--format=%H%x1f%h%x1f%P%x1f%B%x1e", &range]).ok_or("git could not list the commits.")?;
+    let listed = String::from_utf8_lossy(&listed);
+    let mut commits = Vec::new();
+    for record in listed.split('\u{1e}').map(|record| record.trim_start_matches('\n')).filter(|record| !record.is_empty()) {
+        let fields: Vec<&str> = record.splitn(4, '\u{1f}').collect();
+        let [id, short, parents, message] = fields[..] else {
+            continue;
+        };
+        if parents.split_whitespace().count() > 1 {
+            return Err(format!("A merge ({short}) comes after that commit: an interactive rebase here works on a straight line of commits."));
+        }
+        let message = message.trim_end().to_string();
+        let subject = message.lines().next().unwrap_or_default().to_string();
+        commits.push(PlannedCommit { id: id.to_string(), short: short.to_string(), subject, message });
+    }
+    if commits.is_empty() {
+        return Err("No commit of this branch comes after that one.".to_string());
+    }
+    Ok(commits)
+}
+
+/// What is wrong with a plan, if anything: a squash or a fixup needs a
+/// commit kept before it to join.
+pub fn plan_problem(steps: &[(String, Action)]) -> Option<String> {
+    let first_kept = steps.iter().find(|(_, action)| *action != Action::Drop)?;
+    matches!(first_kept.1, Action::Squash | Action::Fixup)
+        .then(|| format!("The first commit kept cannot be a {}: there is no commit before it to join.", first_kept.1.word()))
+}
+
+/// Text quoted for the shell, whatever it holds.
+fn shell_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// Redoes the commits after `base` as `steps` say, in their order: each
+/// commit's id with what to do with it. Changes not committed are put
+/// aside first and brought back after. A conflict stops it as a plain
+/// rebase stops; a new message given for a commit still applies once the
+/// rebase is continued.
+pub fn rebase_interactive(folder: &Path, base: &str, steps: &[(String, Action)]) -> Result<String, String> {
+    if base.starts_with('-') || steps.iter().any(|(id, _)| id.starts_with('-') || id.contains(char::is_whitespace)) {
+        return Err("Those are not commits.".to_string());
+    }
+    if rebased_branch(folder).is_some() {
+        return Err("A rebase is already under way: Continue rebase or Give up rebase first.".to_string());
+    }
+    if let Some(problem) = plan_problem(steps) {
+        return Err(problem);
+    }
+    // The todo file and the new messages are kept in git's own folder, which
+    // a rebase that stops keeps too.
+    let place = |name: &str| -> Result<PathBuf, String> {
+        let path = git(folder, &["rev-parse", "--git-path", name]).ok_or("git could not say where its folder is.")?;
+        Ok(folder.join(String::from_utf8_lossy(&path).trim()))
+    };
+    let todo_file = place("geckon-rebase-todo")?;
+    let messages = place("geckon-rebase-messages")?;
+    let _ = std::fs::remove_dir_all(&messages);
+    let mut todo = String::new();
+    for (index, (id, action)) in steps.iter().enumerate() {
+        let word = if matches!(action, Action::Reword(_)) { "pick" } else { action.word() };
+        todo.push_str(&format!("{word} {id}\n"));
+        if let Action::Reword(message) = action {
+            std::fs::create_dir_all(&messages).map_err(|cause| format!("Could not keep the new message: {cause}"))?;
+            let file = messages.join(format!("{index}.txt"));
+            std::fs::write(&file, format!("{}\n", message.trim_end())).map_err(|cause| format!("Could not keep the new message: {cause}"))?;
+            let file = shell_quoted(&file.to_string_lossy());
+            todo.push_str(&format!("exec git commit --amend --allow-empty --quiet --cleanup=strip -F {file}\n"));
+        }
+    }
+    std::fs::write(&todo_file, todo).map_err(|cause| format!("Could not write the plan: {cause}"))?;
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(["rebase", "-i", "--autostash", base])
+        .env("GIT_SEQUENCE_EDITOR", format!("cp {}", shell_quoted(&todo_file.to_string_lossy())))
+        .env("GIT_EDITOR", "true")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|cause| format!("git could not be run: {cause}"))?;
+    let _ = std::fs::remove_file(&todo_file);
+    let said = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    match output.status.success() {
+        true => Ok(last_line(said.trim()).unwrap_or_else(|| "Rebased.".to_string())),
+        false if rebased_branch(folder).is_some() && !unmerged(folder).is_empty() => Ok(stopped_at_conflicts(folder)),
+        false => Err(said.trim().to_string()),
+    }
+}
+
 /// A place where a merge left both sides of a change in a file, between a
 /// `<<<<<<<` line and a `>>>>>>>` line. Byte offsets into the text; each
 /// side is whole lines.
@@ -1373,6 +1521,108 @@ mod tests {
         let subjects: Vec<String> = history(&folder.root, None, 10).into_iter().map(|commit| commit.subject).collect();
         assert_eq!(subjects, ["trunk changes a", "first"]);
         assert_eq!(snapshot(&folder.root).rebasing, None);
+    }
+
+    /// A branch with five commits after "first", each adding a file.
+    fn five_commits() -> TempProject {
+        let folder = TempProject::new(&[("a.txt", "one\n")]);
+        init_repo(&folder);
+        super::testing::set_author(&folder);
+        for (file, subject) in [("b.txt", "add b"), ("c.txt", "add c"), ("d.txt", "add d"), ("e.txt", "fix b"), ("f.txt", "add f")] {
+            folder.write(file, &format!("{subject}\n"));
+            commit(&folder, subject);
+        }
+        folder
+    }
+
+    fn messages(folder: &TempProject) -> Vec<String> {
+        let listed = git(&folder.root, &["log", "--format=%B%x1e"]).unwrap();
+        String::from_utf8_lossy(&listed).split('\u{1e}').map(str::trim).filter(|message| !message.is_empty()).map(str::to_string).collect()
+    }
+
+    #[test]
+    fn an_interactive_rebase_reorders_drops_joins_and_rewords() {
+        let folder = five_commits();
+        let first = history(&folder.root, None, 10).last().unwrap().id.clone();
+        let plan = rebase_plan(&folder.root, &first).unwrap();
+        let subjects: Vec<&str> = plan.iter().map(|commit| commit.subject.as_str()).collect();
+        assert_eq!(subjects, ["add b", "add c", "add d", "fix b", "add f"]);
+        let id = |subject: &str| plan.iter().find(|commit| commit.subject == subject).unwrap().id.clone();
+
+        // A change not committed is kept through it.
+        folder.write("a.txt", "not committed\n");
+        let steps = vec![
+            (id("add b"), Action::Reword("add b, said better\n\nWith a body.".into())),
+            (id("fix b"), Action::Fixup),
+            (id("add d"), Action::Pick),
+            (id("add c"), Action::Squash),
+            (id("add f"), Action::Drop),
+        ];
+        assert_eq!(rebase_interactive(&folder.root, &first, &steps).unwrap(), "Successfully rebased and updated refs/heads/trunk.");
+        assert_eq!(messages(&folder), ["add d\n\nadd c", "add b, said better\n\nWith a body.", "first"]);
+        assert!(folder.path("e.txt").exists() && folder.path("c.txt").exists() && !folder.path("f.txt").exists());
+        assert_eq!(folder.read("a.txt"), "not committed\n");
+        assert_eq!(snapshot(&folder.root).rebasing, None);
+    }
+
+    #[test]
+    fn a_plan_that_cannot_work_is_refused() {
+        let folder = five_commits();
+        let all = history(&folder.root, None, 10);
+        let (first, head) = (all.last().unwrap().id.clone(), all[0].id.clone());
+        let plan = rebase_plan(&folder.root, &first).unwrap();
+        let mut steps: Vec<(String, Action)> = plan.iter().map(|commit| (commit.id.clone(), Action::Pick)).collect();
+        steps[0].1 = Action::Drop;
+        steps[1].1 = Action::Squash;
+        assert_eq!(
+            rebase_interactive(&folder.root, &first, &steps).unwrap_err(),
+            "The first commit kept cannot be a squash: there is no commit before it to join."
+        );
+        assert_eq!(history(&folder.root, None, 10)[0].id, head);
+        assert_eq!(rebase_plan(&folder.root, &head).unwrap_err(), "No commit of this branch comes after that one.");
+        assert!(rebase_plan(&folder.root, "--root").is_err());
+        // Not a commit of this branch, and not past a merge.
+        run(&folder, &["switch", "-q", "-c", "side", &first]);
+        folder.write("s.txt", "side\n");
+        commit(&folder, "side work");
+        let side = history(&folder.root, None, 1)[0].id.clone();
+        run(&folder, &["switch", "-q", "trunk"]);
+        assert!(rebase_plan(&folder.root, &side).unwrap_err().starts_with("That commit is not one of this branch's"));
+        run(&folder, &["merge", "-q", "--no-edit", "side"]);
+        assert!(rebase_plan(&folder.root, &first).unwrap_err().starts_with("A merge ("));
+        // Everything dropped leaves the branch at the base.
+        let after_merge = history(&folder.root, None, 1)[0].id.clone();
+        folder.write("g.txt", "g\n");
+        commit(&folder, "add g");
+        let steps: Vec<(String, Action)> = rebase_plan(&folder.root, &after_merge).unwrap().into_iter().map(|commit| (commit.id, Action::Drop)).collect();
+        rebase_interactive(&folder.root, &after_merge, &steps).unwrap();
+        assert_eq!(history(&folder.root, None, 1)[0].id, after_merge);
+    }
+
+    #[test]
+    fn a_reordered_rebase_that_conflicts_is_continued_and_keeps_its_new_message() {
+        let folder = TempProject::new(&[("a.txt", "one\n")]);
+        init_repo(&folder);
+        super::testing::set_author(&folder);
+        folder.write("a.txt", "two\n");
+        commit(&folder, "two");
+        folder.write("a.txt", "three\n");
+        commit(&folder, "three");
+        let first = history(&folder.root, None, 10).last().unwrap().id.clone();
+        let plan = rebase_plan(&folder.root, &first).unwrap();
+        // "three" before "two" cannot apply cleanly.
+        let steps = vec![(plan[1].id.clone(), Action::Reword("three, first".into())), (plan[0].id.clone(), Action::Pick)];
+        let said = rebase_interactive(&folder.root, &first, &steps).unwrap();
+        assert_eq!(said, "The rebase stopped at a conflict in 1 file. Resolve them and Continue rebase, or Give up rebase.");
+        assert_eq!(snapshot(&folder.root).rebasing.as_deref(), Some("trunk"));
+        folder.write("a.txt", "three\n");
+        // "two" then meets "three" too.
+        let said = continue_rebase(&folder.root).unwrap();
+        assert!(said.starts_with("The rebase stopped at a conflict"), "{said}");
+        folder.write("a.txt", "two after three\n");
+        assert_eq!(continue_rebase(&folder.root).unwrap(), "Successfully rebased and updated refs/heads/trunk.");
+        assert_eq!(messages(&folder), ["two", "three, first", "first"]);
+        assert_eq!(folder.read("a.txt"), "two after three\n");
     }
 
     #[test]

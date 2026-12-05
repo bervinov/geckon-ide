@@ -2,7 +2,7 @@
 //! latest first, a line for each branch and a dot for each commit, with
 //! the branches and tags named where they are. Enter goes into a commit's
 //! files; R rebases the branch the folder is on onto the commit or branch
-//! chosen.
+//! chosen; I plans an interactive rebase of the commits after it.
 
 use gpui::{
     App, Bounds, ClickEvent, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, PathBuilder, Pixels, ScrollStrategy, SharedString,
@@ -45,6 +45,9 @@ pub enum GraphEvent {
     /// R: the branch the folder is on is to be rebased onto this, a
     /// branch's name or a commit's id.
     Rebase(String),
+    /// I: the commits after this one, by id, are to be tidied in an
+    /// interactive rebase.
+    Plan(String),
     /// Escape, or the link that closes it.
     Closed,
 }
@@ -171,6 +174,11 @@ impl GraphView {
             "end" => self.select(last, cx),
             "enter" => self.open(self.selected, cx),
             "r" => self.rebase(cx),
+            "i" => {
+                if let Some(commit) = self.commits.get(self.selected) {
+                    cx.emit(GraphEvent::Plan(commit.logged.id.clone()));
+                }
+            }
             _ => return,
         }
         cx.stop_propagation();
@@ -276,8 +284,8 @@ impl Render for GraphView {
             _ => None,
         });
         let rebase = match current {
-            Some(branch) => format!("R rebases {branch} onto it"),
-            None => "R rebases onto it".to_string(),
+            Some(branch) => format!("R rebases {branch} onto it, I tidies the commits after it"),
+            None => "R rebases onto it, I tidies the commits after it".to_string(),
         };
         div()
             .track_focus(&self.focus)

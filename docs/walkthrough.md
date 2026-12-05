@@ -99,27 +99,33 @@ Each step says what to do, then what to look at. Keys are the defaults.
     the heading, the graph read again as one line; and, if you made it
     conflict, "rebasing" in the changes panel, "Take the base" and "Take
     yours" in the status bar, then Git ▸ Continue Rebase.
+23. Git ▸ Interactive Rebase…, then a commit three or four below the top
+    and I. **Look:** the plan over the graph, oldest first; F on a commit
+    and the "↑" that says it joins the one above; Alt-↑ moving a commit;
+    R and the message box under the list (Shift-Enter for a new line,
+    Enter to keep it); D dimming a commit. Enter. **Look:** the graph again
+    with the note, and `git log` in the terminal as you planned it.
 
 ## 5. Assistant (5 min; costs a few cents of API use)
 
-23. Cmd-L. **Look:** the panel, where the key goes if it is not set.
-24. Ask it to add a comment to two files. **Look:** the cards for each edit,
+24. Cmd-L. **Look:** the panel, where the key goes if it is not set.
+25. Ask it to add a comment to two files. **Look:** the cards for each edit,
     the "Review changes" link; Cmd-Shift-R and go through the review with
     `y`, `u`, `]`.
-25. Select a few lines, Cmd-K, ask for a change. **Look:** the inline box and
+26. Select a few lines, Cmd-K, ask for a change. **Look:** the inline box and
     the result.
-26. Type slowly in a file and pause. **Look:** the grey Tab suggestion, its
+27. Type slowly in a file and pause. **Look:** the grey Tab suggestion, its
     position, Tab to take it.
 
 ## 6. The rest (4 min)
 
-27. Ctrl-` for the terminal; run `ls -la` and `top`, then q. **Look:**
+28. Ctrl-` for the terminal; run `ls -la` and `top`, then q. **Look:**
     colours, the cursor, resizing the panel.
-28. Cmd-Shift-D, F5 on a small Rust program with a breakpoint (F9).
+29. Cmd-Shift-D, F5 on a small Rust program with a breakpoint (F9).
     **Look:** the debug panel, the current line, variables.
-29. Cmd-, for settings; change two settings with the keyboard. **Look:**
+30. Cmd-, for settings; change two settings with the keyboard. **Look:**
     the rows, the descriptions, Esc back.
-30. Quit with an unsaved file, open again. **Look:** what geckon says, the
+31. Quit with an unsaved file, open again. **Look:** what geckon says, the
     text that comes back.
 
 ## What to send back
