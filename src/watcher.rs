@@ -13,7 +13,7 @@
 //! Elsewhere than on macOS there is no watcher, and the window keeps looking
 //! as it did before.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -277,20 +277,25 @@ pub struct Sorter {
     /// The folders the system was asked to leave out. It tells of
     /// everything that is listed only while they stay ignored.
     left_out: Vec<PathBuf>,
-    /// Listed files the system told of as having more than one name. Once
-    /// a file has had another name, and lost it, the system tells nothing
-    /// of the removal of its last one; so each is looked for whenever
-    /// anything else is told.
-    linked: HashSet<PathBuf>,
+    /// Files the system told of as having more than one name, each with
+    /// its inode. Once a file has had another name, and lost it, the
+    /// system tells nothing of the removal of its last one; so each is
+    /// looked for whenever anything else is told, and followed into the
+    /// folders moved meanwhile, of whose files nothing is told either.
+    linked: HashMap<PathBuf, u64>,
 }
 
 /// How many files of more than one name are looked for at most: the
 /// looking costs a few microseconds for each, every time.
 const LINKED_LOOKED_FOR: usize = 1000;
 
+/// How many entries of a moved folder are looked through at most for the
+/// files of more than one name that left their place.
+const MOVED_LOOKED_THROUGH: usize = 10_000;
+
 impl Sorter {
     pub fn new(root: &Path, git_folders: Vec<PathBuf>) -> Self {
-        Self { root: root.to_path_buf(), git_folders, ignores: Ignores::new(root), left_out: Vec::new(), linked: HashSet::new() }
+        Self { root: root.to_path_buf(), git_folders, ignores: Ignores::new(root), left_out: Vec::new(), linked: HashMap::new() }
     }
 
     /// The folders right in the open folder that are ignored, `target/`
@@ -354,11 +359,13 @@ impl Sorter {
                 batch.rules = true;
             }
             let moved = flags & (ITEM_CREATED | ITEM_REMOVED | ITEM_RENAMED) != 0;
-            let now = match std::fs::symlink_metadata(path) {
-                Ok(found) if found.is_file() => Now::File,
-                Ok(found) if found.is_dir() => Now::Folder,
+            let found = std::fs::symlink_metadata(path).ok();
+            let now = match &found {
+                Some(found) if found.is_file() => Now::File,
+                Some(found) if found.is_dir() => Now::Folder,
                 _ => Now::Gone,
             };
+            let inode = found.as_ref().map_or(0, std::os::unix::fs::MetadataExt::ino);
             // Whether it is ignored as a folder or as a file goes by what
             // it is now: the event may be of what was there before, a file
             // where a folder is now.
@@ -374,7 +381,7 @@ impl Sorter {
             if self.drop_ignored(relative, is_dir, moved, &mut batch) {
                 // Ignored now, it may be listed once the rules change.
                 if now == Now::File && has_links && self.linked.len() < LINKED_LOOKED_FOR {
-                    self.linked.insert(relative.to_path_buf());
+                    self.linked.insert(relative.to_path_buf(), inode);
                 }
                 // The event may be of what was there before as well, the
                 // system telling of both in one: a listed file where an
@@ -409,22 +416,13 @@ impl Sorter {
                 _ => relative,
             };
             if now == Now::File && has_links && self.linked.len() < LINKED_LOOKED_FOR {
-                self.linked.insert(relative.to_path_buf());
+                self.linked.insert(relative.to_path_buf(), inode);
             } else if now != Now::File {
                 self.linked.remove(relative);
             }
             note(&mut batch, &mut seen, relative, now, moved);
         }
-        let Self { root, linked, .. } = self;
-        linked.retain(|relative| {
-            // What is there in its place may be an ignored folder, which
-            // nothing is told of either.
-            let there = std::fs::symlink_metadata(root.join(relative)).is_ok_and(|found| found.is_file());
-            if !there {
-                note(&mut batch, &mut seen, relative, Now::Gone, true);
-            }
-            there
-        });
+        self.look_for_linked(&mut batch, &mut seen);
         if batch.rules {
             let Self { root, ignores, left_out, .. } = self;
             batch.restart = left_out
@@ -432,6 +430,57 @@ impl Sorter {
                 .any(|folder| folder.strip_prefix(&*root).is_ok_and(|name| ignores.ignored(name, true).is_none()));
         }
         batch
+    }
+
+    /// Notes as gone the files of more than one name that are no longer
+    /// where they were, and follows those that moved with their folder.
+    fn look_for_linked(&mut self, batch: &mut Batch, seen: &mut HashMap<PathBuf, usize>) {
+        use std::os::unix::fs::MetadataExt;
+        if self.linked.is_empty() {
+            return;
+        }
+        let Self { root, linked, .. } = self;
+        let mut left: HashMap<u64, PathBuf> = HashMap::new();
+        linked.retain(|relative, inode| {
+            // What is there in its place may be an ignored folder, which
+            // nothing is told of either.
+            let there = std::fs::symlink_metadata(root.join(&*relative)).is_ok_and(|found| found.is_file());
+            if !there {
+                note(batch, seen, relative, Now::Gone, true);
+                left.insert(*inode, relative.clone());
+            }
+            there
+        });
+        let moved_in: Vec<PathBuf> =
+            batch.changes.iter().filter(|change| change.now == Now::Folder && change.moved).map(|change| change.path.clone()).collect();
+        if left.is_empty() || moved_in.is_empty() {
+            return;
+        }
+        let mut looked_through = 0;
+        let mut folders: Vec<PathBuf> = moved_in;
+        while let Some(folder) = folders.pop() {
+            let Ok(entries) = std::fs::read_dir(root.join(&folder)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                looked_through += 1;
+                if looked_through > MOVED_LOOKED_THROUGH || left.is_empty() {
+                    return;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let relative = folder.join(entry.file_name());
+                if kind.is_dir() {
+                    folders.push(relative);
+                } else if kind.is_file() {
+                    let inode = entry.metadata().map_or(0, |found| found.ino());
+                    if left.remove(&inode).is_some() && linked.len() < LINKED_LOOKED_FOR {
+                        linked.insert(relative, inode);
+                    }
+                }
+            }
+        }
     }
 
     /// Whether `relative` is ignored, and so not told of; notes what the
@@ -860,6 +909,20 @@ mod tests {
         }
         // Told once.
         assert_eq!(sort_written(&mut sorter, &[folder.path("b.rs")]).changes.len(), 1);
+        // Moved with its folder, of whose files nothing is told, and then
+        // removed.
+        folder.write("d1/c.rs", "");
+        sorter.sort([(folder.path("d1/c.rs").as_path(), linked)]);
+        std::fs::create_dir(folder.path("d2")).unwrap();
+        std::fs::rename(folder.path("d1"), folder.path("d2/d3")).unwrap();
+        let batch = sorter.sort([
+            (folder.path("d1").as_path(), flag::ITEM_RENAMED | flag::ITEM_IS_DIR),
+            (folder.path("d2/d3").as_path(), flag::ITEM_RENAMED | flag::ITEM_IS_DIR),
+        ]);
+        assert!(batch.changes.contains(&Change { path: "d1/c.rs".into(), now: Now::Gone, moved: true }), "{:?}", batch.changes);
+        std::fs::remove_file(folder.path("d2/d3/c.rs")).unwrap();
+        let batch = sort_written(&mut sorter, &[folder.path("b.rs")]);
+        assert!(batch.changes.contains(&Change { path: "d2/d3/c.rs".into(), now: Now::Gone, moved: true }), "{:?}", batch.changes);
         // Told of while ignored, and removed before the rules let it be
         // listed.
         folder.write("n2.tmp", "");
