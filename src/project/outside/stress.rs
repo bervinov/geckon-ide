@@ -684,6 +684,10 @@ fn run(seed: u64, length: Duration) -> usize {
             assert!(waiting.elapsed() < Duration::from_secs(10), "seed {seed}: the watcher never told of round {round}");
             std::thread::sleep(Duration::from_millis(1));
         }
+        // The system may tell of the mark being written before it tells
+        // of what was done earlier, even of the mark being made: what it
+        // still holds is asked for once more.
+        watcher.flush();
         if !*told.trusted.lock().unwrap() {
             // It said it no longer hears of everything: a new one is
             // started, as the window does.
@@ -791,7 +795,15 @@ fn run_in_a_window(seed: u64, length: Duration, cx: &mut gpui::TestAppContext) -
 
         writer.mark(round);
         let marked = PathBuf::from(SENTINEL).join(round.to_string());
-        until("the mark to be listed", cx, &|cx| project.read_with(cx, |project, _| project.files().binary_search(&marked).is_ok()));
+        let marked_before = PathBuf::from(SENTINEL).join((round - 1).to_string());
+        until("the mark to be listed", cx, &|cx| {
+            project.read_with(cx, |project, _| project.files().binary_search(&marked).is_ok() && project.files().binary_search(&marked_before).is_err())
+        });
+        // The system may tell of the mark being written before it tells
+        // of what was done earlier, even of the mark being made: what it
+        // still holds is asked for once more.
+        project.read_with(cx, |project, _| project.flush_watcher());
+        cx.run_until_parked();
         let listed = project.read_with(cx, |project, _| project.files());
         let truth = Truth::now(&root, &matchers);
         if *listed != *truth.files {
