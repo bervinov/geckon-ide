@@ -234,6 +234,30 @@ fn measure_geckon_itself() {
     measure_kept_text(root, &files, &[("needle_of_hay", false)]);
 }
 
+/// Real code rather than made-up files: the folder `GECKON_MEASURE_FOLDER`
+/// names, read and never written, the cargo registry's sources for one
+/// (tens of thousands of files, some of them large). Skipped when the
+/// variable is not set.
+#[test]
+#[ignore]
+fn measure_a_real_folder() {
+    let Some(root) = std::env::var_os("GECKON_MEASURE_FOLDER").map(std::path::PathBuf::from) else {
+        println!("GECKON_MEASURE_FOLDER names no folder; nothing measured");
+        return;
+    };
+    let files = std::sync::Arc::new(timed("list the files, as opening the folder does", || crate::project::walk(&root)));
+    println!("\n{}: {} files", root.display(), files.len());
+    typical("list them again, the disk's cache warm", 5, |_| {
+        crate::project::walk(&root);
+    });
+    for query in ["lib", "serde/src/de", "mod.rs"] {
+        typical(&format!("go to file: match {query:?}"), 9, |_| {
+            crate::picker::match_files(&files, query);
+        });
+    }
+    measure_kept_text(&root, &files, &[("unsafe impl Send for", false), ("deserialize", false), (r"fn \w+_unchecked\(", true)]);
+}
+
 /// What the allocator has handed out and not yet been given back, in bytes,
 /// over every zone of it.
 fn heap_bytes() -> usize {
