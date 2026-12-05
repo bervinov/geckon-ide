@@ -322,6 +322,12 @@ impl Buffer {
         self.syntax.as_ref()?.bracket_partner(&self.rope, offset)
     }
 
+    /// The functions, classes and modules around `offset`, the outermost
+    /// first, when the syntax tree knows.
+    pub fn scopes_at(&self, offset: usize) -> Vec<crate::syntax::Scope> {
+        self.syntax.as_ref().map(|syntax| syntax.scopes_at(&self.rope, offset)).unwrap_or_default()
+    }
+
     pub fn len(&self) -> usize {
         self.rope.len_bytes()
     }

@@ -57,6 +57,8 @@ Each step says what to do, then what to look at. Keys are the defaults.
     problem still there, Cmd-Shift-T. **Look:** the Tests panel counting
     the seconds while cargo builds, the compiler's error listed with its
     place, the "Tests" switch in the status bar; a click on the error.
+    Mend it, put the cursor in a test and Cmd-Alt-T. **Look:** that test
+    alone runs; "Run again" in the panel.
 
 ## 4. Git (6 min, in the scratch copy)
 

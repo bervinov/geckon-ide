@@ -650,8 +650,7 @@ What done looks like:
 | pytest's lines | A pytest failure has its line, read from the traceback, not only its file | Without the line a click only opens the file |
 | The assistant's runs shown too | A run the assistant makes shows in the panel as the user's would | One place for what fails, whoever ran the tests |
 
-Left for after: running the one test at the cursor, Go's `go test` and
-Jest read as Cargo and pytest are.
+Left for after: Go's `go test` and Jest read as Cargo and pytest are.
 
 Done (362 tests passing):
 
@@ -675,6 +674,30 @@ Done (362 tests passing):
   failure lands on its line.
 - Not looked at on screen: the walkthrough (`docs/walkthrough.md`, step 14)
   now covers the panel.
+
+Next, done 2026-12-05: the one test at the cursor. Why: a whole run of
+geckon's own tests builds and runs 360 tests; while mending one, the
+user wants that one, in a second, without typing its path.
+
+| Part | Done when |
+|---|---|
+| The test at the cursor | Found from the syntax tree: in Rust the function marked `#[test]` (or `#[tokio::test]`, `#[gpui::test]`, any attribute whose last word is `test`) around the cursor, or on the attribute above it, with its path from the crate's root through the file's modules and the inline ones; in pytest the `test` function and the `Test` classes around it. Outside a test but in a module of tests (Rust) or a `Test` class (pytest), that module or class |
+| Its command | Cargo: the exact path, `-- --exact`, and `-p` with the package when the file is in a member crate other than the folder's own; pytest: the node id. npm: said plainly that one test cannot be picked |
+| Run Test at Cursor (Cmd-Alt-T), and Run Again | Saved first like the rest; the panel's Run Again repeats the last run of the user's, one test or all |
+
+What was done (366 tests passing): `Syntax::scopes_at` gives the
+functions, classes and modules around a place with their attributes or
+decorators, comments between them skipped; `test_runs::picked` makes the
+test's path and command from them, and says why not when the cursor is in
+a function that is not a test or outside any. Under test: the scopes in
+Rust and Python, the paths of every kind of file in a package (`lib.rs`,
+`mod.rs`, a binary's own files, `tests/`) and a member crate with `-p`,
+pytest's node ids; and in the window with real cargo, one test of two
+run alone from inside it and from its attribute, Run Again, the module,
+and the message outside any test.
+
+Left for after: Go's `go test` and Jest read; a test at the cursor of an
+npm project, which needs to know the project's test runner.
 
 ## Left out on purpose
 

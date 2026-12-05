@@ -382,6 +382,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Show Debugger", workspace::ShowDebug),
                 MenuItem::separator(),
                 MenuItem::action("Run Tests", workspace::RunTests),
+                MenuItem::action("Run Test at Cursor", workspace::RunTestAtCursor),
                 MenuItem::action("Stop Tests", workspace::StopTests),
             ],
         },

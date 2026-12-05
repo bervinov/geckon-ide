@@ -116,6 +116,7 @@ actions!(
         ShowProblems,
         ShowTests,
         RunTests,
+        RunTestAtCursor,
         StopTests,
         ShowFileChanges,
         SwitchBranch,
@@ -213,6 +214,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-d", ShowDebug, None),
         KeyBinding::new("cmd-shift-m", ShowProblems, None),
         KeyBinding::new("cmd-shift-t", RunTests, None),
+        KeyBinding::new("cmd-alt-t", RunTestAtCursor, None),
         KeyBinding::new("f5", StartDebugging, None),
         KeyBinding::new("shift-f5", StopDebugging, None),
         KeyBinding::new("cmd-shift-f5", RestartDebugging, None),
@@ -552,6 +554,7 @@ impl Workspace {
         cx.subscribe_in(&tests_panel, window, |this, _, event, window, cx| match event {
             TestsEvent::Open(path, line) => this.open_test_place(path, *line, window, cx),
             TestsEvent::Dismissed => this.focus_tab(window, cx),
+            TestsEvent::RunAgain => this.run_tests_with(window, cx, |panel, cx| panel.run_again(cx)),
         })
         .detach();
         // The status bar says how the last run went.
@@ -1575,8 +1578,37 @@ impl Workspace {
     /// Cmd-Shift-T: runs the folder's tests, with everything saved first so
     /// that what is tested is what is on screen, and shows the panel.
     fn run_tests(&mut self, _: &RunTests, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_tests_with(window, cx, |panel, cx| panel.run(cx));
+    }
+
+    /// Cmd-Alt-T: runs the test around the cursor, or the module or class
+    /// of tests it is in, saved first like the rest.
+    fn run_test_at_cursor(&mut self, _: &RunTestAtCursor, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor(cx) else {
+            self.error = Some("Open a test file first: the test at the cursor is run.".into());
+            cx.notify();
+            return;
+        };
+        let editor = editor.read(cx);
+        let Some(file) = editor.buffer().path().map(Path::to_path_buf) else {
+            self.error = Some("This tab has no file yet, so it has no tests to run.".into());
+            cx.notify();
+            return;
+        };
+        let scopes = editor.buffer().scopes_at(editor.cursor());
+        self.run_tests_with(window, cx, move |panel, cx| panel.run_at(&file, &scopes, cx));
+    }
+
+    /// Saves everything, so that what is tested is what is on screen, then
+    /// starts a run of the tests with `start` and shows the panel.
+    fn run_tests_with(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        start: impl FnOnce(&mut TestsPanel, &mut Context<TestsPanel>) -> Result<(), String>,
+    ) {
         self.save_all_tabs(cx);
-        match self.tests_panel.update(cx, |panel, cx| panel.run(cx)) {
+        match self.tests_panel.update(cx, start) {
             Ok(()) => {
                 self.side_bar = SideBar::Tests;
                 self.side_bar_visible = true;
@@ -4247,6 +4279,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_problems))
             .on_action(cx.listener(Self::show_tests))
             .on_action(cx.listener(Self::run_tests))
+            .on_action(cx.listener(Self::run_test_at_cursor))
             .on_action(cx.listener(Self::stop_tests))
             .on_action(cx.listener(Self::start_debugging))
             .on_action(cx.listener(Self::choose_debug_target))
@@ -5965,6 +5998,71 @@ mod tests {
         cx.run_until_parked();
         let line_ten = file_text(window, &mut cx).split_inclusive('\n').take(9).map(str::len).sum::<usize>();
         assert_eq!(selection(window, &mut cx), line_ten..line_ten);
+    }
+
+    /// The tests are real, as above.
+    #[gpui::test]
+    fn the_test_at_the_cursor_is_run_alone_and_again(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let library = "pub fn half(value: i32) -> i32 {\n    value / 3\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn half_of_four() {\n        assert_eq!(super::half(4), 2);\n    }\n\n    #[test]\n    fn half_of_nought() {\n        assert_eq!(super::half(0), 0);\n    }\n}\n";
+        let folder = TempProject::new(&[
+            ("Cargo.toml", "[package]\nname = \"halves\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            (".gitignore", "target/\n"),
+            ("src/lib.rs", library),
+        ]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        window.update(&mut cx, |workspace, window, cx| workspace.open_path(&folder.path("src/lib.rs"), window, cx)).unwrap();
+        cx.run_until_parked();
+        let put_cursor_at = |text: &str, cx: &mut VisualTestContext| {
+            let offset = library.find(text).unwrap();
+            window.update(cx, |workspace, _, cx| workspace.active_editor(cx).unwrap().update(cx, |editor, cx| editor.select_range(offset..offset, cx))).unwrap();
+        };
+        let heading_after_run = |cx: &mut VisualTestContext| {
+            let started = std::time::Instant::now();
+            while window.update(cx, |workspace, _, cx| workspace.tests_panel.read(cx).is_running()).unwrap() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(120), "the tests never finished");
+                cx.run_until_parked();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            window.update(cx, |workspace, _, cx| workspace.tests_panel.read(cx).lines()[0].clone()).unwrap()
+        };
+
+        // Of two tests, one passes: run alone, it is all that runs.
+        put_cursor_at("super::half(0)", &mut cx);
+        cx.simulate_keystrokes("cmd-alt-t");
+        let heading = heading_after_run(&mut cx);
+        assert!(heading.starts_with("The 1 test passed"), "{heading}");
+
+        // From the attribute over the other, that one alone fails.
+        put_cursor_at("#[test]", &mut cx);
+        cx.simulate_keystrokes("cmd-alt-t");
+        let heading = heading_after_run(&mut cx);
+        assert!(heading.starts_with("1 of 1 tests failed"), "{heading}");
+
+        // Run Again runs it again, and only it. (What the panel shows is
+        // put aside first, to see that a run came after.)
+        window
+            .update(&mut cx, |workspace, _, cx| {
+                let stopped = crate::tests_panel::Ran { result: Err("Stopped.".into()), took: std::time::Duration::ZERO, by_assistant: false };
+                workspace.tests_panel.update(cx, |panel, cx| panel.show(stopped, cx));
+            })
+            .unwrap();
+        let on_again = cx.debug_bounds("tests-run").expect("no Run Again").center();
+        cx.simulate_click(on_again, gpui::Modifiers::default());
+        let heading = heading_after_run(&mut cx);
+        assert!(heading.starts_with("1 of 1 tests failed"), "{heading}");
+
+        // Outside a test, the module of tests runs; outside that, nothing
+        // does, and the window says why.
+        put_cursor_at("mod tests", &mut cx);
+        cx.simulate_keystrokes("cmd-alt-t");
+        let heading = heading_after_run(&mut cx);
+        assert!(heading.starts_with("1 of 2 tests failed"), "{heading}");
+        put_cursor_at("value / 3", &mut cx);
+        cx.simulate_keystrokes("cmd-alt-t");
+        let said = window.update(&mut cx, |workspace, _, _| workspace.error.clone()).unwrap();
+        assert!(said.is_some_and(|said| said.contains("not a test")));
     }
 
     #[gpui::test]

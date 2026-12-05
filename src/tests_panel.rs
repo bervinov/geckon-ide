@@ -40,6 +40,8 @@ pub enum TestsEvent {
     Open(PathBuf, Option<usize>),
     /// Escape: back to the file.
     Dismissed,
+    /// "Run again": the window saves first, then calls [`TestsPanel::run_again`].
+    RunAgain,
 }
 
 /// A run that has ended.
@@ -95,6 +97,8 @@ pub struct TestsPanel {
     folded: HashSet<usize>,
     rows: Vec<Row>,
     selected: usize,
+    /// The last run the user started, to run again: all the tests or one.
+    last: Option<(String, Runner)>,
 }
 
 impl TestsPanel {
@@ -110,6 +114,7 @@ impl TestsPanel {
             folded: HashSet::new(),
             rows: Vec::new(),
             selected: 0,
+            last: None,
         }
     }
 
@@ -120,17 +125,44 @@ impl TestsPanel {
     /// Runs the folder's tests the project's way. Saving first is for the
     /// window to do. Says why not, if they cannot be run.
     pub fn run(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let (root, runner) = self.root_and_runner(cx)?;
+        self.start(test_runs::command(runner, None), runner, root, cx);
+        Ok(())
+    }
+
+    /// Runs the one test, or the module or class of tests, at a place in
+    /// `file`, from the scopes the syntax tree finds there.
+    pub fn run_at(&mut self, file: &Path, scopes: &[crate::syntax::Scope], cx: &mut Context<Self>) -> Result<(), String> {
+        let (root, runner) = self.root_and_runner(cx)?;
+        let picked = test_runs::picked(runner, &root, file, scopes)?;
+        self.start(picked.command, runner, root, cx);
+        Ok(())
+    }
+
+    /// Runs again what the user ran last, or all the tests.
+    pub fn run_again(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        match self.last.clone() {
+            Some((command, runner)) => {
+                let (root, _) = self.root_and_runner(cx)?;
+                self.start(command, runner, root, cx);
+                Ok(())
+            }
+            None => self.run(cx),
+        }
+    }
+
+    fn root_and_runner(&self, cx: &App) -> Result<(PathBuf, Runner), String> {
         let Some(root) = self.project.read(cx).root().map(Path::to_path_buf) else {
             return Err("Open a folder first (Cmd-Shift-O): it is the folder's tests that are run.".to_string());
         };
         let Some(runner) = test_runs::runner(&root) else {
             return Err("geckon does not know how to run this folder's tests: it runs those of Cargo, pytest and npm projects. The terminal (Ctrl-`) runs anything else.".to_string());
         };
-        self.start(test_runs::command(runner, None), runner, root, cx);
-        Ok(())
+        Ok((root, runner))
     }
 
     fn start(&mut self, command: String, runner: Runner, root: PathBuf, cx: &mut Context<Self>) {
+        self.last = Some((command.clone(), runner));
         // A run already going is stopped: the new one is of newer code.
         self.running = None;
         let stop = Arc::new(AtomicBool::new(false));
@@ -261,7 +293,10 @@ impl TestsPanel {
         }
         Some(match &self.state {
             State::NotRun => match self.project.read(cx).root().and_then(test_runs::runner) {
-                Some(runner) => format!("Cmd-Shift-T runs {} with everything saved first, and lists what fails here.", test_runs::command(runner, None)),
+                Some(runner) => format!(
+                    "Cmd-Shift-T runs {} with everything saved first, and lists what fails here. Cmd-Alt-T runs the test at the cursor.",
+                    test_runs::command(runner, None)
+                ),
                 None => "geckon runs the tests of Cargo, pytest and npm projects. Open one, then Cmd-Shift-T.".to_string(),
             },
             State::Running { .. } => "What fails will be listed here.".to_string(),
@@ -450,9 +485,9 @@ impl Render for TestsPanel {
                             .text_color(rgb(ACCENT))
                             .hover(|style| style.text_color(rgb(BRIGHT)))
                             .child(button)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| match stopping {
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| match stopping {
                                 true => this.stop(cx),
-                                false => window.dispatch_action(Box::new(crate::workspace::RunTests), cx),
+                                false => cx.emit(TestsEvent::RunAgain),
                             })),
                     ),
             )

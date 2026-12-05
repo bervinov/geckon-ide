@@ -428,6 +428,21 @@ fn take_parsed_ahead(language: &Language, rope: &Rope) -> Option<Tree> {
 
 /// The syntax tree of one text, kept in step with its edits.
 ///
+/// The kinds of node that are a function, class or module.
+const SCOPE_KINDS: [&str; 4] = ["function_item", "mod_item", "function_definition", "class_definition"];
+/// The kinds of node written over one: Rust's attributes, Python's decorators.
+const MARK_KINDS: [&str; 2] = ["attribute_item", "decorator"];
+
+/// A function, class or module around a place in the text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scope {
+    /// What the syntax tree calls it, such as `function_item` or `class_definition`.
+    pub kind: &'static str,
+    pub name: String,
+    /// The attributes or decorators over it, as written.
+    pub marks: Vec<String>,
+}
+
 /// A file's text is parsed only when something about it is first asked,
 /// most often its colours for the first frame that shows it. A tab brought
 /// back with the session is then parsed when it is shown, and the window
@@ -568,6 +583,64 @@ impl Syntax {
         }
     }
 
+    /// The functions, classes and modules around `offset`, the outermost
+    /// first, each with the attributes or decorators written over it. On an
+    /// attribute or decorator, it is the one it is written over that counts.
+    pub fn scopes_at(&self, rope: &Rope, offset: usize) -> Vec<Scope> {
+        let tree = self.tree(rope);
+        let Some(mut node) = tree.as_ref().and_then(|tree| tree.root_node().descendant_for_byte_range(offset, offset)) else {
+            return Vec::new();
+        };
+        // From an attribute, to the item it is over.
+        let mut up = Some(node);
+        while let Some(at) = up {
+            match at.kind() {
+                "attribute_item" => {
+                    let mut next = at.next_named_sibling();
+                    while let Some(sibling) = next.filter(|sibling| MARK_KINDS.contains(&sibling.kind()) || sibling.kind().ends_with("comment")) {
+                        next = sibling.next_named_sibling();
+                    }
+                    if let Some(item) = next {
+                        node = item;
+                    }
+                    break;
+                }
+                "decorator" => {
+                    if let Some(definition) = at.parent().and_then(|parent| parent.child_by_field_name("definition")) {
+                        node = definition;
+                    }
+                    break;
+                }
+                _ => up = at.parent(),
+            }
+        }
+        let text = |node: Node| rope.byte_slice(node.byte_range()).to_string();
+        let mut scopes = Vec::new();
+        let mut up = Some(node);
+        while let Some(at) = up {
+            up = at.parent();
+            let Some(kind) = SCOPE_KINDS.iter().copied().find(|kind| *kind == at.kind()) else {
+                continue;
+            };
+            let Some(name) = at.child_by_field_name("name") else {
+                continue;
+            };
+            let mut marks = Vec::new();
+            // Rust's attributes are the item's siblings before it, and so
+            // are Python's decorators, in the definition that wraps both.
+            let mut before = at.prev_named_sibling();
+            while let Some(sibling) = before.filter(|sibling| MARK_KINDS.contains(&sibling.kind()) || sibling.kind().ends_with("comment")) {
+                if MARK_KINDS.contains(&sibling.kind()) {
+                    marks.insert(0, text(sibling));
+                }
+                before = sibling.prev_named_sibling();
+            }
+            scopes.push(Scope { kind, name: text(name), marks });
+        }
+        scopes.reverse();
+        scopes
+    }
+
     /// The token of every byte in `range`. Costs in proportion to the range,
     /// not to the text.
     pub fn tokens(&self, rope: &Rope, range: Range<usize>) -> Vec<Token> {
@@ -647,6 +720,30 @@ mod tests {
             .iter()
             .find(|(piece, _)| piece == text)
             .map(|(_, token)| *token)
+    }
+
+    /// The scopes at the first place `here` is written in `text`, each as
+    /// its kind, name and marks.
+    fn scopes_where(language: &str, text: &str, here: &str) -> Vec<String> {
+        let rope = Rope::from_str(text);
+        let syntax = Syntax::new(Language::for_name(language).unwrap(), &rope).unwrap();
+        let offset = text.find(here).unwrap();
+        syntax.scopes_at(&rope, offset).iter().map(|scope| format!("{} {} {:?}", scope.kind, scope.name, scope.marks)).collect()
+    }
+
+    #[test]
+    fn the_functions_and_modules_around_a_place_are_found_with_their_marks() {
+        let rust = "fn helper() {}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    // why\n    #[should_panic]\n    fn falls() {\n        let f = || { helper(); };\n    }\n}\n";
+        assert_eq!(scopes_where("rust", rust, "helper();"), ["mod_item tests [\"#[cfg(test)]\"]", "function_item falls [\"#[test]\", \"#[should_panic]\"]"]);
+        // On an attribute, it is the function under it.
+        assert_eq!(scopes_where("rust", rust, "should_panic"), scopes_where("rust", rust, "let f"));
+        assert_eq!(scopes_where("rust", rust, "use super"), ["mod_item tests [\"#[cfg(test)]\"]"]);
+        assert_eq!(scopes_where("rust", rust, "fn helper"), ["function_item helper []"]);
+
+        let python = "import pytest\n\nclass TestSums:\n    @pytest.mark.slow\n    def test_big(self):\n        assert 1\n";
+        assert_eq!(scopes_where("python", python, "assert"), ["class_definition TestSums []", "function_definition test_big [\"@pytest.mark.slow\"]"]);
+        assert_eq!(scopes_where("python", python, "pytest.mark"), scopes_where("python", python, "assert"));
+        assert!(scopes_where("python", python, "import").is_empty());
     }
 
     #[test]

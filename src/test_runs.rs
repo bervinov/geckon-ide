@@ -5,6 +5,8 @@
 use std::fs;
 use std::path::Path;
 
+use crate::syntax::Scope;
+
 /// A way of running a project's tests that geckon knows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Runner {
@@ -45,6 +47,146 @@ pub fn command(runner: Runner, filter: Option<&str>) -> String {
         (Runner::Npm, None) => "npm test --silent".to_string(),
         (Runner::Npm, Some(filter)) => format!("npm test --silent -- {filter}"),
     }
+}
+
+/// One test, or the tests of one module or class, to run alone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picked {
+    /// What it is called, for the user.
+    pub name: String,
+    pub command: String,
+}
+
+/// The test around a place in `file`, a file of the folder `root` run by
+/// `runner`, from the scopes the syntax tree finds there, the outermost
+/// first: the test function, or else the module of tests (Rust) or the
+/// `Test` class (pytest). Says why not, if there is none.
+pub fn picked(runner: Runner, root: &Path, file: &Path, scopes: &[Scope]) -> Result<Picked, String> {
+    match runner {
+        Runner::Cargo => picked_in_rust(root, file, scopes),
+        Runner::Pytest => picked_in_pytest(root, file, scopes),
+        Runner::Npm => Err("geckon cannot pick one test of an npm project; Cmd-Shift-T runs them all.".to_string()),
+    }
+}
+
+fn picked_in_rust(root: &Path, file: &Path, scopes: &[Scope]) -> Result<Picked, String> {
+    let is_test = |scope: &Scope| scope.kind == "function_item" && scope.marks.iter().any(|mark| is_test_attribute(mark));
+    let modules = |scopes: &[Scope]| scopes.iter().filter(|scope| scope.kind == "mod_item").map(|scope| scope.name.clone()).collect::<Vec<_>>();
+    let (crate_folder, package) = crate_of(root, file).ok_or_else(|| "The file is not in a Cargo package of the folder.".to_string())?;
+    let mut path = file_modules(&crate_folder, file);
+    let package = match crate_folder == root {
+        true => String::new(),
+        false => format!("-p {} ", quoted(&package)),
+    };
+    // The innermost test function; inside it, a closure or a nested
+    // function is still the test's.
+    if let Some(at) = scopes.iter().position(is_test) {
+        path.extend(modules(&scopes[..at]));
+        path.push(scopes[at].name.clone());
+        let name = path.join("::");
+        return Ok(Picked { command: format!("cargo test --no-fail-fast {package}{} -- --exact", quoted(&name)), name });
+    }
+    if scopes.iter().any(|scope| scope.kind == "function_item") {
+        return Err("The cursor is in a function that is not a test (#[test]).".to_string());
+    }
+    let inline = modules(scopes);
+    if inline.is_empty() {
+        return Err("The cursor is not in a test or a module of tests.".to_string());
+    }
+    path.extend(inline);
+    let name = path.join("::");
+    Ok(Picked { command: format!("cargo test --no-fail-fast {package}{}", quoted(&format!("{name}::"))), name })
+}
+
+/// An attribute that makes a test: `#[test]`, `#[tokio::test]`,
+/// `#[gpui::test(iterations = 30)]`, any whose path ends in `test`.
+fn is_test_attribute(mark: &str) -> bool {
+    let inner = mark.trim().trim_start_matches("#[").trim_end_matches(']');
+    let path = inner.split(['(', '=', ' ']).next().unwrap_or_default();
+    path.rsplit("::").next() == Some("test")
+}
+
+/// The folder of the Cargo package `file` is in, the nearest with a
+/// `Cargo.toml` that has a package, no higher than `root`, and the
+/// package's name.
+fn crate_of(root: &Path, file: &Path) -> Option<(std::path::PathBuf, String)> {
+    let mut folder = file.parent();
+    while let Some(at) = folder.filter(|at| at.starts_with(root)) {
+        if let Ok(manifest) = fs::read_to_string(at.join("Cargo.toml"))
+            && let Some(name) = package_name(&manifest)
+        {
+            return Some((at.to_path_buf(), name));
+        }
+        folder = at.parent();
+    }
+    None
+}
+
+/// The `name` in the `[package]` table of a `Cargo.toml`.
+fn package_name(manifest: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+        } else if in_package
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "name"
+        {
+            return Some(value.trim().trim_matches(['"', '\'']).to_string());
+        }
+    }
+    None
+}
+
+/// The modules a file of a package is, from the root of its crate:
+/// `src/a/b.rs` and `src/a/b/mod.rs` are `a::b`; `src/lib.rs`,
+/// `src/main.rs` and the first file of a binary, test, example or bench
+/// are the root.
+fn file_modules(crate_folder: &Path, file: &Path) -> Vec<String> {
+    let Ok(relative) = file.strip_prefix(crate_folder) else {
+        return Vec::new();
+    };
+    let mut parts: Vec<String> = relative.with_extension("").iter().map(|part| part.to_string_lossy().into_owned()).collect();
+    let first = |index: usize| parts.get(index).map(String::as_str);
+    // What comes before the crate's own files: the folder, and a target's name.
+    let skipped = match (first(0), first(1)) {
+        (Some("src"), Some("bin")) => 3,
+        (Some("tests" | "examples" | "benches"), _) => 2,
+        (Some("src"), _) => 1,
+        _ => 0,
+    };
+    parts.drain(..skipped.min(parts.len()));
+    if let [only] = parts.as_slice()
+        && (only == "lib" || only == "main")
+    {
+        parts.clear();
+    }
+    if parts.last().is_some_and(|last| last == "mod") {
+        parts.pop();
+    }
+    parts
+}
+
+fn picked_in_pytest(root: &Path, file: &Path, scopes: &[Scope]) -> Result<Picked, String> {
+    let relative = file.strip_prefix(root).map_err(|_| "The file is not in the folder.".to_string())?;
+    let mut node = vec![relative.to_string_lossy().into_owned()];
+    let classes = |scopes: &[Scope]| scopes.iter().filter(|scope| scope.kind == "class_definition").map(|scope| scope.name.clone()).collect::<Vec<_>>();
+    let test = scopes.iter().position(|scope| scope.kind == "function_definition" && scope.name.starts_with("test"));
+    match test {
+        Some(at) => {
+            node.extend(classes(&scopes[..at]));
+            node.push(scopes[at].name.clone());
+        }
+        None => {
+            let at = scopes.iter().rposition(|scope| scope.kind == "class_definition" && scope.name.starts_with("Test"));
+            let Some(at) = at.filter(|_| !scopes.iter().any(|scope| scope.kind == "function_definition")) else {
+                return Err("The cursor is not in a test (a function whose name starts with test) or a Test class.".to_string());
+            };
+            node.extend(classes(&scopes[..=at]));
+        }
+    }
+    let name = node.join("::");
+    Ok(Picked { command: format!("python3 -m pytest -q -rf {}", quoted(&name)), name })
 }
 
 /// A word for the shell, in single quotes.
@@ -487,6 +629,64 @@ FAILED tests/test_other.py::test_gone - assert False
         let Outcome::Ran { failures, .. } = read(Runner::Pytest, output, false) else { panic!("not read") };
         let places: Vec<Option<&str>> = failures.iter().map(|failure| failure.place.as_deref()).collect();
         assert_eq!(places, [Some("tests/test_stats.py:7"), Some("tests/test_stats.py:12"), Some("tests/test_other.py")]);
+    }
+
+    fn scope(kind: &'static str, name: &str, marks: &[&str]) -> Scope {
+        Scope { kind, name: name.to_string(), marks: marks.iter().map(|mark| mark.to_string()).collect() }
+    }
+
+    #[test]
+    fn the_test_at_the_cursor_is_picked_with_its_whole_path() {
+        let folder = TempProject::new(&[
+            ("Cargo.toml", "[package]\nname = \"app\"\n\n[dependencies]\nname = \"not this\"\n"),
+            ("src/lib.rs", ""),
+            ("src/net/mod.rs", ""),
+            ("src/net/wire.rs", ""),
+            ("src/bin/tool/parse.rs", ""),
+            ("tests/round_trip.rs", ""),
+            ("crates/core/Cargo.toml", "[package]\nname = 'core-bits'\n"),
+            ("crates/core/src/lib.rs", ""),
+        ]);
+        let pick = |file: &str, scopes: &[Scope]| picked(Runner::Cargo, &folder.root, &folder.path(file), scopes);
+        let test = scope("function_item", "sends", &["#[gpui::test(iterations = 30)]"]);
+        let tests = scope("mod_item", "tests", &["#[cfg(test)]"]);
+        let closure_in_test = [tests.clone(), test.clone(), scope("function_item", "inner", &[])];
+        assert_eq!(
+            pick("src/net/wire.rs", &closure_in_test).unwrap(),
+            Picked { name: "net::wire::tests::sends".into(), command: "cargo test --no-fail-fast 'net::wire::tests::sends' -- --exact".into() }
+        );
+        let name = |file: &str, scopes: &[Scope]| pick(file, scopes).map(|picked| picked.name);
+        assert_eq!(name("src/lib.rs", &[tests.clone(), test.clone()]).unwrap(), "tests::sends");
+        assert_eq!(name("src/net/mod.rs", &[test.clone()]).unwrap(), "net::sends");
+        assert_eq!(name("src/bin/tool/parse.rs", &[test.clone()]).unwrap(), "parse::sends");
+        assert_eq!(name("tests/round_trip.rs", &[test.clone()]).unwrap(), "sends");
+        // A member crate other than the folder's own is named.
+        assert_eq!(
+            pick("crates/core/src/lib.rs", &[tests.clone(), scope("function_item", "adds", &["#[test]"])]).unwrap().command,
+            "cargo test --no-fail-fast -p 'core-bits' 'tests::adds' -- --exact"
+        );
+        // Outside a test, its module; a function that is not a test is not.
+        assert_eq!(
+            pick("src/net/wire.rs", &[tests.clone()]).unwrap(),
+            Picked { name: "net::wire::tests".into(), command: "cargo test --no-fail-fast 'net::wire::tests::'".into() }
+        );
+        assert!(pick("src/lib.rs", &[tests.clone(), scope("function_item", "helper", &["#[inline]"])]).unwrap_err().contains("not a test"));
+        assert!(pick("src/lib.rs", &[]).is_err());
+        assert!(picked(Runner::Npm, &folder.root, &folder.path("src/lib.rs"), &[test]).is_err());
+    }
+
+    #[test]
+    fn the_pytest_test_at_the_cursor_is_picked_by_its_node_id() {
+        let folder = TempProject::new(&[("tests/test_sums.py", "")]);
+        let file = folder.path("tests/test_sums.py");
+        let class = scope("class_definition", "TestSums", &[]);
+        let test = scope("function_definition", "test_big", &["@pytest.mark.slow"]);
+        assert_eq!(
+            picked(Runner::Pytest, &folder.root, &file, &[class.clone(), test, scope("function_definition", "helper", &[])]).unwrap(),
+            Picked { name: "tests/test_sums.py::TestSums::test_big".into(), command: "python3 -m pytest -q -rf 'tests/test_sums.py::TestSums::test_big'".into() }
+        );
+        assert_eq!(picked(Runner::Pytest, &folder.root, &file, &[class.clone()]).unwrap().name, "tests/test_sums.py::TestSums");
+        assert!(picked(Runner::Pytest, &folder.root, &file, &[class, scope("function_definition", "setup_method", &[])]).is_err());
     }
 
     #[test]

@@ -138,6 +138,7 @@ pub fn commands() -> Vec<Command> {
         "Show Problems" => workspace::ShowProblems,
         "Show Tests" => workspace::ShowTests,
         "Run Tests" => workspace::RunTests,
+        "Run Test at Cursor" => workspace::RunTestAtCursor,
         "Stop Tests" => workspace::StopTests,
         "Git: Show Changes in File" => workspace::ShowFileChanges,
         "Git: Switch Branch" => workspace::SwitchBranch,
