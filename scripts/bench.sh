@@ -18,8 +18,15 @@
 # those settings instead; vendor/README.md lists the variables.
 # GECKON_BENCH_WINDOW=1600x1000 among them gives the window another size.
 #
+# REPEAT=5 runs everything that many times and ends with the median and the
+# range of each. One run is not enough to compare two builds by: on a
+# display that changes its own rate (ProMotion), the time from a key to the
+# screen came out anywhere from 18 to 29 ms in six runs of one build,
+# typing at ten keys a second, with the frame at 2.4-2.6 ms in all of them.
+#
 # The screen must be unlocked, and the machine left alone for the four
-# minutes or so that this takes: a window that is not in front is not drawn.
+# minutes or so that one round takes: a window that is not in front is not
+# drawn.
 #
 # usage: scripts/bench.sh [scenario ...]     (all of them when none is named)
 set -e
@@ -82,11 +89,35 @@ print(f"{label:7} {scenario:14} cpu {measured.get('cpu_percent', -1):5.1f}%  {me
 PY
 }
 
-for scenario in $SCENARIOS; do
-  if [[ -n "$TRIALS" ]]; then
-    for trial in ${=TRIALS}; do run "${trial%%=*}" "$scenario" ${(s:,:)${trial#*=}}; done
-    continue
-  fi
-  run now "$scenario"
-  run before "$scenario" GECKON_STEADY_FRAMES=1
-done
+REPEAT=${REPEAT:-1}
+LINES_FILE="$OUT/runs/lines.txt"; : > "$LINES_FILE"
+for round in {1..$REPEAT}; do
+  for scenario in $SCENARIOS; do
+    if [[ -n "$TRIALS" ]]; then
+      for trial in ${=TRIALS}; do run "${trial%%=*}" "$scenario" ${(s:,:)${trial#*=}}; done
+      continue
+    fi
+    run now "$scenario"
+    run before "$scenario" GECKON_STEADY_FRAMES=1
+  done
+done | tee "$LINES_FILE"
+
+(( REPEAT > 1 )) || exit 0
+echo
+python3 - "$LINES_FILE" <<'PY'
+import re, statistics, sys
+runs = {}
+for line in open(sys.argv[1]):
+    words = line.split()
+    if len(words) < 2 or "NOT IN FRONT" in line:
+        continue
+    found = {name: re.search(pattern, line) for name, pattern in (
+        ("cpu", r"cpu\s+([\d.]+)%"), ("frame", r"a frame takes\s+([\d.]+) ms"), ("delay", r"input to screen\s+([\d.]+) ms"))}
+    runs.setdefault((words[0], words[1]), []).append({name: float(match[1]) for name, match in found.items() if match})
+print(f"Median of {max(len(r) for r in runs.values())} runs (lowest-highest); runs not in front are left out")
+for (label, scenario), group in runs.items():
+    def spread(name, unit):
+        values = [run[name] for run in group if name in run]
+        return f"{statistics.median(values):5.1f}{unit} ({min(values):.1f}-{max(values):.1f})" if values else "    -"
+    print(f"{label:7} {scenario:14} cpu {spread('cpu', '%')}  a frame {spread('frame', ' ms')}  input to screen {spread('delay', ' ms')}")
+PY

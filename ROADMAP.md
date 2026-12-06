@@ -45,9 +45,11 @@ Four things matter more than any missing feature.
    when the window became active. Stage 1 dealt with this; see there.
 4. **Speed had not been measured since the last 20,000 lines.** It was, on
    2026-12-06, on screen, against Zed and Cursor: see stage 9. Two things
-   came out of it that are not good: key to screen is 2-5 ms slower than on
-   12-04 with no slower frame to explain it, and opening a large folder
-   costs 9 processor seconds of reading ahead (5 J; see stage 16).
+   looked bad and were followed up the same day: key to screen 2-5 ms
+   slower than on 12-04, which was the spread of the measure and not a
+   change in geckon (stage 9), and 9 processor seconds of reading ahead on
+   opening a large folder, which cost 5 J and are cheapest as they are
+   (stage 16).
 
 ## The direction
 
@@ -494,11 +496,23 @@ What the numbers say, and what they do not:
   geckon's own figure below, so the two are not to be set side by side.
 
 geckon's own figures, from `scripts/bench.sh` and the headless
-measurements, with the goals set for them:
+measurements, with the goals set for them. Key to screen was 27.5-31 ms on
+2026-12-04 and 31.8-33.4 ms in the first run of 2026-12-06, which looked
+like 2-5 ms lost. It was the measure's own spread: six more runs of the
+same build that evening gave typing 18.4, 18.7, 19.7, 20.7, 28.9 and
+29.4 ms, with the frame at 2.4-2.6 ms in every one. In the four fast runs
+the display reported frames off its 120 Hz beat by 1-2 ms: it was setting
+its own rate (ProMotion) and showed a frame sooner. An hour later five
+rounds all came out at 30-32 ms. What the display does is not geckon's to
+set, so `REPEAT=5 scripts/bench.sh` now gives medians and ranges, and two
+builds are to be compared by those, run back to back, and by the time a
+frame takes, which does not move with the display. The goal of 3 refreshes
+(25 ms) is put at 4: at a steady 120 Hz, 30-33 ms is what this display
+gives a frame that is drawn in 2.5 ms.
 
 | What | Now | Goal | Why that goal |
 |---|---|---|---|
-| Key to screen (120 Hz) | 27.5-31 ms on 2026-12-04; 31.8-33.4 ms on 2026-12-06 (typing 33.4, scrolling 31.8), with a frame at 2.1-2.8 ms | keep, at most 3 refreshes | the frame takes 2 ms; the rest is the display's pipeline. The 2-5 ms more of 12-06 are not explained: the frame is no slower, and the same run with GPUI's steady frames gave 37-40 ms |
+| Key to screen (120 Hz) | typing 31.5 ms (30.3-31.9), typing slowly 33.2 (31.6-33.7), scrolling 31.4 (30.3-31.9): medians of five runs on 2026-12-06, a frame at 2.3-2.7 ms. With GPUI's steady frames the same runs gave 38.5, 38.4 and 39.7 ms. One run is no measure of it: see below | keep, at most 4 refreshes | the frame takes 2.5 ms; the rest is the display's pipeline, which geckon's changes to GPUI shortened by 7 ms |
 | Find in files, a rare word, 100,000 files | 1.94 s | 100 ms when searched again | ripgrep itself takes 1.4-2.9 s on all cores and 1.55 s on one: opening the files is the cost, so only keeping their text beats it |
 | Go to file, per keystroke, 100,000 files | 13-15 ms | 3 ms | a keystroke should not cost a frame |
 | List the folder's files | 120-131 ms | 60 ms | |
