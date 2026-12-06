@@ -296,9 +296,17 @@ Done:
 - A start screen in an empty window: what there is to do, each with its keys
   as they are bound now, the recent folders, and, on a first run, where the
   API key goes.
+- A website, 2026-12-06: <https://ide.geckon.io>, from its own repository,
+  `bervinov/geckon-site`. Its pictures of the editor are drawn in HTML from
+  the theme, picker and panel code, and its text claims only what the code
+  does; it says geckon is not released yet. Cloudflare Workers Builds
+  deploys every push to that repository's main. When geckon gains or loses
+  something the site names (a language, a test runner, a git action), the
+  site needs the same change.
 
 Left, and why: signing and notarisation need an Apple developer account, and
-updates need a signed app and somewhere to publish it. Both are yours.
+updates need a signed app and somewhere to publish it. Both are yours. Once
+there is a signed build, the site is where its download goes.
 
 ### 7. The agent checks its work with the debugger (first part done 2026-12-04)
 
