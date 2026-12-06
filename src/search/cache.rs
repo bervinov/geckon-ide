@@ -88,6 +88,16 @@ const WARM_DELAY: Duration = Duration::from_secs(1);
 /// as it did at the background priority used before. Keeping all of it
 /// takes 26 s at this pace, where at background priority it took 157 s:
 /// there the system lets a rest of 1 ms last about 48.
+///
+/// This pace is also the cheapest of those tried in what the system
+/// charges for energy, though the dearest in processor time, since it
+/// keeps the thread on the slow cores at their lowest speed. The same
+/// 100,000 files read by a program of its own at utility priority, three
+/// rounds (2026-12-06): resting every 32 files 7.1-9.3 J and 3.2-4.3
+/// processor seconds; every 128, 11.0 J and 3.3; every 512, 12.4-13.1 J
+/// and 2.9-3.1; not at all, 10.0-10.7 J and 1.6, which is also what a
+/// search that reads them from disk costs. So resting less would save
+/// processor seconds and spend more of the battery.
 const WARM_PAUSE: Duration = Duration::from_millis(1);
 const WARM_STRIDE: usize = 32;
 /// The texts a search reads are kept together once they come to this much,
@@ -993,12 +1003,37 @@ fn read_file(path: &Path) -> Option<(Option<Stamp>, Option<String>)> {
     if metadata.len() > MAX_SEARCHED_BYTES {
         return Some((stamp, None));
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize + 1);
-    file.read_to_end(&mut bytes).ok()?;
+    let bytes = read_whole(&mut file, metadata.len() as usize).ok()?;
     if bytes.len() as u64 > MAX_SEARCHED_BYTES || bytes.contains(&0) {
         return Some((stamp, None));
     }
     Some((stamp, String::from_utf8(bytes).ok()))
+}
+
+/// Reads all of `file`, which was `len` bytes long a moment ago, with one
+/// call to the system where `read_to_end` makes four: it asks for the size
+/// and the position again, and reads once more to find the end. Here there
+/// is room for one byte more than the size, and a file gives a read all it
+/// has, so a read that brings exactly the size has reached the end. Any
+/// other count, and the rest is read the usual way. Reading 100,000 small
+/// files in a program of its own, three rounds: 1.60-1.71 s that way and
+/// 1.49-1.57 s this way. In geckon the first search of such a folder went
+/// from 1.91 s to 1.86 s; what reading them in the background costs did
+/// not change by an amount that could be measured.
+fn read_whole(file: &mut impl Read, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = vec![0; len + 1];
+    let read = loop {
+        match file.read(&mut bytes) {
+            Ok(read) => break read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    };
+    bytes.truncate(read);
+    if read != len {
+        file.read_to_end(&mut bytes)?;
+    }
+    Ok(bytes)
 }
 
 /// What a search can take from the cache for one file.
@@ -1484,6 +1519,41 @@ mod tests {
         // file is read every time rather than taken for another.
         assert_eq!(stamp(i64::MAX / 1_000, 0), None);
         assert_eq!(stamp(i64::MIN / 1_000, 0), None);
+    }
+
+    /// Gives its text at most `at_once` bytes a call, and counts the calls.
+    struct Slowly<'a> {
+        left: &'a [u8],
+        at_once: usize,
+        calls: usize,
+    }
+
+    impl Read for Slowly<'_> {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            let count = self.left.len().min(into.len()).min(self.at_once);
+            into[..count].copy_from_slice(&self.left[..count]);
+            self.left = &self.left[count..];
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn a_file_is_read_whole_in_one_call_when_it_is_the_size_it_was() {
+        let read = |text: &str, len: usize, at_once: usize| {
+            let mut file = Slowly { left: text.as_bytes(), at_once, calls: 0 };
+            let bytes = read_whole(&mut file, len).unwrap();
+            (String::from_utf8(bytes).unwrap(), file.calls)
+        };
+        assert_eq!(read("hello", 5, usize::MAX), ("hello".into(), 1));
+        assert_eq!(read("", 0, usize::MAX), (String::new(), 1));
+        // Shorter than it was, longer than it was, and handed over in
+        // pieces: all of it comes all the same.
+        assert_eq!(read("hel", 5, usize::MAX).0, "hel");
+        assert_eq!(read("hello, world", 5, usize::MAX).0, "hello, world");
+        assert_eq!(read("hello, world", 5, 2).0, "hello, world");
+        assert_eq!(read("hello", 5, 2).0, "hello");
+        assert_eq!(read("hello", 0, 2).0, "hello");
     }
 
     #[test]

@@ -3,6 +3,10 @@
 // and energy, as the system accounts them to the process.
 //
 // usage: measure <app bundle> <from seconds> <to seconds> [--env K=V]... -- <arguments>...
+//        measure --watch <pid> <seconds>
+//
+// The second form launches nothing: it reads what a process that is already
+// running, and all it started, cost over those seconds, or until it ends.
 //
 // It reads the list of windows (owner and order) and the process's own
 // accounting; it never reads the screen and moves nothing.
@@ -74,7 +78,7 @@ func total(of root: pid_t) -> (cpu: Double, footprint: UInt64, processes: Int) {
 
 
 struct Reading {
-    var cpu = 0.0, wakeups = 0.0, energy = 0.0, footprint = 0.0
+    var cpu = 0.0, wakeups = 0.0, energy = 0.0, footprint = 0.0, processes = 0
 }
 
 /// What the system has charged the process and its children so far.
@@ -90,11 +94,61 @@ func reading(of root: pid_t) -> Reading {
         sum.wakeups += Double(info.ri_pkg_idle_wkups + info.ri_interrupt_wkups)
         sum.energy += Double(info.ri_energy_nj) / 1e9
         sum.footprint += Double(info.ri_phys_footprint) / 1_048_576
+        sum.processes += 1
     }
     return sum
 }
 
+func rounded(_ value: Double, _ places: Double) -> Double { (value * places).rounded() / places }
+
+/// The memory of each process of the tree, the largest first, under the
+/// name of its program.
+func breakdown(of root: pid_t) -> [[String: Any]] {
+    var parts: [(name: String, megabytes: Double)] = []
+    for pid in tree(of: root) {
+        guard let used = usage(of: pid) else { continue }
+        parts.append((URL(fileURLWithPath: path(of: pid)).lastPathComponent, Double(used.footprint) / 1_048_576))
+    }
+    return parts.sorted { $0.megabytes > $1.megabytes }.map { ["name": $0.name, "mb": rounded($0.megabytes, 10)] }
+}
+
+func printed(_ result: [String: Any]) {
+    let data = try! JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
+    print(String(data: data, encoding: .utf8)!)
+}
+
 var arguments = Array(CommandLine.arguments.dropFirst())
+if arguments.count == 3, arguments[0] == "--watch", let pid = pid_t(arguments[1]), let seconds = Double(arguments[2]) {
+    let first = reading(of: pid), firstAt = now()
+    guard first.processes > 0 else { exit(1) }
+    var least = first.footprint, most = first.footprint, processes = first.processes
+    // Until the time is up or the process is gone, whichever comes first;
+    // what it had cost when last seen is then what counts.
+    var last = first, lastAt = firstAt
+    while now() - firstAt < seconds {
+        usleep(100_000)
+        let glance = reading(of: pid)
+        guard glance.processes > 0 else { break }
+        least = min(least, glance.footprint)
+        most = max(most, glance.footprint)
+        processes = max(processes, glance.processes)
+        last = glance
+        lastAt = now()
+    }
+    let span = max(lastAt - firstAt, 0.001)
+    printed([
+        "cpu_percent": rounded((last.cpu - first.cpu) / span * 100, 100),
+        "wakeups_per_s": rounded((last.wakeups - first.wakeups) / span, 10),
+        "milliwatts": rounded((last.energy - first.energy) / span * 1000, 10),
+        "joules": rounded(last.energy - first.energy, 100),
+        "cpu_s": rounded(last.cpu - first.cpu, 100),
+        "memory_least_mb": rounded(least, 10),
+        "memory_most_mb": rounded(most, 10),
+        "processes": processes,
+        "breakdown": breakdown(of: pid),
+    ])
+    exit(0)
+}
 guard arguments.count >= 3, let from = Double(arguments[1]), let to = Double(arguments[2]) else { exit(2) }
 let app = URL(fileURLWithPath: arguments[0]).standardizedFileURL
 var environment: [String: String] = [:]
@@ -139,13 +193,26 @@ guard owner != 0 else { exit(1) }
 // From the launch to the app's first window on screen.
 let windowAfter = now() - launched
 
-func wait(until moment: Double) { while now() - launched < moment { usleep(20_000) } }
+// From the first window on, the processor time charged so far is noted
+// twenty times a second: from that comes the moment the app goes quiet.
+var samples: [(at: Double, cpu: Double)] = []
+var mostProcesses = 0
+func glanced() -> Reading {
+    let glance = reading(of: owner)
+    samples.append((now() - launched, glance.cpu))
+    mostProcesses = max(mostProcesses, glance.processes)
+    return glance
+}
 
 // The window must be in front for the whole stretch, or the app is not
 // being measured at work.
 var inFront = 0, checks = 0
-wait(until: from)
-let first = reading(of: owner), firstAt = now()
+while now() - launched < from - 0.05 {
+    _ = glanced()
+    usleep(50_000)
+}
+while now() - launched < from { usleep(5_000) }
+let first = glanced(), firstAt = now()
 // Memory is read twenty times a second and given as a range: the graphics
 // driver lends a process that is drawing some 98 MB of working memory and
 // takes it back about a second after the last frame, so a single reading
@@ -157,11 +224,25 @@ while now() - launched < to {
         if layerZeroWindows().first == owner { inFront += 1 }
     }
     glance += 1
-    let footprint = reading(of: owner).footprint
+    let footprint = glanced().footprint
     if footprint > 0 { least = min(least, footprint); most = max(most, footprint) }
     usleep(50_000)
 }
-let last = reading(of: owner), span = now() - firstAt
+let last = glanced(), span = now() - firstAt
+let parts = breakdown(of: owner)
+
+// Quiet: the first moment after which a whole second cost less than a
+// twentieth of a second of one processor. -1 when no such moment came.
+var quietAfter = -1.0
+var ahead = 0
+for (index, sample) in samples.enumerated() {
+    while ahead < samples.count && samples[ahead].at < sample.at + 1 { ahead += 1 }
+    guard ahead < samples.count else { break }
+    if samples[ahead].cpu - sample.cpu < 0.05 && index > 0 {
+        quietAfter = sample.at
+        break
+    }
+}
 
 // The app quits by itself when its scenario is over; one that does not is
 // asked to.
@@ -176,7 +257,6 @@ for pid in family where pid != owner && !before.contains(pid) && path(of: pid).h
     kill(pid, SIGTERM)
 }
 
-func rounded(_ value: Double, _ places: Double) -> Double { (value * places).rounded() / places }
 let result: [String: Any] = [
     "cpu_percent": rounded((last.cpu - first.cpu) / span * 100, 100),
     "wakeups_per_s": rounded((last.wakeups - first.wakeups) / span, 10),
@@ -186,6 +266,12 @@ let result: [String: Any] = [
     "memory_most_mb": rounded(most, 10),
     "in_front": checks > 0 ? rounded(Double(inFront) / Double(checks), 100) : 0,
     "window_after_s": rounded(windowAfter, 1000),
+    "quiet_after_s": rounded(quietAfter, 100),
+    "cpu_s_at_from": rounded(first.cpu, 100),
+    "cpu_s_at_to": rounded(last.cpu, 100),
+    "joules_at_from": rounded(first.energy, 100),
+    "joules_at_to": rounded(last.energy, 100),
+    "processes": mostProcesses,
+    "breakdown": parts,
 ]
-let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
-print(String(data: data, encoding: .utf8)!)
+printed(result)

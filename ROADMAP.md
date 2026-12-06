@@ -42,8 +42,11 @@ Four things matter more than any missing feature.
 3. **Losing text was possible.** There was no recovery of unsaved buffers
    after a crash or a forced quit, no crash log, and files were re-read only
    when the window became active. Stage 1 dealt with this; see there.
-4. **Speed has not been measured since the last 20,000 lines.** The benchmark
-   harness exists (`scripts/bench.sh`), the numbers are old.
+4. **Speed had not been measured since the last 20,000 lines.** It was, on
+   2026-12-06, on screen, against Zed and Cursor: see stage 9. Two things
+   came out of it that are not good: key to screen is 2-5 ms slower than on
+   12-04 with no slower frame to explain it, and opening a large folder
+   costs 9 processor seconds of reading ahead (5 J; see stage 16).
 
 ## The direction
 
@@ -403,25 +406,86 @@ as Zed. That has to be a number on this machine to mean anything, so the
 goal is set where the two can be measured side by side, and as fast as the
 machine allows where they cannot.
 
-`scripts/versus.sh` measures both from outside, each with a home folder of
-its own and the same folder of 100,000 small text files (no code, so no
-language server runs). Typing and scrolling cannot be compared that way:
-driving Zed's window would need accessibility access, which geckon's tools
-do not have. On this Mac (12 cores, Zed 1.30.2), release build, 2026-12-04:
+`scripts/versus.sh` measures geckon, Zed and Cursor from outside, each with
+a home folder of its own, on three things: nothing open, a folder of 100,000
+small text files, and one text file of 50 MB (no code, so no language server
+runs). Typing and scrolling cannot be compared that way: driving another
+editor's window would need accessibility access, which geckon's tools do not
+have.
 
-| What | geckon | Zed | Goal for geckon |
+Measured 2026-12-06 on this Mac (M4 Pro, 12 cores, 24 GB, macOS 27.0.1,
+120 Hz), release build of dff868e, Zed 1.31.0, Cursor 3.33.23 not signed in.
+Launch is the median of 5; the rest the median of 2 runs, idle taken from 45
+to 55 seconds after launch:
+
+| What | geckon | Zed | Cursor |
 |---|---|---|---|
-| Launch to first window | 250 ms | 338 ms | 169 ms or less |
-| Idle with the folder open: processor | 0.27% | 0.58% | met (2.1×) |
-| Idle: wake-ups | 1/s | 170/s | met |
-| Idle: memory | 74-78 MB | 183 MB | met (2.4×) |
+| Launch to first window, nothing open | 203 ms | 331 ms | 478 ms |
+| Launch to first window, the folder | 219 ms | 350 ms | 501 ms |
+| Quiet after (the folder) | 0.3 s | 1.8 s | 8.7 s |
+| Processor seconds in the first 45 s, nothing open | 0.19 | 0.72 | 22.6 |
+| Processor seconds in the first 45 s, the folder | 9.2 | 1.7 | 13.1 |
+| Processor seconds in the first 45 s, the 50 MB file | 0.24 | 2.0 | 12.7 |
+| Energy charged in the first 45 s, nothing open | 0.5-0.9 J | 1.3-1.5 J | 30 J |
+| Energy charged in the first 45 s, the folder | 4.9-5.4 J | 3.5-3.8 J | 33.7 J |
+| Idle with the folder: processor | 0.01% | 0.45% | 3.6% |
+| Idle with the folder: wake-ups | 0.5/s | 17/s | 497/s |
+| Memory, nothing open | 56 MB | 155 MB | 1,814 MB |
+| Memory, the folder | 81 MB | 199 MB | 1,119 MB |
+| Memory, the 50 MB file | 114 MB | 304 MB | 1,207 MB |
+| Processes | 1, with git beside it for a moment | 1 | 15-18 |
+| The application on disk | 30 MB | 181 MB | 1.4 GB |
+
+What the numbers say, and what they do not:
+
+- Against the goal of twice as fast as Zed: memory is met on all three
+  (2.5-2.8 times less), idle processor and wake-ups are met many times over,
+  and launch is not: 1.6 times faster, where 166 ms or less was the goal.
+- geckon loses one row, and by less than it looks. Given the folder, it
+  reads the text of every file for its searches, for about 26 seconds at a
+  pace that leaves the foreground alone (`WARM_PAUSE` in
+  `src/search/cache.rs`): 9.2 processor seconds where Zed spends 1.7. But
+  those are seconds of the slow cores at their lowest speed, and what the
+  system charges for them is 4.9-5.4 J against Zed's 3.5-3.8 J for opening
+  the same folder (three runs in front; Cursor 33.7 J). For that a first
+  search of a rare word takes 38 ms rather than 1.9 s. Stage 16 looked for
+  a cheaper way and found none.
+- The numbers of 2026-12-04 for the folder were not a fair comparison, and
+  are replaced here. The folder was under `target/`, which git ignores, and
+  Zed does not list ignored folders until they are opened: its log showed
+  1,001 entries of 101,001. The folder is now made outside the repository,
+  and Zed's log shows all of them. Idle was then measured from 5 to 11
+  seconds after launch, a stretch that today falls inside geckon's reading.
+- Cursor's figures are a floor. It is not signed in, so nothing is indexed
+  for the model, and it has no extensions but its own. The user's own
+  Cursor, signed in, with one project and its extensions, measured as it ran
+  (`WATCH=<pid> scripts/versus.sh`): 1,660 MB in 19 processes, of which
+  about 450 MB are the extensions' own programs, 1.5% of a processor and
+  131 wake-ups a second while idle.
+- With nothing open, Cursor never goes quiet: 35% of a processor from 45 to
+  55 seconds, in both runs. What its window shows then was not looked at
+  (a fresh profile most likely shows its sign-in screen); one user reports
+  the same of 3.19.13 on an M1 Pro, 50% in an empty workspace
+  (forum.cursor.com, thread 171161).
+- Idle energy is left out of the table: what the system charges a process
+  (`ri_energy_nj`) came to 0-0.3 mW for geckon and Zed idle and 2 mW for
+  Cursor, too small and too coarse to rank by. Wake-ups are the better
+  sign of what an idle app costs a battery. Summed over the first 45
+  seconds the same count is large enough to compare, and is in the table.
+- Nothing published can stand in for the rows that could not be measured.
+  Looked for on 2026-12-06: no measurement with a stated method exists of
+  Zed's or Cursor's launch, idle cost or energy on macOS, nor of Cursor's
+  typing delay. For Zed there are two by Typometer on an M2 Air (key to
+  pixel 31.0 ms on average in 1.0.0, against 23.1 for VS Code and 20.7 for
+  Sublime Text; zed-industries/zed issue 26900), by another method than
+  geckon's own figure below, so the two are not to be set side by side.
 
 geckon's own figures, from `scripts/bench.sh` and the headless
 measurements, with the goals set for them:
 
 | What | Now | Goal | Why that goal |
 |---|---|---|---|
-| Key to screen (120 Hz) | 27.5-31 ms | keep, at most 3 refreshes | the frame takes 2 ms; the rest is the display's pipeline |
+| Key to screen (120 Hz) | 27.5-31 ms on 2026-12-04; 31.8-33.4 ms on 2026-12-06 (typing 33.4, scrolling 31.8), with a frame at 2.1-2.8 ms | keep, at most 3 refreshes | the frame takes 2 ms; the rest is the display's pipeline. The 2-5 ms more of 12-06 are not explained: the frame is no slower, and the same run with GPUI's steady frames gave 37-40 ms |
 | Find in files, a rare word, 100,000 files | 1.94 s | 100 ms when searched again | ripgrep itself takes 1.4-2.9 s on all cores and 1.55 s on one: opening the files is the cost, so only keeping their text beats it |
 | Go to file, per keystroke, 100,000 files | 13-15 ms | 3 ms | a keystroke should not cost a frame |
 | List the folder's files | 120-131 ms | 60 ms | |
@@ -981,6 +1045,37 @@ What was done (407 tests passing):
   passes with them.
 - Not looked at on screen: the menu with them (`docs/walkthrough.md`,
   step 15).
+
+### 16. What reading a folder ahead costs (done 2026-12-06)
+
+Why: the comparison of stage 9 showed geckon spending 9.2 processor
+seconds on a folder of 100,000 files where Zed spends 1.7, all of it the
+background reading of every file's text for find in files. The plan was to
+make that cheaper: read on the first search instead of on opening, or rest
+less often, or open each file with fewer calls. Each was measured before
+anything was changed, and the measurements changed the plan.
+
+| Tried | Found | Decision |
+|---|---|---|
+| Counting energy rather than processor time (`joules_at_from` in `bench/measure.swift`) | Opening the folder costs geckon 4.9-5.4 J and Zed 3.5-3.8 J: 1.4 times, not 5.5. The reading runs on the slow cores at their lowest speed, where a processor second costs about a quarter of what it costs Zed | Processor seconds stay in the table of stage 9, with energy beside them |
+| Reading on the first search instead of on opening | The first search of a rare word then takes 1.91 s where it takes 38 ms with the text kept, and reading the same files at a search's speed costs 10.0-12.4 J, more than reading them ahead. It would save 5 J only for a folder that is never searched | Not done: 5 J is a fifty-thousandth of this Mac's battery, and the wait is seen |
+| Resting less often while reading | Every 128 files instead of every 32: 3.3 processor seconds for 3.2-4.3, and 11.0 J for 7.1-9.3; every 512: 12.4-13.1 J. Fewer rests let the system raise the cores' speed | Not done: the pace of now is the cheapest in energy of those tried. The figures are beside `WARM_PAUSE` |
+| One call to the system for a file's text instead of four (`read_whole`) | 6-7% less time for a program that does nothing but read; in geckon the first search of 100,000 files went from 1.91 s to 1.86 s, and the background reading cost 5.0-5.1 J against 4.9-5.4 J before, no difference that can be told from the spread | Kept: it is the first search that gains, a little |
+
+What was done:
+
+- `read_whole` in `src/search/cache.rs`, under test with texts shorter and
+  longer than the size given and handed over in pieces.
+- `scripts/versus.sh` gives the energy charged in the first 45 seconds,
+  takes `SCENARIOS` to open only some of the three things, and
+  `bench/measure.swift --watch` stops when the process it watches ends and
+  gives joules and processor seconds.
+- Left as it was: when and how fast the folder is read ahead.
+
+What it leaves open: the reading ahead is still done for a folder nobody
+searches. Should a day of use on battery show it, the place to start is to
+remember for each folder whether it was ever searched, and read ahead only
+where it was.
 
 ## Left out on purpose
 
