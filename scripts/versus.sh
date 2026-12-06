@@ -34,6 +34,11 @@
 # The screen must be unlocked and the machine left alone for the seventeen
 # minutes or so that this takes.
 #
+# Named among the apps, `bare` is measured too, with nothing open: an
+# application that does nothing but put an empty window on screen
+# (bench/bare.swift). What it takes is what the system takes for any
+# application with a window, the floor under the others.
+#
 # usage: scripts/versus.sh [app ...]     (geckon zed cursor when none is named)
 #        RUNS=5 launches are timed for each; SCENARIOS="folder" opens only
 #        that (of empty, folder and large); WATCH=<pid> measures instead a
@@ -43,7 +48,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT="$ROOT/target/bench"
 RUNS=${RUNS:-5}
 typeset -A BUNDLE
-BUNDLE=(geckon "$ROOT/dist/Geckon Code.app" zed /Applications/Zed.app cursor /Applications/Cursor.app)
+BUNDLE=(geckon "$ROOT/dist/Geckon Code.app" zed /Applications/Zed.app cursor /Applications/Cursor.app bare "$OUT/bare/Bare.app")
 if (( $# )); then APPS=("$@"); else APPS=(geckon zed cursor); fi
 
 mkdir -p "$OUT"
@@ -58,6 +63,21 @@ if ioreg -n Root -d1 -a | grep -A1 CGSSessionScreenIsLocked | grep -q true; then
   exit 1
 fi
 [[ -d "$BUNDLE[geckon]" ]] || "$ROOT/scripts/bundle.sh"
+if (( $APPS[(Ie)bare] )); then
+  mkdir -p "$BUNDLE[bare]/Contents/MacOS"
+  swiftc -O "$ROOT/bench/bare.swift" -o "$BUNDLE[bare]/Contents/MacOS/Bare"
+  cat > "$BUNDLE[bare]/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Bare</string>
+<key>CFBundleIdentifier</key><string>io.geckon.bench.bare</string>
+<key>CFBundleName</key><string>Bare</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+PLIST
+fi
 
 DATA="${VERSUS_DATA:-${TMPDIR:-/tmp}/geckon-versus}"
 mkdir -p "$DATA"
@@ -120,6 +140,7 @@ measure() { # name home from to [path]
 for name in $APPS; do
   [[ -d "$BUNDLE[$name]" ]] || { echo "$name: $BUNDLE[$name] is not there, so it is left out." >&2; continue; }
   for scenario in ${=SCENARIOS:-empty folder large}; do
+    [[ $name == bare && $scenario != empty ]] && continue
     case $scenario in empty) target="" ;; folder) target=$TREE ;; large) target=$LARGE ;; esac
     home="$OUT/versus-home-$name-$scenario"
     prepare $name "$home"

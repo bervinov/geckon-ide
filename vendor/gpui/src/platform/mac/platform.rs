@@ -498,6 +498,7 @@ impl Platform for MacPlatform {
             (*app_delegate).set_ivar(MAC_PLATFORM_IVAR, self_ptr);
 
             let pool = NSAutoreleasePool::new(nil);
+            crate::frame_stats::startup("app run");
             app.run();
             pool.drain();
 
@@ -1374,6 +1375,7 @@ unsafe fn get_mac_platform(object: &mut Object) -> &MacPlatform {
 }
 
 extern "C" fn will_finish_launching(_this: &mut Object, _: Sel, _: id) {
+    crate::frame_stats::startup("app launching");
     unsafe {
         let user_defaults: id = msg_send![class!(NSUserDefaults), standardUserDefaults];
 

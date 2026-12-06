@@ -7,11 +7,12 @@ ends with a check, and what the check finds may reorder what follows.
 Status, 2026-12-04, late: stages 1 to 4 are done, in code and under test; of
 stages 5 and 6, what needs neither the screen nor an Apple account is done.
 Everything is committed and on GitHub (`bervinov/geckon-ide`, MIT). What is
-left is yours: the walk through the app (`docs/walkthrough.md`), the
-on-screen benchmark and a day of use (stage 5), and signing and updates
-(stage 6). Of stage 7, the agent's debugger is done; stage 8, the agent
-saving its work and running the tests until they pass, is done. Under way:
-stage 9, twice as fast as Zed, done but for the comparison on screen.
+left is yours: the walk through the app (`docs/walkthrough.md`), a day of
+use (stage 5; its on-screen benchmark was run on 2026-12-06), and signing
+and updates (stage 6). Of stage 7, the agent's debugger is done; stage 8, the agent
+saving its work and running the tests until they pass, is done. Stage 9,
+twice as fast as Zed, was compared on screen on 2026-12-06 and is met,
+with launch counted from what the system takes for any window (stage 17).
 Stage 10, a test panel for the user, is done.
 
 ## Where geckon stands
@@ -448,7 +449,11 @@ What the numbers say, and what they do not:
 
 - Against the goal of twice as fast as Zed: memory is met on all three
   (2.5-2.8 times less), idle processor and wake-ups are met many times over,
-  and launch is not: 1.6 times faster, where 166 ms or less was the goal.
+  and launch, as first stated, is not: 1.6 times faster, where 166 ms or
+  less was asked for. Stage 17 found why it cannot be: an application that
+  does nothing but show an empty window takes 198 ms by the same measure.
+  The launch goal was restated on 2026-12-06 against that floor (see
+  there), and as restated it is met.
 - geckon loses one row, and by less than it looks. Given the folder, it
   reads the text of every file for its searches, for about 26 seconds at a
   pace that leaves the foreground alone (`WARM_PAUSE` in
@@ -1084,6 +1089,68 @@ What it leaves open: the reading ahead is still done for a folder nobody
 searches. Should a day of use on battery show it, the place to start is to
 remember for each folder whether it was ever searched, and read ahead only
 where it was.
+
+### 17. Where the launch time goes (done 2026-12-06)
+
+Why: launch was the one goal of stage 9 not met, 203-219 ms to the first
+window where half of Zed's time, 166 ms, was asked for. The plan was to
+find the largest pieces between the process starting and the window, and
+cut them.
+
+What a launch is made of, from `GECKON_STARTUP_LOG` with marks added for
+this (milliseconds since the process started, five launches):
+
+| Moment | When | What the stretch before it is |
+|---|---|---|
+| `main` | 20-22 | the system loading the program |
+| the keyboard layout read | 44-49 | the first call to the system's text input; 23-28 ms |
+| the application object made | 62-73 | `NSApplication`; 14-28 ms |
+| AppKit begins launching | 65-76 | |
+| AppKit has launched | 103-116 | 38-44 ms inside AppKit |
+| window shown | 123-137 | menus 4 ms, keys 2 ms, the window 17 ms, of which the renderer 13 |
+| first frame laid out | 132-149 | the workspace and its first layout, 9 ms |
+| first frame sent | 152-183 | AppKit asks for it once the launch is over |
+| first frame shown | 194-232 | the display's own delay, as for any frame |
+
+Each of the large pieces was tried:
+
+| Tried | Found | Decision |
+|---|---|---|
+| Opening the window when AppKit begins launching, not when it has finished | The window then takes 43 ms to make instead of 22, and the first frame is sent no sooner: what AppKit does while launching has to be done before a window shows, whichever side of it the window is made on. Ten launches each way: 199-231 ms against 190-233 | Not done |
+| Not reading the keyboard layout before the window | Making the application object then takes 38-42 ms instead of 20: the first of the two to run pays for what both need. Ten launches: 197-225 ms against 207-261 on a machine that was not quiet, some 8 ms at most | Not done: too little to tell from the spread, and the first key pressed would wait for it |
+| An application that only shows an empty window (`bench/bare.swift`, 50 lines of Swift), measured the same way | `main` at 18-22 ms, the application object at 58-69, launched at 117-133, window shown at 132-144: no sooner than geckon. Side by side, nine launches each: bare 198 ms (179-221), geckon 219 ms (204-258), Zed 367 ms (312-490) | This is the floor |
+
+What it means:
+
+- 166 ms cannot be reached by an application made with AppKit on this Mac
+  and system: showing an empty window takes 198 ms. Of geckon's 219 ms,
+  about 20 are its own; of Zed's 367, about 170.
+- Those 20 ms are the workspace made and its first frame laid out before
+  the main thread goes back to AppKit, which is when the window server is
+  told of the window. Going back sooner would show an empty window sooner
+  and the text later; that would move the number and not what is seen.
+- The bare application also gives the floor for the rest: 18 MB of memory
+  (geckon 56, Zed 155), 0.23 J and 0.12 processor seconds for its first 45
+  seconds (geckon 0.41 J and 0.19).
+
+What was done:
+
+- `scripts/versus.sh bare geckon zed` measures the bare application beside
+  the others, so the floor is measured again whenever the comparison is.
+- Two more marks in the startup log, `app run` and `app launching`
+  (`vendor/gpui/src/platform/mac/platform.rs`), which split the 70 ms
+  that were AppKit's into the making of the application and its launch.
+- Nothing in how geckon launches was changed: no change measured faster.
+
+The launch goal, restated by the user on 2026-12-06: counted from the
+floor, not from zero. What an editor adds to the bare application's time,
+the two measured side by side in one run of `scripts/versus.sh`, is its
+own share of the launch; geckon's is to be at most half of Zed's, as the
+goal of stage 9 asks of everything else. Measured that day: geckon 21 ms
+(219 less 198), Zed 169 ms (367 less 198), an eighth. Met. To keep it
+met as geckon grows, its share is to stay at or under 25 ms; a comparison
+that shows more is a regression to look into before anything else is
+added to the launch.
 
 ## Left out on purpose
 

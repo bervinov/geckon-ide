@@ -71,9 +71,11 @@ without its examples, and with these changes:
   thread of its own while the application starts.
 - `src/frame_stats.rs`, `on_startup`, with calls in `metal_renderer.rs`,
   `platform/mac/window.rs` and `window.rs`: geckon's startup log is told
-  when the shaders are loaded, the pipelines and the renderer made, the
-  window shown and first active, and when the first frames are sent to the
-  screen and the display reports one shown. Nothing is told, and the first
+  when the shaders are loaded, the pipelines and the renderer made, when
+  AppKit is asked to run the application and when it begins launching it
+  (`platform/mac/platform.rs`), the window shown and first active, and
+  when the first frames are sent to the screen and the display reports one
+  shown. Nothing is told, and the first
   frames are not followed, unless `GECKON_STARTUP_LOG` asked for the log.
 - `src/taffy.rs`: two literals are given their type, to quiet a warning from
   newer compilers.
