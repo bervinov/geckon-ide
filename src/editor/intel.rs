@@ -107,6 +107,11 @@ const HOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 /// How much of a hover text is shown.
 const MAX_HOVER_LINES: usize = 24;
 
+/// A completion that is one of geckon's snippets, not a server's.
+fn is_own_snippet(item: &Completion) -> bool {
+    item.snippet.is_some() && item.source.is_null()
+}
+
 fn is_identifier_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
@@ -232,11 +237,13 @@ impl Editor {
 
     /// Offers `items` for the word that starts at `anchor`. The offer is
     /// dropped if the cursor has left that word in the meantime.
-    pub fn show_completions(&mut self, anchor: usize, items: Vec<Completion>, cx: &mut Context<Self>) {
+    /// The language's snippets are offered with them.
+    pub fn show_completions(&mut self, anchor: usize, mut items: Vec<Completion>, cx: &mut Context<Self>) {
         // A menu belongs to one cursor.
         if !self.extra.is_empty() {
             return;
         }
+        items.extend(self.snippet_completions(cx));
         self.completions = Some(CompletionMenu {
             anchor,
             items,
@@ -288,8 +295,13 @@ impl Editor {
             }
             letters.peek().is_none()
         };
+        // A snippet of geckon's has to start with what is typed: loosely
+        // matched, short prefixes would fit nearly every word.
         let mut fitting: Vec<usize> = (0..menu.items.len())
-            .filter(|index| fits(&menu.items[*index].filter_text))
+            .filter(|index| {
+                let item = &menu.items[*index];
+                if is_own_snippet(item) { item.filter_text.starts_with(&typed) } else { fits(&item.filter_text) }
+            })
             .collect();
         fitting.sort_by(|a, b| {
             let key = |index: &usize| {
@@ -737,9 +749,13 @@ impl Editor {
             self.refit_completions();
             // What the server sent may not cover the longer word.
             if self.completions.is_none() {
+                self.offer_snippets(cx);
                 cx.emit(EditorEvent::CompletionRequested);
             }
         } else if in_word || after_access {
+            if in_word {
+                self.offer_snippets(cx);
+            }
             cx.emit(EditorEvent::CompletionRequested);
         }
     }

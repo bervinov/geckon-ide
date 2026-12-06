@@ -2016,7 +2016,8 @@ impl Render for Editor {
             }))
             .on_action(cx.listener(|this, _: &NextProblem, _, cx| this.go_to_problem(true, cx)))
             .on_action(cx.listener(|this, _: &PreviousProblem, _, cx| this.go_to_problem(false, cx)))
-            .on_action(cx.listener(|_, _: &ShowCompletions, _, cx| {
+            .on_action(cx.listener(|this, _: &ShowCompletions, _, cx| {
+                this.offer_snippets_with(true, cx);
                 cx.emit(EditorEvent::CompletionRequested)
             }))
             .on_action(cx.listener(|this, _: &ShowHover, _, cx| {

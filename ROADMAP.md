@@ -945,6 +945,43 @@ What was done (403 tests passing):
 - Not looked at on screen: the plan and its message box
   (`docs/walkthrough.md`, step 23).
 
+### 15. Snippets in the completion menu (done 2026-12-06)
+
+Why: stage 13 left "a picker of snippets" for later. Today a snippet is
+found only by knowing its prefix: nothing on screen says that `iferr` or
+`tests` exists, so the built-in ones and the user's own go unused. Every
+editor someone would come from lists them among the completions.
+
+| Part | Done when | Why |
+|---|---|---|
+| Among the completions | When a language server offers completions, the snippets for the file's language whose prefix starts with the word typed are in the same menu, after the server's own that fit as well, marked "snippet" with their description | Seen where completions are already looked for |
+| Without a server | Two letters that start a snippet's prefix open the menu with those snippets, in a language with no server or before it answers; Ctrl-Space lists every snippet of the language | Python or Go without their server installed still get them |
+| Accepting | Tab or Enter on a snippet in the menu expands it with its places, as Tab after its prefix does | One way to use them, whichever way they were found |
+| Not in the way | A snippet stays in the menu only while its prefix starts with what is typed (no loose matching), and one letter alone does not open a menu of snippets | So the menu does not open at every word, and Enter at the end of a line still breaks it |
+| Under test | The menu with a server's items and snippets, without a server, Ctrl-Space, the user's snippets in it, accepting one, and the menu staying shut for a word no prefix starts with | |
+
+Left out: a preview of the body beside the menu: the menu has no side
+pane yet.
+
+What was done (407 tests passing):
+
+- `snippets::for_language` gives a language's snippets, the user's
+  first and the built-in ones whose prefix the user has not taken; the
+  editor turns them into completions labelled with the prefix, "snippet ·"
+  and the description, sorted after a server's items that fit as well.
+- Every menu a server fills has them added; the menu keeps one of
+  geckon's snippets only while its prefix starts with what is typed. Two
+  letters that start a prefix open a menu of snippets by themselves,
+  before or without a server; Ctrl-Space opens it with every snippet.
+  Accepting one goes through the snippet's places, as stage 13 does.
+- Under test: one letter and a word no prefix starts with opening
+  nothing, two letters opening the snippet, Tab and Enter taking it,
+  Ctrl-Space listing all and narrowing, a server's items with a snippet
+  after them, the user's snippet in the menu; the real rust-analyzer test
+  passes with them.
+- Not looked at on screen: the menu with them (`docs/walkthrough.md`,
+  step 15).
+
 ## Left out on purpose
 
 Vim mode, extensions, collaboration, remote development, cloud agents, a model

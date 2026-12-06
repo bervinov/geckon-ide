@@ -71,6 +71,9 @@ Each step says what to do, then what to look at. Keys are the defaults.
     Then Cmd-Shift-P, "Open Snippets", add one from the file's example and
     save: **look** that it works at once, and that a slip in the file is
     named in the status bar.
+    On an empty line, Ctrl-Space. **Look:** the snippets in the menu, each
+    marked "snippet" with what it is for; type `fo` in a Rust file and see
+    them after rust-analyzer's own.
 
 ## 4. Git (6 min, in the scratch copy)
 

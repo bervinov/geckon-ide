@@ -137,6 +137,51 @@ impl Editor {
         }
     }
 
+    /// The snippets of the file's language as completions: the prefix, and
+    /// what the snippet is for.
+    pub(super) fn snippet_completions(&self, cx: &App) -> Vec<intel::Completion> {
+        let Some(language) = self.buffer.language_name().filter(|_| self.mode == Mode::Code) else {
+            return Vec::new();
+        };
+        let user = cx.try_global::<snippets::UserSnippets>().map(|user| user.0.as_slice()).unwrap_or_default();
+        snippets::for_language(language, user)
+            .into_iter()
+            .map(|snippet| intel::Completion {
+                label: snippet.prefix.clone(),
+                detail: format!("snippet · {}", snippet.description),
+                insert_text: snippets::plain_text(&snippet.body),
+                filter_text: snippet.prefix.to_lowercase(),
+                // After a server's completions that fit as well.
+                sort_text: format!("~{}", snippet.prefix),
+                snippet: Some(snippet.body),
+                source: serde_json::Value::Null,
+            })
+            .collect()
+    }
+
+    /// Opens a menu of the snippets whose prefix starts with the word being
+    /// typed, once it is two letters long, unless a menu is up already.
+    /// With `all`, as Ctrl-Space asks, every snippet of the language, the
+    /// word or no word.
+    pub(super) fn offer_snippets_with(&mut self, all: bool, cx: &mut Context<Self>) {
+        if self.completions.is_some() || !self.extra.is_empty() || !self.selected_range.is_empty() {
+            return;
+        }
+        let anchor = self.completion_anchor();
+        let typed = self.buffer.slice(anchor..self.cursor()).to_lowercase();
+        if !all && typed.chars().count() < 2 {
+            return;
+        }
+        let snippets = self.snippet_completions(cx);
+        if snippets.iter().any(|item| item.filter_text.starts_with(&typed)) {
+            self.show_completions(anchor, Vec::new(), cx);
+        }
+    }
+
+    pub(super) fn offer_snippets(&mut self, cx: &mut Context<Self>) {
+        self.offer_snippets_with(false, cx);
+    }
+
     /// The ranges of every place of the snippet in hand, for tests.
     #[cfg(test)]
     pub fn snippet_stops(&self) -> Option<(Vec<Vec<Range<usize>>>, usize)> {
@@ -291,6 +336,78 @@ mod tests {
         cx.simulate_keystrokes("tab");
         assert_eq!(state(&editor, cx), ("let v = max(1, 2)".into(), vec![String::new()]));
         assert_eq!(editor.read_with(cx, |editor, _| editor.cursor()), "let v = max(1, 2)".len());
+    }
+
+    fn labels(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<String> {
+        editor.read_with(cx, |editor, _| editor.completion_labels())
+    }
+
+    #[gpui::test]
+    fn two_letters_of_a_prefix_open_a_menu_of_snippets_without_a_server(cx: &mut TestAppContext) {
+        let (editor, mut window) = open("", "/p/a.py", cx);
+        let cx = &mut window;
+        // One letter is not enough, and a word no prefix starts with opens nothing.
+        cx.simulate_input("d");
+        assert!(labels(&editor, cx).is_empty());
+        cx.simulate_input("e");
+        assert_eq!(labels(&editor, cx), ["def"]);
+        // Tab on it expands it, as Tab after its prefix does.
+        cx.simulate_keystrokes("tab");
+        assert_eq!(state(&editor, cx), ("def name():\n    pass".into(), vec!["name".into()]));
+        assert!(labels(&editor, cx).is_empty());
+        cx.simulate_keystrokes("escape cmd-down enter");
+        cx.simulate_input("xy");
+        assert!(labels(&editor, cx).is_empty());
+        // Loose matches are not offered: "ws" is in no prefix's start.
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("ws");
+        assert!(labels(&editor, cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn ctrl_space_lists_every_snippet_and_enter_takes_one(cx: &mut TestAppContext) {
+        let (editor, mut window) = open("package main\n\n", "/p/main.go", cx);
+        let cx = &mut window;
+        at_end(&editor, cx);
+        cx.simulate_keystrokes("ctrl-space");
+        assert_eq!(labels(&editor, cx), ["for", "forr", "func", "iferr", "struct", "test"]);
+        // Typing narrows it to the prefixes it starts.
+        cx.simulate_input("i");
+        assert_eq!(labels(&editor, cx), ["iferr"]);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(state(&editor, cx), ("package main\n\nif err != nil {\n    return err\n}".into(), vec!["err".into()]));
+    }
+
+    #[gpui::test]
+    fn snippets_follow_a_servers_completions_in_its_menu(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            snippets::apply(r#"{"Print": {"scope": "rust", "prefix": "dbg", "body": "dbg!(&$1);", "description": "Print a value"}}"#, cx);
+        });
+        let (editor, mut window) = open("fn f() {\n    fo", "/p/a.rs", cx);
+        let cx = &mut window;
+        at_end(&editor, cx);
+        editor.update(cx, |editor, cx| {
+            let anchor = editor.completion_anchor();
+            let from_server = |label: &str| intel::Completion {
+                label: label.into(),
+                detail: String::new(),
+                insert_text: label.into(),
+                snippet: None,
+                filter_text: label.into(),
+                sort_text: label.into(),
+                source: serde_json::json!({"label": label}),
+            };
+            editor.show_completions(anchor, vec![from_server("format"), from_server("from_str")], cx);
+        });
+        // The server's loose match stays; the snippet that starts with "fo" follows its own.
+        assert_eq!(labels(&editor, cx), ["format", "for", "from_str"]);
+        // The user's are among them, marked as snippets.
+        let mine = editor.read_with(cx, |editor, cx| editor.snippet_completions(cx).into_iter().find(|item| item.label == "dbg"));
+        let mine = mine.expect("the user's snippet is offered");
+        assert_eq!((mine.detail.as_str(), mine.insert_text.as_str()), ("snippet · Print a value", "dbg!(&);"));
+        cx.simulate_keystrokes("escape");
+        cx.simulate_input("x db");
+        assert_eq!(labels(&editor, cx), ["dbg"]);
     }
 
     #[test]

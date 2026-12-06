@@ -371,6 +371,23 @@ pub fn at_end_of(before: &str, language: &str, user: &[Snippet]) -> Option<Snipp
     }
 }
 
+/// Every snippet for a file in `language`: the user's, then the built-in
+/// ones whose prefix the user has not taken.
+pub fn for_language(language: &str, user: &[Snippet]) -> Vec<Snippet> {
+    let mut all: Vec<Snippet> = user.iter().filter(|snippet| snippet.is_for(language)).cloned().collect();
+    for (prefix, description, body) in built_in(language) {
+        if !all.iter().any(|snippet| snippet.prefix == prefix) {
+            all.push(Snippet {
+                prefix: prefix.to_string(),
+                body: body.to_string(),
+                description: description.to_string(),
+                languages: vec![language.to_string()],
+            });
+        }
+    }
+    all
+}
+
 type BuiltIn = (&'static str, &'static str, &'static str);
 
 const RUST: &[BuiltIn] = &[
@@ -590,6 +607,17 @@ mod tests {
         assert_eq!(found("forr", "Go", &user), Some(GO[4].2.to_string()));
         assert_eq!(found("for", "Rust", &user), Some(RUST[8].2.to_string()));
         assert_eq!(found("x@@", "Markdown", &user), Some("at".into()));
+    }
+
+    #[test]
+    fn a_languages_snippets_are_the_users_then_the_built_in_ones() {
+        let mine = Snippet { prefix: "for".into(), body: "mine".into(), description: "Mine".into(), languages: vec!["Go".into()] };
+        let elsewhere = Snippet { prefix: "x".into(), body: "x".into(), description: String::new(), languages: vec!["Rust".into()] };
+        let all = for_language("Go", &[mine, elsewhere]);
+        let prefixes: Vec<&str> = all.iter().map(|snippet| snippet.prefix.as_str()).collect();
+        assert_eq!(prefixes, ["for", "func", "iferr", "test", "forr", "struct"]);
+        assert_eq!(all[0].body, "mine");
+        assert!(for_language("Markdown", &[]).is_empty());
     }
 
     #[test]
