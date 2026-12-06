@@ -13,11 +13,13 @@ and updates (stage 6). Of stage 7, the agent's debugger is done; stage 8, the ag
 saving its work and running the tests until they pass, is done. Stage 9,
 twice as fast as Zed, was compared on screen on 2026-12-06 and is met,
 with launch counted from what the system takes for any window (stage 17).
-Stage 10, a test panel for the user, is done.
+Stage 10, a test panel for the user, is done. Stage 18, the agent measuring
+its own change before and after, is done and waits for a try with a real
+model.
 
 ## Where geckon stands
 
-About 45,400 lines of Rust on GPUI, 293 tests, and 14 more that are run by
+About 58,600 lines of Rust on GPUI, 421 tests, and 25 more that are run by
 hand: the ones that need a real language server or debugger, and the
 measurements.
 
@@ -27,7 +29,7 @@ measurements.
 | Languages | tree-sitter colours for 14 languages; LSP for Rust, Go, C/C++, Python, TypeScript: completion, hover, rename, format, quick fixes, references, problems list | language extensions |
 | Git | changes, side-by-side diff, commit of files or single changes, discard or revert one change, branches, push/pull/fetch and fetch in the background, blame, history of the branch and of a file, a graph of every branch, merge conflicts, rebase with its conflicts, interactive rebase, stash | stopping at a commit to change it in a rebase |
 | Debugging | DAP with LLDB: breakpoints with conditions and hit counts, stepping, variables, run to cursor, stdin | other adapters tested for real |
-| AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), saving its own edits, the tests run and their failures read (Cargo, Go, pytest, Jest, node --test; other npm runners as text) with a cap per turn, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching | checks against a real model |
+| AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), saving its own edits, the tests run and their failures read (Cargo, Go, pytest, Jest, node --test; other npm runners as text) with a cap per turn, measuring a command before and after a change and saying whether the difference is real, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching | checks against a real model |
 | App | settings file and screen, start screen, own keys, themes, session, terminal, benchmark harness, headless measurements, recovery of unsaved text, crash log, optional auto-save | updates, signing |
 
 ## What the survey found
@@ -1165,6 +1167,77 @@ goal of stage 9 asks of everything else. Measured that day: geckon 21 ms
 met as geckon grows, its share is to stay at or under 25 ms; a comparison
 that shows more is a regression to look into before anything else is
 added to the launch.
+
+### 18. The agent measures its own change (done 2026-12-06)
+
+Why: stages 9, 16 and 17 were all the same work done by hand: measure, change,
+measure again, and find more than once that the difference was the spread
+between runs and not the change (the "regression" in key to screen, the
+warm-up that looked dear in processor seconds and was cheap in energy). The
+agent had the tests and the debugger to check that a change is right, but
+nothing to check that it is faster, so it could only say that it should
+be. Zed and Cursor give their agents a shell and leave the rest to the
+model; a model timing one run with `time` reports chance as a result.
+
+Done:
+
+- A tool, `measure`: runs a command in the open folder several times (5
+  unless told, 4 to 20) after one run that is not counted, and gives back
+  the median and the lowest and highest of the time, the processor time
+  and the peak memory. The user allows it as a command, once for all the
+  runs; there is no "Always allow", since each is a command of the model's
+  own writing.
+- Before and after: a measurement can be kept under a name for the rest of
+  the conversation (`save_as`), and a later one compared to it
+  (`compare_to`). When both versions can be run side by side,
+  `compare_command` runs the two in turn, which is what stage 17 found to be
+  the only fair way on a machine whose state drifts.
+- The verdict is the point: a difference is called shown only when an exact
+  rank test (the runs of the two put in order, every way of dealing their
+  places out counted) gives it less than one chance in twenty; otherwise
+  the answer is "not shown", with the numbers, and the model is told not to
+  report a gain. With 5 runs each the smallest chance it can report is 1 in
+  126, with 4 it is 1 in 35, which is why 4 is the fewest. The test asks
+  nothing of how times are spread and one stray run does not swing it.
+- What would skew it is taken out or said. Each run is waited for, not
+  looked for every 20 ms as the command runner does, and its processor time
+  and peak memory are read from the system when it ends
+  (`command::run_timed`). The shell's own start (17 ms here) is measured
+  with an empty command and taken off. A run that fails stops the
+  measurement and hands back what it printed. A shown difference under 10%
+  between measurements made at different moments is flagged as possibly
+  the machine's. Runs shorter than the shell's start are called rough.
+  Files the turn changed and did not save are named, as for the tests.
+- Limits: 120 seconds a run as for any command, ten minutes for the whole,
+  kept by making fewer runs; if four do not fit, none are made.
+- The system prompt asks the model to measure when speed or memory is the
+  point, and not to call a change faster when the difference is not shown.
+  The code is in `src/timing.rs`, `src/ai_panel/measuring.rs` and
+  `src/command.rs`.
+- Under test without a model, 13 tests: the rank test against counting
+  every deal by hand on 300 made-up sets, ties and uneven sizes included,
+  and at the full forty runs; the loop with made-up costs (the order of
+  runs, fewer when time is short, a failure, a stop); the timed run with
+  real commands; the report's words; and the panel with a fake model that
+  measures, edits, forgets to save and is told, saves, measures again and
+  sees the gain, and compares two commands in turn.
+- Tried by hand on real commands: a loop of two million steps against one
+  of three million came out 30% less time and 32% less processor, shown at
+  1 in 126; the five runs of the shorter lay within a millisecond of each
+  other.
+
+What is left, and why:
+
+- Not tried with a real model: whether it reaches for the tool by itself
+  and reports "not shown" as told is for the day of use to show
+  (`docs/walkthrough.md`, step 28).
+- Energy, which stage 16 found to be the right cost of background work, is
+  not measured: it is not in what the system hands back when a command
+  ends, and `bench/measure.swift` reads it from processes that still run.
+- Only what a command does from start to end can be measured, so nothing
+  inside a running program: a frame, a request. Those need the program's
+  own marks, as `scripts/bench.sh` has for geckon.
+- A measurement is forgotten when the conversation ends or geckon closes.
 
 ## Left out on purpose
 

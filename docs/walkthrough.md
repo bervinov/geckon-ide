@@ -119,16 +119,20 @@ Each step says what to do, then what to look at. Keys are the defaults.
     the result.
 27. Type slowly in a file and pause. **Look:** the grey Tab suggestion, its
     position, Tab to take it.
+28. Ask it to time a command twice and compare, for example `sleep 0.2`
+    against `sleep 0.1`. **Look:** the card that asks ("Time this command?",
+    with no "Always allow"), what it says while it runs, the three lines of
+    numbers after, and whether its answer repeats them rightly.
 
 ## 6. The rest (4 min)
 
-28. Ctrl-` for the terminal; run `ls -la` and `top`, then q. **Look:**
+29. Ctrl-` for the terminal; run `ls -la` and `top`, then q. **Look:**
     colours, the cursor, resizing the panel.
-29. Cmd-Shift-D, F5 on a small Rust program with a breakpoint (F9).
+30. Cmd-Shift-D, F5 on a small Rust program with a breakpoint (F9).
     **Look:** the debug panel, the current line, variables.
-30. Cmd-, for settings; change two settings with the keyboard. **Look:**
+31. Cmd-, for settings; change two settings with the keyboard. **Look:**
     the rows, the descriptions, Esc back.
-31. Quit with an unsaved file, open again. **Look:** what geckon says, the
+32. Quit with an unsaved file, open again. **Look:** what geckon says, the
     text that comes back.
 
 ## What to send back

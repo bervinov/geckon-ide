@@ -22,6 +22,7 @@ pub const FIND_REFERENCES: &str = "find_references";
 pub const DEBUG: &str = "debug";
 pub const SAVE_FILES: &str = "save_files";
 pub const RUN_TESTS: &str = "run_tests";
+pub const MEASURE: &str = "measure";
 
 /// The largest file handed to the model whole. Beyond this one read would
 /// cost tens of thousands of tokens.
@@ -262,8 +263,69 @@ pub fn definitions(has_folder: bool) -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        measure_tool(),
         debug_tool(),
     ]
+}
+
+/// The tool that times a command over several runs and compares it with
+/// an earlier measurement or with another command.
+fn measure_tool() -> Value {
+    json!({
+        "name": MEASURE,
+        "description": "Time a shell command in the project folder: it is run several times, \
+            and you get the median and the range of the time it took, of the processor time \
+            it used and of the peak memory of its largest process. Use this instead of \
+            judging by eye whenever speed or memory is the point: to check that a change \
+            made something faster, or that it did not make it slower. One run with `time` \
+            proves nothing, because runs differ among themselves. To compare before and \
+            after an edit, measure first with save_as, make the change, save it, build if \
+            the program is built, then measure again with compare_to: the answer says for \
+            each number whether the difference is shown, that is, larger than chance \
+            would make it, or not shown. When the old and the new can both be run (the old \
+            program kept under another name, a flag, another script), give the other as \
+            compare_command instead: the two are run in turn, which is the surest \
+            comparison, since both see the machine in the same state. Build with \
+            run_command first and measure the built program, so that building is not part \
+            of the time. One more run is made first and not counted. The user sees the \
+            command and allows it once for all its runs; each run is stopped after two \
+            minutes, and fewer runs are made if all of them would take more than ten.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "The command line to time, as it would be typed in a shell \
+                        in the project root. It must end by itself and succeed."
+                },
+                "runs": {
+                    "type": "integer",
+                    "minimum": 4,
+                    "maximum": 20,
+                    "description": "How many runs to count; 5 if left out. More runs can \
+                        show a smaller difference."
+                },
+                "save_as": {
+                    "type": "string",
+                    "description": "A name to keep this measurement under for the rest of \
+                        the conversation, such as \"before\"."
+                },
+                "compare_to": {
+                    "type": "string",
+                    "description": "The name of a measurement kept earlier with save_as: \
+                        the answer says how this one stands against it."
+                },
+                "compare_command": {
+                    "type": "string",
+                    "description": "Another command to run in turn with this one, such as \
+                        the old version of the program: the answer says how command stands \
+                        against it. Not together with compare_to."
+                }
+            },
+            "required": ["command"],
+            "additionalProperties": false
+        }
+    })
 }
 
 /// The tool that runs the project's program under the debugger.
@@ -543,7 +605,7 @@ mod tests {
         assert_eq!(names(false), [EDIT_FILE]);
         assert_eq!(
             names(true),
-            [EDIT_FILE, CREATE_FILE, READ_FILE, LIST_FILES, SEARCH_FILES, RUN_COMMAND, PROBLEMS, FIND_DEFINITION, FIND_REFERENCES, SAVE_FILES, RUN_TESTS, DEBUG]
+            [EDIT_FILE, CREATE_FILE, READ_FILE, LIST_FILES, SEARCH_FILES, RUN_COMMAND, PROBLEMS, FIND_DEFINITION, FIND_REFERENCES, SAVE_FILES, RUN_TESTS, MEASURE, DEBUG]
         );
     }
 

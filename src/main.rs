@@ -50,6 +50,7 @@ mod syntax;
 mod terminal;
 mod test_runs;
 mod theme;
+mod timing;
 mod tidy;
 mod tools;
 mod watcher;

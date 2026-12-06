@@ -49,6 +49,7 @@ use crate::tools;
 
 mod debugging;
 mod finishing;
+mod measuring;
 
 pub use finishing::Saver;
 
@@ -182,6 +183,14 @@ pass. Do not weaken, skip or delete a test to make it pass unless the user asked
 say so if a test itself looks wrong. The tests can be run a limited number of times in one \
 turn; if they still fail by then, stop and tell the user what fails, what you found and what \
 you tried. Tests that failed before you started are worth telling apart from those you broke.
+
+When speed or memory is the point of a change, or a change may have cost some, measure rather \
+than judge by eye: the measure tool runs a command several times and says what it takes. \
+Measure before the change and keep the result under a name, make the change, save, build, and \
+measure again against that name; or, when the old and the new can both be run, give both to \
+one call, which runs them in turn. Tell the user what it found, in its numbers. When it says \
+a difference is not shown, say that the change made no difference that could be measured; do \
+not call it faster.
 
 When a program does the wrong thing and the code does not show why, the debug tool runs it under \
 the editor's debugger: set breakpoints where the cause may be, start it, and read the values \
@@ -567,6 +576,9 @@ pub struct AiPanel {
     /// The tools the user said may be called without asking, until geckon
     /// is closed.
     mcp_allowed: HashSet<String>,
+    /// What the assistant measured in this conversation and kept under a
+    /// name, to compare a later measurement to.
+    measurements: HashMap<String, crate::timing::Measurement>,
     /// The window's debugger, which the assistant may run the program
     /// under; the breakpoints it set there itself; and a mark in the
     /// program's output up to which it has been told.
@@ -651,6 +663,7 @@ impl AiPanel {
             mcp_starting: Vec::new(),
             mcp_generation: 0,
             mcp_allowed: HashSet::new(),
+            measurements: HashMap::new(),
             debugger: None,
             debug_breakpoints: Vec::new(),
             debug_mark: 0,
@@ -928,6 +941,7 @@ impl AiPanel {
         self.history.clear();
         self.entries.clear();
         self.known.clear();
+        self.measurements.clear();
         self.attachments.clear();
         self.pictures.clear();
         self.checkpoints.clear();
@@ -1718,6 +1732,13 @@ impl AiPanel {
                 }
                 Err(refusal) => Err(refusal),
             },
+            tools::MEASURE => match self.measure(input, cx) {
+                Ok(measuring) => {
+                    cx.notify();
+                    return ToolRun::Later(measuring);
+                }
+                Err(refusal) => Err(refusal),
+            },
             tools::DEBUG => match self.debug(input, cx) {
                 Ok(debugging) => {
                     cx.notify();
@@ -2244,7 +2265,7 @@ impl AiPanel {
     /// The user's word that a tool may be called from now on without asking.
     fn always_allow_tool(&mut self, card: usize, cx: &mut Context<Self>) {
         if let Some(Entry::Command(CommandCard { tool: Some(tool), .. })) = self.entries.get(card) {
-            if !tool.api_name.is_empty() {
+            if !tool.api_name.is_empty() && tool.api_name != tools::MEASURE {
                 self.mcp_allowed.insert(tool.api_name.clone());
             }
         }
@@ -2530,6 +2551,7 @@ impl AiPanel {
         self.history.clear();
         self.entries.clear();
         self.known.clear();
+        self.measurements.clear();
         self.checkpoints.clear();
         self.context_tokens = 0;
         self.spent = (0, 0, 0);
@@ -2721,6 +2743,7 @@ impl AiPanel {
         let (status, output): (SharedString, Option<&str>) = match &card.state {
             CommandState::Asking(_) if card.tool.as_ref().is_some_and(|tool| tool.api_name.is_empty()) => ("Allow this?".into(), None),
             CommandState::Asking(_) if card.tool.as_ref().is_some_and(|tool| tool.api_name == tools::RUN_TESTS) => ("Run the tests?".into(), None),
+            CommandState::Asking(_) if card.tool.as_ref().is_some_and(|tool| tool.api_name == tools::MEASURE) => ("Time this command?".into(), None),
             CommandState::Asking(_) if card.tool.is_some() => ("Call this tool?".into(), None),
             CommandState::Asking(_) => ("Run this command?".into(), None),
             CommandState::Running => ("Running…".into(), None),
@@ -2735,7 +2758,8 @@ impl AiPanel {
                 .child(link(("allow-command", index), "Allow").on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| this.answer_command(index, true, cx),
                 )))
-                .when(card.tool.as_ref().is_some_and(|tool| !tool.api_name.is_empty()), |this| {
+                // A measurement is a command of the model's own writing: each is asked about.
+                .when(card.tool.as_ref().is_some_and(|tool| !tool.api_name.is_empty() && tool.api_name != tools::MEASURE), |this| {
                     this.child(link(("always-allow-tool", index), "Always allow").on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| this.always_allow_tool(index, cx),
                     )))
@@ -4137,7 +4161,7 @@ mod tests {
         let requests = bodies(server);
         assert_eq!(requests.len(), 8);
         // With a folder open the model is told about it and gets every tool.
-        assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 13);
         let blocks = requests[0]["messages"][0]["content"].as_array().unwrap();
         assert_eq!(
             blocks[0]["text"],
@@ -4567,6 +4591,145 @@ mod tests {
                 ("Tests  ›  cargo test --no-fail-fast  ·  run 3", "All 2 tests passed."),
             ]);
         });
+    }
+
+    #[gpui::test]
+    fn the_assistant_measures_before_and_after_its_change(cx: &mut TestAppContext) {
+        use crate::project::testing::TempProject;
+
+        cx.executor().allow_parking();
+        // A program whose time is set by a file, and its old self kept beside
+        // it. The two are far enough apart that a busy machine does not mix
+        // their runs.
+        let folder = TempProject::new(&[("work.sh", "sleep $(cat pause.txt)\n"), ("old.sh", "sleep 0.3\n"), ("pause.txt", "0.3\n")]);
+        let measure = |id: &str, input: Value| tool_call(id, tools::MEASURE, input);
+        let (url, server) = serve(vec![
+            measure("t1", json!({"command": "sh work.sh", "runs": 4, "save_as": "before"})),
+            tool_call("t2", tools::EDIT_FILE, json!({"path": "pause.txt", "old_text": "0.3", "new_text": "0.03"})),
+            // Forgetting to save: what is measured is still the old file, and it is told so.
+            measure("t3", json!({"command": "sh work.sh", "runs": 4, "compare_to": "before"})),
+            tool_call("t4", tools::SAVE_FILES, json!({})),
+            measure("t5", json!({"command": "sh work.sh", "runs": 4, "compare_to": "before"})),
+            measure("t6", json!({"command": "sh work.sh", "compare_to": "nope"})),
+            measure("t7", json!({"command": "sh work.sh", "runs": 4, "compare_command": "sh old.sh"})),
+            measure("t8", json!({"command": "exit 3"})),
+            measure("t9", json!({"command": "sh work.sh", "runs": 3})),
+            measure("t10", json!({"command": "sh work.sh"})),
+            answer("It is five times faster."),
+        ]);
+        let project = cx.new(|_| Project::new());
+        project.update(cx, |project, cx| project.set_root(&folder.root, cx).unwrap());
+        let panel = cx.new(|cx| {
+            let mut panel = AiPanel::new(project.clone(), cx);
+            panel.connect = Box::new(move || Some(test_client(url.clone())));
+            panel
+        });
+        panel.update(cx, |panel, cx| {
+            panel.input.update(cx, |input, cx| input.set_text("Make work.sh faster", cx));
+            panel.submit(cx);
+        });
+        // Lets the turn run until a measurement waits for an answer, or the turn is over.
+        let wait = |cx: &mut TestAppContext| -> Option<usize> {
+            for _ in 0..3000 {
+                cx.run_until_parked();
+                let waiting = panel.read_with(cx, |panel, _| {
+                    let asking = |entry: &Entry| matches!(entry, Entry::Command(card) if matches!(card.state, CommandState::Asking(_)));
+                    (panel.entries.iter().position(asking), panel.pending.is_none())
+                });
+                match waiting {
+                    (Some(card), _) => return Some(card),
+                    (None, true) => return None,
+                    (None, false) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            panic!("the turn neither asked nor finished");
+        };
+
+        // Every measurement asks, even after "always": it is a command of the model's own.
+        let first = wait(cx).expect("the first measurement should ask");
+        panel.update(cx, |panel, cx| panel.always_allow_tool(first, cx));
+        for _ in ["t3", "t5", "t7", "t8"] {
+            let card = wait(cx).expect("each measurement should ask");
+            panel.update(cx, |panel, cx| panel.answer_command(card, true, cx));
+        }
+        let last = wait(cx).expect("the last measurement should ask");
+        panel.update(cx, |panel, cx| panel.answer_command(last, false, cx));
+        assert_eq!(wait(cx), None);
+        panel.read_with(cx, |panel, _| assert!(panel.mcp_allowed.is_empty()));
+
+        let requests = bodies(server);
+        assert_eq!(requests.len(), 11);
+        let (before, is_error) = tool_result(&requests, 1);
+        assert!(!is_error);
+        assert!(before.starts_with("4 runs of: sh work.sh\nOne more run was made first and not counted. The shell's own start, "), "{before}");
+        assert!(before.contains("\ntime       median ") && before.contains("\nprocessor  median ") && before.contains("\nmemory     median "), "{before}");
+        assert!(before.ends_with("Kept as \"before\", to compare a later measurement to with compare_to.\n"), "{before}");
+
+        let (unsaved, is_error) = tool_result(&requests, 3);
+        assert!(!is_error && unsaved.contains("\nAgainst \"before\", 4 runs of: sh work.sh\n"), "{unsaved}");
+        assert!(unsaved.ends_with("These files have changes that are not saved, so what was measured did not see them: pause.txt. Save them with save_files, build again if the program is built, and measure again.\n"), "{unsaved}");
+
+        // Saved, the change shows: no run of the new is as slow as any of the old.
+        let (after, is_error) = tool_result(&requests, 5);
+        let in_time = |told: &str| told.lines().skip_while(|line| !line.starts_with("Against ")).find(|line| line.starts_with("time ")).unwrap_or_default().to_string();
+        assert!(!is_error && in_time(&after).ends_with("% less: shown (by chance 1 time in 35)"), "{after}");
+        assert!(!after.contains("not saved") && !after.contains("Kept as"), "{after}");
+
+        assert_eq!(
+            tool_result(&requests, 6),
+            ("There is no measurement named \"nope\". Those kept are \"before\". Measure with save_as first.".to_string(), true)
+        );
+        let (in_turn, is_error) = tool_result(&requests, 7);
+        assert!(!is_error && in_turn.contains("\nAgainst 4 runs of: sh old.sh\nmade in turn with these"), "{in_turn}");
+        assert!(in_time(&in_turn).ends_with("% less: shown (by chance 1 time in 35)"), "{in_turn}");
+
+        let (failed, is_error) = tool_result(&requests, 8);
+        assert!(is_error && failed.starts_with("`exit 3` failed with exit code 3, so there is nothing to measure."), "{failed}");
+        assert_eq!(
+            tool_result(&requests, 9),
+            ("runs has to be a whole number from 4 to 20: fewer cannot show a difference.".to_string(), true)
+        );
+        let (refusal, is_error) = tool_result(&requests, 10);
+        assert!(is_error && refusal.contains("did not allow"), "{refusal}");
+
+        // The user saw what was run and what each came to.
+        panel.read_with(cx, |panel, _| {
+            let cards: Vec<(&str, &str, String)> = panel
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Command(CommandCard { command, tool: Some(tool), state }) => Some((
+                        command.as_str(),
+                        tool.arguments.as_str(),
+                        match state {
+                            CommandState::Finished { status, .. } => status.clone(),
+                            CommandState::Refused => "refused".to_string(),
+                            _ => "unfinished".to_string(),
+                        },
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let said: Vec<(&str, &str)> = cards.iter().map(|(command, against, _)| (*command, *against)).collect();
+            assert_eq!(said, [
+                ("Measure  ›  sh work.sh  ·  4 runs", ""),
+                ("Measure  ›  sh work.sh  ·  4 runs", "against \"before\""),
+                ("Saved  ›  pause.txt", ""),
+                ("Measure  ›  sh work.sh  ·  4 runs", "against \"before\""),
+                ("Measure  ›  sh work.sh  ·  4 runs", "in turn with  ›  sh old.sh"),
+                ("Measure  ›  exit 3  ·  5 runs", ""),
+                ("Measure  ›  sh work.sh  ·  5 runs", ""),
+            ]);
+            let came_to: Vec<&str> = cards.iter().map(|(_, _, status)| status.as_str()).collect();
+            assert!(came_to[0].ends_with(" ms, the median of 4 runs"), "{came_to:?}");
+            assert!(came_to[3].ends_with("% less time than \"before\""), "{came_to:?}");
+            assert!(came_to[4].ends_with("% less time than the other"), "{came_to:?}");
+            assert_eq!(came_to[5..], ["Not measured", "refused"]);
+            assert_eq!(panel.measurements.keys().collect::<Vec<_>>(), ["before"]);
+        });
+        // What was measured goes with the conversation.
+        panel.update(cx, |panel, cx| panel.new_chat(cx));
+        panel.read_with(cx, |panel, _| assert!(panel.measurements.is_empty()));
     }
 
     #[gpui::test]

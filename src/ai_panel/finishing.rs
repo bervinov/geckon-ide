@@ -107,6 +107,21 @@ impl AiPanel {
         Ok(said)
     }
 
+    /// The files the assistant changed in this turn that are not saved yet,
+    /// by name: what runs from the disk does not see their changes.
+    pub(super) fn unsaved_edits(&self, cx: &App) -> Vec<String> {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.edited_tabs.iter().filter_map(WeakEntity::upgrade).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .iter()
+            .filter(|tab| tab.read(cx).buffer().is_dirty())
+            .map(|tab| file_name(self.project.read(cx), tab.read(cx).buffer()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     /// Carries out a call of `run_tests`: asks, unless the user has said
     /// the tests may always be run, then runs them off the main thread.
     pub(super) fn run_tests(&mut self, input: &Value, cx: &mut Context<Self>) -> Result<Task<Result<String, String>>, String> {
@@ -130,17 +145,7 @@ impl AiPanel {
         }
         let command = test_runs::command(runner, input["filter"].as_str());
         // Edits the tests will not see are worth a word.
-        let unsaved: Vec<String> = self
-            .pending
-            .as_ref()
-            .map(|pending| pending.edited_tabs.iter().filter_map(WeakEntity::upgrade).collect::<Vec<_>>())
-            .unwrap_or_default()
-            .iter()
-            .filter(|tab| tab.read(cx).buffer().is_dirty())
-            .map(|tab| file_name(self.project.read(cx), tab.read(cx).buffer()))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let unsaved = self.unsaved_edits(cx);
 
         let (allow, allowed) = oneshot::channel();
         let state = if self.mcp_allowed.contains(tools::RUN_TESTS) {
