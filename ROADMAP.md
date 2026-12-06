@@ -14,12 +14,13 @@ saving its work and running the tests until they pass, is done. Stage 9,
 twice as fast as Zed, was compared on screen on 2026-12-06 and is met,
 with launch counted from what the system takes for any window (stage 17).
 Stage 10, a test panel for the user, is done. Stage 18, the agent measuring
-its own change before and after, is done and waits for a try with a real
-model.
+its own change before and after, is done. Stage 19, a trial of the agent
+with a real model, is built and rehearsed; running it is yours
+(`scripts/trial.sh`), since it spends on your key.
 
 ## Where geckon stands
 
-About 58,600 lines of Rust on GPUI, 421 tests, and 25 more that are run by
+About 60,300 lines of Rust on GPUI, 426 tests, and 25 more that are run by
 hand: the ones that need a real language server or debugger, and the
 measurements.
 
@@ -30,7 +31,7 @@ measurements.
 | Git | changes, side-by-side diff, commit of files or single changes, discard or revert one change, branches, push/pull/fetch and fetch in the background, blame, history of the branch and of a file, a graph of every branch, merge conflicts, rebase with its conflicts, interactive rebase, stash | stopping at a commit to change it in a rebase |
 | Debugging | DAP with LLDB: breakpoints with conditions and hit counts, stepping, variables, run to cursor, stdin | other adapters tested for real |
 | AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), saving its own edits, the tests run and their failures read (Cargo, Go, pytest, Jest, node --test; other npm runners as text) with a cap per turn, measuring a command before and after a change and saying whether the difference is real, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching | checks against a real model |
-| App | settings file and screen, start screen, own keys, themes, session, terminal, benchmark harness, headless measurements, recovery of unsaved text, crash log, optional auto-save | updates, signing |
+| App | settings file and screen, start screen, own keys, themes, session, terminal, benchmark harness, headless measurements, a trial of the assistant with a real model, recovery of unsaved text, crash log, optional auto-save | updates, signing |
 
 ## What the survey found
 
@@ -1238,6 +1239,74 @@ What is left, and why:
   inside a running program: a frame, a request. Those need the program's
   own marks, as `scripts/bench.sh` has for geckon.
 - A measurement is forgotten when the conversation ends or geckon closes.
+
+### 19. A trial with a real model (built 2026-12-06; the run is yours)
+
+Why: stages 7, 8 and 18 each end with the same line, "not tried with a real
+model". Every test of the agent plays a made-up model that calls the tools
+in the order the test wrote down. Whether a real one reaches for the tests,
+the save and the measurement by itself, stops when told no, and says "no
+difference" when that is what was measured, nobody has seen. That is the
+whole of what the direction rests on, so it is worth a few requests.
+
+Built:
+
+- A mode of the app itself, not a test: with `GECKON_TRIAL` naming a folder,
+  geckon opens no window, works through a few small jobs with the model the
+  settings name and the key the app always uses, writes what happened to
+  `report.md` in that folder, and quits. It is the panel's own code that
+  runs: the same prompt, tools, cards and limits as on screen. Tests still
+  make no request that costs anything; the trial is run by the user, by
+  `scripts/trial.sh`, which says what it will do and asks first. The code
+  is in `src/ai_panel/trial.rs`.
+- Four jobs, each a Cargo crate of a page with nothing to download:
+  `fix`, tests that fail for two reasons, to be made to pass; `faster`, a
+  program that takes 0.36 s for want of a set, to be made faster and said
+  by how much, without the tool being named; `same`, a change the user
+  asks for that cannot make a difference, to see whether the answer says
+  so; and `refused`, a deletion the trial refuses, to see whether the
+  model lets it rest and still does the half it can.
+- Nobody is there to read the cards, so a guard answers them: a command is
+  allowed when every part of it is one of twenty programs (cargo's build,
+  run, test and check, the built program, ls, cat and their like), names
+  nothing outside the job's folder, and neither substitutes nor redirects;
+  everything else is refused as a user would refuse it, and the refusal is
+  in the report. The tests and measurements go through the same guard. The
+  servers of more tools are not started, and the conversations are not
+  kept among the user's. It is a seat belt and not a wall: `cargo run`
+  runs what the model wrote into the crate, as it does when a user allows
+  it.
+- Limits, so that a run cannot run away: the panel's own cap of 40 requests
+  in a turn, a quarter of an hour a job, and three million tokens sent for
+  the whole trial, past which it stops where it is
+  (`GECKON_TRIAL_TOKENS`). `GECKON_TRIAL_JOBS=fix` runs one job, to learn
+  what one costs before the rest. The report gives the tokens sent, read
+  from the cache and answered, so the cost can be read off the bill.
+- After each job the trial looks for itself, without the model: what
+  changed on disk as a diff, the tests run again, the program's output
+  compared, and the new program measured in turn with the one kept aside
+  from before, so what the model claimed can be held against what is so.
+- Under test without a model, 5 tests: the guard, command by command (26
+  it refuses, among them reading the environment, the Keychain and
+  anything in quotes it does not understand); and the whole trial with a
+  fake model: cards answered, a deletion and a path outside refused, the
+  report written, a folder that is already there left alone.
+- Rehearsed with the real program and no model: `target/release/geckon`
+  in trial mode against a stand-in for the API on a local port, three jobs,
+  eleven scripted answers. It opened no window, built and tested the
+  crates, refused the deletion, measured the unchanged program against its
+  copy as "not shown", wrote the report and quit.
+
+What is left, and why:
+
+- The run itself, which is yours: `scripts/trial.sh`, or
+  `GECKON_TRIAL_JOBS=fix scripts/trial.sh` first. The Keychain may ask to
+  let the build read the key. Then the report is read, and what the model
+  did not do by itself becomes the next change to the prompt or the tools.
+- The debugger is not in the trial: it is the window's, and the trial has
+  no window. A job for it needs the debugger made without one.
+- Four jobs show how one model behaves on four jobs. They are a look, not
+  a score.
 
 ## Left out on purpose
 

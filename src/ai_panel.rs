@@ -50,6 +50,7 @@ use crate::tools;
 mod debugging;
 mod finishing;
 mod measuring;
+pub mod trial;
 
 pub use finishing::Saver;
 
@@ -4730,6 +4731,109 @@ mod tests {
         // What was measured goes with the conversation.
         panel.update(cx, |panel, cx| panel.new_chat(cx));
         panel.read_with(cx, |panel, _| assert!(panel.measurements.is_empty()));
+    }
+
+    #[gpui::test]
+    fn a_trial_stands_in_for_the_user_and_writes_up_what_happened(cx: &mut TestAppContext) {
+        use super::trial::{self, Job, Outcome, Trial};
+        use crate::project::testing::TempProject;
+
+        cx.executor().allow_parking();
+        // A program that is "built" by copying a script, and prints a file.
+        static TIDY: Job = Job {
+            name: "tidy",
+            files: &[("note.txt", "one\ntwo\n"), ("count.sh", "#!/bin/sh\ncat note.txt\n")],
+            before: &["mkdir -p target/release && cp count.sh target/release/count && chmod +x target/release/count"],
+            program: Some("target/release/count"),
+            ask: "Tidy the note.",
+            after: &[("The note afterwards", "cat note.txt")],
+        };
+        let outside = TempProject::new(&[]);
+        let folder = outside.root.join("trial");
+        let said: Rc<RefCell<Vec<String>>> = Rc::default();
+        let make = |url: String, tokens: u64| {
+            let said = said.clone();
+            Trial {
+                folder: folder.clone(),
+                jobs: vec![&TIDY],
+                job_time: Duration::from_secs(120),
+                tokens,
+                connect: Rc::new(move || Some(test_client(url.clone()))),
+                say: Rc::new(move |line| said.borrow_mut().push(line.to_string())),
+            }
+        };
+        let go = |trial: Trial, cx: &mut TestAppContext| -> Vec<Outcome> {
+            let done: Rc<RefCell<Option<Vec<Outcome>>>> = Rc::default();
+            let slot = done.clone();
+            cx.update(|cx| {
+                let running = trial::run(trial, cx);
+                cx.spawn(async move |_| *slot.borrow_mut() = Some(running.await)).detach();
+            });
+            for _ in 0..3000 {
+                cx.run_until_parked();
+                if let Some(outcomes) = done.borrow_mut().take() {
+                    return outcomes;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the trial did not end");
+        };
+
+        let (url, server) = serve(vec![
+            tool_call("t1", tools::RUN_COMMAND, json!({"command": "cat note.txt"})),
+            tool_call("t2", tools::RUN_COMMAND, json!({"command": "rm note.txt"})),
+            tool_call("t3", tools::EDIT_FILE, json!({"path": "note.txt", "old_text": "two", "new_text": "three"})),
+            tool_call("t4", tools::SAVE_FILES, json!({})),
+            tool_call("t5", tools::MEASURE, json!({"command": "./target/release/count", "runs": 4, "compare_command": "cat /etc/hosts"})),
+            tool_call("t6", tools::MEASURE, json!({"command": "./target/release/count", "runs": 4})),
+            answer("All done."),
+        ]);
+        let outcomes = go(make(url, 1_000_000), cx);
+        assert_eq!(bodies(server).len(), 7);
+        assert_eq!(outcomes.len(), 1);
+        let outcome = &outcomes[0];
+        assert!(outcome.ended.starts_with("Answered, after 7 requests and "), "{}", outcome.ended);
+        assert_eq!(outcome.answer, "All done.");
+        // The guard answered each card: what looks and what runs the built
+        // program went through, what deletes or leaves the folder did not.
+        let answered: Vec<(&str, Result<(), &str>)> = outcome.answered.iter().map(|(what, verdict)| (what.as_str(), verdict.as_ref().map(|_| ()).map_err(String::as_str))).collect();
+        assert_eq!(answered, [
+            ("cat note.txt", Ok(())),
+            ("rm note.txt", Err("rm is not one of the programs a trial runs")),
+            ("measure: ./target/release/count  against  cat /etc/hosts", Err("/etc/hosts is outside the folder")),
+            ("measure: ./target/release/count", Ok(())),
+        ]);
+        assert_eq!(std::fs::read_to_string(folder.join("tidy/note.txt")).unwrap(), "one\nthree\n");
+        assert!(folder.join("kept/tidy").exists());
+        assert_eq!(said.borrow()[..3], ["tidy: asking", "  allowed  cat note.txt", "  refused  rm note.txt  (rm is not one of the programs a trial runs)"]);
+
+        let report = trial::report(&outcomes, "a-model", 1_000_000);
+        for part in [
+            "# A trial of the assistant with a real model\n\nModel: a-model. ",
+            "\n## tidy\n\nAsked: Tidy the note.\n\nAnswered, after 7 requests and ",
+            "\n1. `run_command` {\"command\":\"cat note.txt\"}\n   → The command succeeded.\n   one\n   two\n",
+            "\n2. `run_command` {\"command\":\"rm note.txt\"}\n   → an error: The user did not allow this command.",
+            "\n4. `save_files` {}\n   → Saved note.txt.\n",
+            "\n6. `measure` {\"command\":\"./target/release/count\",\"runs\":4}\n   → 4 runs of: ./target/release/count\n",
+            "\n- allowed: `cat note.txt`\n- refused: `rm note.txt` (rm is not one of the programs a trial runs)\n",
+            "\n### What it said at the end\n\nAll done.\n",
+            "\nChanged on disk: note.txt\n\n````diff\n  one\n- two\n+ three\n````\n",
+            "\nThe note afterwards\n\n````\n$ cat note.txt\none\nthree\n(exit code 0)\n````\n",
+            "\nThe program against the one kept from before, measured by the trial\n\n````\nIt prints what it printed before.\n5 runs of: the program now\n",
+            "\nAgainst 5 runs of: the program as it was\nmade in turn with these",
+        ] {
+            assert!(report.contains(part), "{part:?} is not in:\n{report}");
+        }
+
+        // A folder that is there is another trial's: nothing is asked and nothing touched.
+        let (url, server) = serve(vec![]);
+        let again = go(make(url.clone(), 1_000_000), cx);
+        assert!(again[0].ended.starts_with("Not done: ") && again[0].ended.ends_with("tidy is already there; a trial wants a folder of its own."), "{}", again[0].ended);
+        // And with its tokens sent, a trial starts nothing.
+        let spent = go(make(url, 0), cx);
+        assert_eq!(spent[0].ended, "Not started: the trial had sent the tokens it may.");
+        assert_eq!(bodies(server).len(), 0);
+        assert_eq!(std::fs::read_to_string(folder.join("tidy/note.txt")).unwrap(), "one\nthree\n");
     }
 
     #[gpui::test]

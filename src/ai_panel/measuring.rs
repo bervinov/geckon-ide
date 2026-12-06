@@ -18,6 +18,22 @@ use crate::command;
 use crate::timing::{self, Against, FEWEST_RUNS, MOST_RUNS, Measurement, USUAL_RUNS};
 use crate::tools;
 
+/// How the card of a measurement begins, before its command.
+const CARD_BEGINS: &str = "Measure  ›  ";
+/// What stands on the card between the command and how often it is run.
+const CARD_RUNS: &str = "  ·  ";
+/// How the card names the command the measured one is run in turn with.
+const CARD_IN_TURN: &str = "in turn with  ›  ";
+
+/// The commands the card of a measurement asks leave to run: the one
+/// measured, and the one it is run in turn with, if there is one.
+pub(super) fn commands_of(card: &CommandCard) -> Vec<String> {
+    let measured = card.command.strip_prefix(CARD_BEGINS).unwrap_or(&card.command);
+    let measured = measured.rsplit_once(CARD_RUNS).map_or(measured, |(command, _)| command);
+    let other = card.tool.as_ref().and_then(|tool| tool.arguments.strip_prefix(CARD_IN_TURN));
+    std::iter::once(measured).chain(other).map(str::to_string).collect()
+}
+
 /// How long one measurement may take with all its runs. Fewer runs are
 /// made to keep under it.
 const MEASURE_BUDGET: Duration = Duration::from_secs(10 * 60);
@@ -64,11 +80,11 @@ impl AiPanel {
         let (allow, allowed) = oneshot::channel();
         let against = match (&compare_to, &other) {
             (Some(name), _) => format!("against \"{name}\""),
-            (_, Some(other)) => format!("in turn with  ›  {other}"),
+            (_, Some(other)) => format!("{CARD_IN_TURN}{other}"),
             _ => String::new(),
         };
         self.entries.push(Entry::Command(CommandCard {
-            command: format!("Measure  ›  {command}  ·  {runs} runs"),
+            command: format!("{CARD_BEGINS}{command}{CARD_RUNS}{runs} runs"),
             tool: Some(ToolCallCard { api_name: tools::MEASURE.to_string(), arguments: against }),
             state: CommandState::Asking(Some(allow)),
         }));

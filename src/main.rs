@@ -117,6 +117,13 @@ fn main() {
             startup_log::mark("keys read");
         }
 
+        // A trial of the assistant has no window: it works through its
+        // jobs, writes its report and quits.
+        if let Some(folder) = ai_panel::trial::asked() {
+            ai_panel::trial::start(folder, cx);
+            return;
+        }
+
         let window_size = bench::window_size().unwrap_or(size(px(1100.), px(720.)));
         let bounds = Bounds::centered(None, window_size, cx);
         startup_log::mark("window opening");
