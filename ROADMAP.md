@@ -23,7 +23,7 @@ yours too.
 
 ## Where geckon stands
 
-About 62,300 lines of Rust on GPUI, 451 tests, and 25 more that are run by
+About 62,500 lines of Rust on GPUI, 452 tests, and 25 more that are run by
 hand: the ones that need a real language server or debugger, and the
 measurements.
 
@@ -1630,6 +1630,48 @@ What is left, and why:
   are on top and take the click.
 - The user's settings were not changed by keys that went to the unseen
   screen: there is no settings file in their folder yet.
+
+### 25. Menus that were grey (done 2026-12-07)
+
+Why: after File ▸ Open… the user asked for "all these buttons" of the
+menu bar to work. A command in a menu is alive only if something on the
+way from what has the keyboard up to the window answers to it. So what
+the menus do depends on where the keyboard is, and it was in two places
+where it should never rest.
+
+Found, by asking of each of the 99 commands in each place whether it is
+alive:
+
+- With the keyboard nowhere, every command was dead and every menu grey.
+  That is how it is left when what had it goes away.
+- With the keyboard on the window itself, the 23 commands of the text
+  were dead: Undo, Redo, Cut, Copy, Paste, the selections, the folds,
+  Format, Comment, the moves of a line, Go to Definition, the next and
+  the previous problem. A click on anything that takes no keyboard put
+  it there: the status bar, the empty end of the bar of tabs, the space
+  under the file list, the assistant's messages. One such click, and
+  Edit was grey with a file open in plain view; Cmd-Z did nothing either.
+
+Done:
+
+- From either place the keyboard now goes to what is in front: the
+  settings, a comparison, the plan of a rebase or the graph if one lies
+  over the text, or else the text. It is handed over once the frame that
+  told of the change is over; handed over within it, the second such
+  click went unnoticed, which the test caught.
+- Under test: every command of the menu bar, in eighteen places the
+  keyboard gets to. The window's own 76 are alive in all of them. The
+  text's 23 are alive wherever there is text to do them to, and grey in
+  the settings, in the terminal and with no file open, where there is
+  none; that is how a menu should be.
+
+What is left, and why:
+
+- A command that is alive and does nothing useful is not found this way;
+  the test asks whether the menu would show it grey, not what it does.
+  Each has its own test from the stage that made it.
+- The system's Open panel and the menu bar itself are the system's and
+  are not driven by the tests.
 
 ## Left out on purpose
 

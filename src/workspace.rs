@@ -697,6 +697,26 @@ impl Workspace {
             log_redraws_of(&language_servers, "by.language-servers", cx);
             log_redraws_of(&ai_panel, "by.ai-panel", cx);
         }
+        // The commands of the menu bar and the keys reach the window
+        // through whatever has the keyboard. With the keyboard nowhere (what
+        // had it is gone) every one of them was dead and the menus grey. With
+        // it on the window itself (a click on the status bar, under the file
+        // list, on the assistant's messages) the commands of the text were:
+        // Undo, Copy, Paste and twenty more, with a file open in plain view.
+        // So the keyboard is left in neither place: it goes to what is in
+        // front, which is the text unless a screen lies over it. Both are
+        // heard of at the end of a frame, where a change of the keyboard's
+        // place asks for no frame of its own, and the next such click would
+        // look like no change at all; so it is done once the frame is over.
+        cx.on_focus_lost(window, |_, window, cx| {
+            cx.defer_in(window, |this, window, cx| this.focus_what_is_in_front(window, cx));
+        })
+        .detach();
+        let own = cx.focus_handle();
+        cx.on_focus(&own, window, |_, window, cx| {
+            cx.defer_in(window, |this, window, cx| this.focus_what_is_in_front(window, cx));
+        })
+        .detach();
         cx.subscribe_in(&ai_panel, window, |this, _, event, window, cx| match event {
             AiPanelEvent::PickFile => {
                 let files = this.project.read(cx).files();
@@ -751,7 +771,7 @@ impl Workspace {
             }
         });
         let workspace = Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: own,
             project,
             file_tree,
             search_panel,
@@ -2061,6 +2081,19 @@ impl Workspace {
         match self.project.read(cx).active_editor() {
             Some(editor) => window.focus(&editor.focus_handle(cx)),
             None => window.focus(&self.focus_handle),
+        }
+    }
+
+    /// Gives the keyboard to what the user is looking at: the settings, a
+    /// comparison, a rebase plan or the graph if one lies over the text,
+    /// or else the text.
+    fn focus_what_is_in_front(&self, window: &mut Window, cx: &App) {
+        match (&self.settings_view, &self.diff, &self.rebase_plan, &self.graph_view) {
+            (Some(settings), ..) => window.focus(&settings.focus_handle(cx)),
+            (None, Some(diff), ..) => window.focus(&diff.focus_handle(cx)),
+            (None, None, Some(plan), _) => window.focus(&plan.focus_handle(cx)),
+            (None, None, None, Some(graph)) => window.focus(&graph.focus_handle(cx)),
+            (None, None, None, None) => self.focus_tab(window, cx),
         }
     }
 
@@ -5472,6 +5505,96 @@ mod tests {
         drop(vec![outside.root.clone()], over_files, &mut cx);
         let root = window.update(&mut cx, |workspace, _, cx| workspace.project.read(cx).root().map(Path::to_path_buf)).unwrap();
         assert_eq!(root, Some(outside.root.clone()));
+    }
+
+    /// Every command of the menu bar, by the menu it is in and its name.
+    fn menu_commands() -> Vec<(String, Box<dyn gpui::Action>)> {
+        let mut commands = Vec::new();
+        for menu in crate::menus() {
+            for item in menu.items {
+                if let gpui::MenuItem::Action { name, action, .. } = item {
+                    commands.push((format!("{} ▸ {}", menu.name, name), action));
+                }
+            }
+        }
+        commands
+    }
+
+    #[gpui::test]
+    fn the_menu_commands_are_alive_wherever_the_keyboard_is(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.rs", "fn a() {}\n"), ("b.rs", "fn b() {}\n")]);
+        let window = open(&folder.root, cx);
+        window.update(cx, |workspace, window, cx| workspace.open_path(&folder.path("a.rs"), window, cx)).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        // The window in front, as the one whose menu bar is on screen is.
+        cx.update(|window, _| window.activate_window());
+        // The commands the menu bar would show grey: those nothing that has
+        // the keyboard, nor the window, answers to.
+        let dead = |cx: &mut VisualTestContext| -> Vec<(String, String)> {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let commands = menu_commands().into_iter().filter(|(_, action)| !window.is_action_available(action.as_ref(), cx));
+                commands.map(|(name, action)| (name, action.name().to_string())).collect()
+            })
+        };
+        // The window's own commands answer wherever the keyboard is. Those
+        // of the text (undo, copy, fold) answer where there is text to do
+        // them to, and are rightly grey elsewhere.
+        let check = |place: &str, text_has_the_keys: bool, cx: &mut VisualTestContext| {
+            let dead = dead(cx);
+            let of_the_window: Vec<&str> = dead.iter().filter(|(_, action)| !action.starts_with("editor::")).map(|(name, _)| name.as_str()).collect();
+            assert!(of_the_window.is_empty(), "{place}: dead are {of_the_window:?}");
+            if text_has_the_keys {
+                assert!(dead.is_empty(), "{place}: dead are {dead:?}");
+            }
+        };
+        let none = gpui::Modifiers::default();
+        let size = cx.update(|window, _| window.viewport_size());
+        let tabs = window.update(&mut cx, |workspace, window, cx| workspace.tabs_span(window, cx)).unwrap();
+
+        check("in the text", true, &mut cx);
+        // Clicks on what takes no keyboard leave it in the text.
+        cx.simulate_click(point(size.width * 0.5, size.height - px(8.)), none);
+        check("after a click on the status bar", true, &mut cx);
+        cx.simulate_click(point(tabs.0 + tabs.1 - px(20.), px(14.)), none);
+        check("after a click on the bar of tabs", true, &mut cx);
+        cx.simulate_click(point(px(60.), size.height - px(60.)), none);
+        check("after a click under the file list", true, &mut cx);
+        cx.simulate_click(point(tabs.0 + tabs.1 * 0.5, size.height * 0.5), none);
+        check("after a click in the text", true, &mut cx);
+        // The assistant's panel: its prompt is text; its messages are not.
+        cx.simulate_keystrokes("cmd-l");
+        check("in the assistant's prompt", true, &mut cx);
+        let panel = cx.debug_bounds("ai-panel").unwrap();
+        cx.simulate_click(point(panel.center().x, panel.top() + px(120.)), none);
+        check("after a click on the assistant's messages", true, &mut cx);
+        cx.simulate_keystrokes("cmd-l");
+        // Screens and bars that come and go.
+        cx.simulate_keystrokes("cmd-,");
+        check("in the settings", false, &mut cx);
+        cx.simulate_keystrokes("escape");
+        check("after the settings", true, &mut cx);
+        cx.simulate_keystrokes("cmd-p");
+        check("in the list of files to go to", true, &mut cx);
+        cx.simulate_keystrokes("escape");
+        check("after the list of files to go to", true, &mut cx);
+        cx.simulate_keystrokes("cmd-shift-p");
+        cx.simulate_keystrokes("escape");
+        check("after the command palette", true, &mut cx);
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_keystrokes("escape");
+        check("after the find bar", true, &mut cx);
+        cx.dispatch_action(ToggleTerminal);
+        check("in the terminal", false, &mut cx);
+        cx.dispatch_action(ToggleTerminal);
+        check("after the terminal", true, &mut cx);
+        // With the keyboard taken from everything, it comes back by itself.
+        cx.update(|window, _| window.blur());
+        check("after the keyboard was left nowhere", true, &mut cx);
+        cx.dispatch_action(CloseTab);
+        check("with no file open", false, &mut cx);
+        cx.update(|window, _| window.blur());
+        check("with no file open and the keyboard left nowhere", false, &mut cx);
     }
 
     #[gpui::test]
