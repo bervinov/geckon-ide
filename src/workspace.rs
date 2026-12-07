@@ -5449,6 +5449,65 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_model_is_picked_by_a_click_on_its_name_in_the_chat(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.rs", "")]);
+        let window = open(&folder.root, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let picked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let taken = picked.clone();
+        window
+            .update(&mut cx, |workspace, _, cx| {
+                workspace.ai_panel.update(cx, |panel, _| {
+                    panel.connect_with(|| None);
+                    panel.set_model_with(move |model, _| {
+                        taken.borrow_mut().push(model.to_string());
+                        Ok(())
+                    });
+                })
+            })
+            .unwrap();
+        let none = gpui::Modifiers::default();
+        // Asked of the panel: the window keeps the place of what it drew
+        // last, also once it draws it no more.
+        let listed = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            window.update(cx, |workspace, _, cx| workspace.ai_panel.read(cx).is_choosing_model()).unwrap()
+        };
+
+        cx.simulate_keystrokes("cmd-l");
+        cx.run_until_parked();
+        // The list is not there until the name is clicked.
+        assert!(cx.debug_bounds("ai-models").is_none() && !listed(&mut cx));
+        let name = cx.debug_bounds("ai-model-name").expect("the model's name is in the panel's heading");
+        cx.simulate_click(name.center(), none);
+        cx.run_until_parked();
+        // Every known model is offered, inside the panel.
+        let panel = cx.debug_bounds("ai-panel").unwrap();
+        for model in crate::ai::KNOWN_MODELS {
+            // The selector of a row is made of the model's name.
+            let selector: &'static str = Box::leak(format!("ai-model-{model}").into_boxed_str());
+            let row = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{model} is not offered"));
+            assert!(panel.contains(&row.center()), "{model} is drawn outside the panel");
+        }
+        // A click on one picks it and puts the list away; with no key for
+        // it, the key is asked for at once.
+        let row = cx.debug_bounds("ai-model-deepseek-v4-pro").unwrap();
+        cx.simulate_click(row.center(), none);
+        cx.run_until_parked();
+        assert_eq!(picked.borrow()[..], ["deepseek-v4-pro"]);
+        assert!(!listed(&mut cx));
+        let notice = window.update(&mut cx, |workspace, _, cx| workspace.ai_panel.read(cx).last_notice()).unwrap();
+        assert_eq!(notice.as_deref(), Some("The model is now deepseek-v4-pro, DeepSeek's."));
+        // A second click on the name shuts the list without picking.
+        let name = cx.debug_bounds("ai-model-name").unwrap();
+        cx.simulate_click(name.center(), none);
+        assert!(listed(&mut cx));
+        cx.simulate_click(name.center(), none);
+        assert!(!listed(&mut cx));
+        assert_eq!(picked.borrow().len(), 1);
+    }
+
+    #[gpui::test]
     fn a_file_is_named_in_the_chat_by_typing_part_of_its_name(cx: &mut TestAppContext) {
         let folder = TempProject::new(&[("src/main.rs", ""), ("src/lib.rs", ""), ("README.md", "")]);
         let window = open(&folder.root, cx);

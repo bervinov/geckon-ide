@@ -23,7 +23,7 @@ yours too.
 
 ## Where geckon stands
 
-About 62,000 lines of Rust on GPUI, 447 tests, and 25 more that are run by
+About 62,100 lines of Rust on GPUI, 449 tests, and 25 more that are run by
 hand: the ones that need a real language server or debugger, and the
 measurements.
 
@@ -1542,6 +1542,33 @@ next run of the `refused` job, which is the user's:
 
 What is left of the trial: OpenAI's and Claude's models, for which the
 user has no key at hand, and the debugger, which the trial has no job for.
+
+### 23. The model picked where one looks for it (done 2026-12-07)
+
+Why: the user, with the panel open and its heading saying
+`claude-opus-5-5`, could not find where to change the model. It was in
+the settings screen only, a row to click through ten names. The name in
+the panel's heading is where one looks, and it was not a thing to click.
+
+Done:
+
+- The model's name in the heading of the assistant's panel opens a list
+  under it: the known models under their providers' names, the one in
+  force marked. A click on one writes it to the settings file as the
+  settings screen would, says whose model it now is, and brings up the
+  field for that provider's key if there is none. A click on the name
+  again puts the list away.
+- Under test in a drawn window: the click on the name, every model drawn
+  inside the panel, the click on a row; and in the panel alone: the key
+  asked for, and a model the settings refuse.
+
+What is left, and why:
+
+- Not seen on screen by me: I have no leave to look at the app's window.
+  The test draws it and clicks where it was drawn, which says it is
+  there and takes the click, not how it looks.
+- A name set by `ai_provider` in the settings file still decides whose
+  key is asked for; picking a model here does not change that setting.
 
 ## Left out on purpose
 

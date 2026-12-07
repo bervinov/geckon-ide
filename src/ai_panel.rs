@@ -236,6 +236,9 @@ pub(crate) const AFTER_REFUSAL: &str = "Do not try to get the same thing done an
     whatever else the user asked for that does not depend on it, and tell them what you wanted to do \
     and why, so that they can decide.";
 
+/// Makes the model named the one in force, or says why it cannot be.
+type SetModel = Box<dyn Fn(&str, &mut App) -> Result<(), String>>;
+
 /// Appended to every notice about a turn that failed.
 const NOT_RECORDED: &str = "This exchange is not part of the conversation.";
 
@@ -552,6 +555,10 @@ pub struct AiPanel {
     /// Where the API key goes; tests keep it out of the real Keychain.
     store_key: Box<dyn Fn(&str) -> Result<(), String>>,
     remove_key: Box<dyn Fn() -> Result<(), String>>,
+    /// Whether the list of models to pick from is on screen.
+    choosing_model: bool,
+    /// Makes a model the one in the settings; tests keep it out of them.
+    set_model: SetModel,
     scroll: ScrollHandle,
     code_colors: RefCell<CodeColors>,
     /// Files to send along with the next message, besides the one on screen.
@@ -664,6 +671,8 @@ impl AiPanel {
             // The key asked for is that of the provider whose model is in force.
             store_key: Box::new(|key| crate::keychain::store_api_key(ai::provider(), key)),
             remove_key: Box::new(|| crate::keychain::remove_api_key(ai::provider())),
+            choosing_model: false,
+            set_model: Box::new(|model, cx| crate::settings_view::change("ai_model", json!(model), cx)),
             scroll: ScrollHandle::new(),
             code_colors: RefCell::default(),
             attachments: Vec::new(),
@@ -708,6 +717,19 @@ impl AiPanel {
     #[cfg(test)]
     pub fn connect_with(&mut self, connect: impl Fn() -> Option<Client> + 'static) {
         self.connect = Box::new(connect);
+    }
+
+    /// Has a model picked in the panel go to `set` and not to the settings,
+    /// which are the whole program's.
+    /// Whether the list of models is on screen.
+    #[cfg(test)]
+    pub fn is_choosing_model(&self) -> bool {
+        self.choosing_model
+    }
+
+    #[cfg(test)]
+    pub fn set_model_with(&mut self, set: impl Fn(&str, &mut App) -> Result<(), String> + 'static) {
+        self.set_model = Box::new(set);
     }
 
     /// Reads the file of MCP servers and starts those in it, in place of
@@ -1217,6 +1239,26 @@ impl AiPanel {
             requests: 1,
         });
         self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// Makes `model` the one conversations are held with, here and in the
+    /// settings, and asks for its provider's key if there is none: picked
+    /// from the list under the panel's heading, which is where one looks
+    /// for it.
+    fn choose_model(&mut self, model: &str, cx: &mut Context<Self>) {
+        self.choosing_model = false;
+        match (self.set_model)(model, cx) {
+            Ok(()) => {
+                let provider = ai::Provider::of_model(model);
+                self.notice(&format!("The model is now {model}, {}'s.", provider.name()), false);
+                // The key field, if it is up or now needed, is that provider's.
+                if self.asking_for_key || (self.connect)().is_none() {
+                    self.show_key_field(true, cx);
+                }
+            }
+            Err(why) => self.notice(&format!("The model was not changed: {why}"), true),
+        }
         cx.notify();
     }
 
@@ -3371,7 +3413,20 @@ impl Render for AiPanel {
                             .flex()
                             .gap_2()
                             .overflow_hidden()
-                            .child(format!("AI  ·  {}", ai::model()))
+                            .child("AI  ·")
+                            .child(
+                                div()
+                                    .id("ai-model")
+                                    .debug_selector(|| "ai-model-name".into())
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(rgb(ACCENT)))
+                                    .when(self.choosing_model, |this| this.text_color(rgb(ACCENT)))
+                                    .child(format!("{} ▾", ai::model()))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.choosing_model = !this.choosing_model;
+                                        cx.notify();
+                                    })),
+                            )
                             .children(tokens.map(|tokens| div().debug_selector(|| "ai-tokens".into()).child(tokens))),
                     )
                     .child(
@@ -3388,6 +3443,45 @@ impl Render for AiPanel {
                             )),
                     ),
             )
+            .when(self.choosing_model, |this| {
+                let current = ai::model();
+                let mut rows: Vec<gpui::AnyElement> = Vec::new();
+                let mut whose = None;
+                for (index, name) in ai::KNOWN_MODELS.into_iter().enumerate() {
+                    let provider = ai::Provider::of_model(name);
+                    if whose != Some(provider) {
+                        whose = Some(provider);
+                        rows.push(div().px_3().pt_1().text_size(px(11.)).text_color(rgb(DIM)).child(provider.name()).into_any_element());
+                    }
+                    let chosen = name == current;
+                    rows.push(
+                        div()
+                            .id(("ai-model-row", index))
+                            .debug_selector(move || format!("ai-model-{name}"))
+                            .px_3()
+                            .py(px(3.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(Role::Hover)))
+                            .text_color(rgb(if chosen { ACCENT } else { TEXT }))
+                            .child(if chosen { format!("{name}  ✓") } else { name.to_string() })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_model(name, cx)))
+                            .into_any_element(),
+                    );
+                }
+                this.child(
+                    div()
+                        .debug_selector(|| "ai-models".into())
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .text_size(px(12.))
+                        .children(rows)
+                        .child(div().px_3().pt_2().text_size(px(11.)).text_color(rgb(DIM)).child("Any other model: ai_model in the settings file (Cmd-,).")),
+                )
+            })
             .child(
                 div()
                     .id("ai-messages")
@@ -4508,6 +4602,35 @@ mod tests {
         panel.read_with(cx, |panel, _| {
             assert!(matches!(panel.entries.last(), Some(Entry::Assistant(text)) if text == "Hello."));
         });
+    }
+
+    #[gpui::test]
+    fn a_model_is_picked_in_the_panel_and_its_key_asked_for(cx: &mut TestAppContext) {
+        let project = cx.new(|_| Project::new());
+        let picked = Rc::new(RefCell::new(Vec::new()));
+        let panel = cx.new(|cx| {
+            let mut panel = AiPanel::new(project.clone(), cx);
+            // No key for anyone, and the settings left alone.
+            panel.connect = Box::new(|| None);
+            let picked = picked.clone();
+            panel.set_model = Box::new(move |model, _| match model {
+                "no-such" => Err("it is not a model".to_string()),
+                model => {
+                    picked.borrow_mut().push(model.to_string());
+                    Ok(())
+                }
+            });
+            panel
+        });
+        panel.update(cx, |panel, cx| {
+            panel.choosing_model = true;
+            panel.choose_model("deepseek-v4-pro", cx);
+            // The list is gone, and the key that is now missing is asked for.
+            assert!(!panel.choosing_model && panel.asking_for_key);
+            panel.choose_model("no-such", cx);
+        });
+        assert_eq!(picked.borrow()[..], ["deepseek-v4-pro"]);
+        assert_eq!(notices(&panel, cx), ["The model is now deepseek-v4-pro, DeepSeek's.", "The model was not changed: it is not a model"]);
     }
 
     #[gpui::test]
