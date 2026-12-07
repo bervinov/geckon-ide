@@ -28,10 +28,11 @@ cargo run --release
 ## The assistant's model
 
 The assistant talks to Anthropic's, OpenAI's or DeepSeek's models with a
-key of your own. Pick the model by a click on its name at the top of the
-assistant's panel (Cmd-L), or in the settings (Cmd-,), or name any other
-in the settings file as `ai_model`; its name says whose it is, and
-`ai_provider` says so for a name that does not. The panel asks for that
+key of your own. Pick the model by a click on its name under the
+assistant's prompt (Cmd-L), where a list comes up to search by typing; a
+name that is not on it can be typed in whole. It can be set in the
+settings (Cmd-,) too, or in the settings file as `ai_model`; its name
+says whose it is, and `ai_provider` says so for a name that does not. The panel asks for that
 provider's key the first time and keeps it in the macOS Keychain;
 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `DEEPSEEK_API_KEY` in the
 environment works too.

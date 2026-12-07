@@ -25,7 +25,7 @@ use futures::StreamExt;
 use futures::channel::oneshot;
 use gpui::{
     App, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, Focusable, FontWeight,
-    HighlightStyle, ScrollHandle, SharedString, StyledText, Task, WeakEntity, Window, div,
+    HighlightStyle, MouseButton, ScrollHandle, SharedString, StyledText, Task, WeakEntity, Window, div,
     prelude::*, px, };
 use crate::theme::{Role, rgb, rgba};
 use serde_json::{Value, json};
@@ -55,6 +55,13 @@ pub mod trial;
 pub use finishing::Saver;
 
 const PANEL: Role = Role::Panel;
+/// The row under the prompt that names the model in use.
+const MODEL_ROW_HEIGHT: f32 = 22.;
+/// The list of models stands this far over the panel's bottom edge, which
+/// is just over that row, and is no wider and its rows no taller than this.
+const MODELS_ABOVE_BOTTOM: f32 = 12. + MODEL_ROW_HEIGHT + 6.;
+const MODELS_WIDTH: f32 = 300.;
+const MODELS_HEIGHT: f32 = 420.;
 const BORDER: Role = Role::Border;
 const TEXT: Role = Role::Text;
 const DIM: Role = Role::Dim;
@@ -235,6 +242,14 @@ fn no_credentials() -> String {
 pub(crate) const AFTER_REFUSAL: &str = "Do not try to get the same thing done another way. Go on with \
     whatever else the user asked for that does not depend on it, and tell them what you wanted to do \
     and why, so that they can decide.";
+
+/// A row of the list of models: the name of a maker over its models, or
+/// a model, with its place among the models and whether it is a name the
+/// user typed and not one of the known.
+enum ModelRow {
+    Heading(String),
+    Model { name: String, at: usize, typed: bool },
+}
 
 /// Makes the model named the one in force, or says why it cannot be.
 type SetModel = Box<dyn Fn(&str, &mut App) -> Result<(), String>>;
@@ -557,6 +572,12 @@ pub struct AiPanel {
     remove_key: Box<dyn Fn() -> Result<(), String>>,
     /// Whether the list of models to pick from is on screen.
     choosing_model: bool,
+    /// What is typed to find a model in the list, as it was last heard of,
+    /// and the row of the list the keys are on.
+    model_search: Entity<Editor>,
+    model_query: String,
+    model_at: usize,
+    model_scroll: ScrollHandle,
     /// Makes a model the one in the settings; tests keep it out of them.
     set_model: SetModel,
     scroll: ScrollHandle,
@@ -641,6 +662,26 @@ impl AiPanel {
             _ => {}
         })
         .detach();
+        // The list of models is searched by typing and walked by the arrows.
+        let model_search = cx.new(|cx| Editor::line("Search models", cx));
+        cx.subscribe(&model_search, |this, _, event, cx| match event {
+            EditorEvent::Submitted => this.pick_listed_model(cx),
+            EditorEvent::Escaped => this.show_models(false, cx),
+            EditorEvent::Previous => this.move_among_models(-1, cx),
+            EditorEvent::Next => this.move_among_models(1, cx),
+            _ => {}
+        })
+        .detach();
+        cx.observe(&model_search, |this, search, cx| {
+            let query = search.read(cx).text();
+            if query != this.model_query {
+                this.model_query = query;
+                this.model_at = 0;
+                this.model_scroll.scroll_to_item(0);
+                cx.notify();
+            }
+        })
+        .detach();
         // Another folder has another conversation.
         cx.observe(&project, |this, _, cx| this.follow_folder(cx)).detach();
         // The servers of more tools do not outlive geckon.
@@ -672,6 +713,10 @@ impl AiPanel {
             store_key: Box::new(|key| crate::keychain::store_api_key(ai::provider(), key)),
             remove_key: Box::new(|| crate::keychain::remove_api_key(ai::provider())),
             choosing_model: false,
+            model_search,
+            model_query: String::new(),
+            model_at: 0,
+            model_scroll: ScrollHandle::new(),
             set_model: Box::new(|model, cx| crate::settings_view::change("ai_model", json!(model), cx)),
             scroll: ScrollHandle::new(),
             code_colors: RefCell::default(),
@@ -1242,12 +1287,106 @@ impl AiPanel {
         cx.notify();
     }
 
+    /// Puts the list of models up over the prompt, or away. It comes up
+    /// empty of any search, with the keys on the model in use, and takes
+    /// the keyboard; put away, it gives the keyboard back to what was
+    /// being typed into.
+    fn show_models(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.choosing_model = show;
+        self.model_query.clear();
+        self.model_search.update(cx, |search, cx| search.set_buffer(Buffer::new(), cx));
+        let current = ai::model();
+        self.model_at = ai::KNOWN_MODELS.into_iter().position(|name| name == current).unwrap_or(0);
+        let back = if self.asking_for_key { &self.key_input } else { &self.input };
+        self.focus_request = Some(if show { self.model_search.clone() } else { back.clone() });
+        cx.notify();
+    }
+
+    /// The models on offer for what is typed into the search: the known
+    /// ones with it in their name or their maker's, or, when it finds none
+    /// of them, the name as it was typed. A model that came out last week
+    /// is one name typed away.
+    fn listed_models(&self) -> (Vec<&'static str>, Option<String>) {
+        let typed = self.model_query.trim();
+        let query = typed.to_lowercase();
+        let has = |words: &str| words.to_lowercase().contains(&query);
+        let known: Vec<_> = ai::KNOWN_MODELS.into_iter().filter(|name| has(name) || has(ai::Provider::of_model(name).name())).collect();
+        let other = known.is_empty() && !typed.is_empty() && !typed.contains(char::is_whitespace);
+        (known, other.then(|| typed.to_string()))
+    }
+
+    /// The list as it is drawn: a heading before the models of each maker.
+    fn model_rows(&self) -> Vec<ModelRow> {
+        let (known, other) = self.listed_models();
+        let mut rows = Vec::new();
+        let mut whose = None;
+        for (at, name) in known.iter().enumerate() {
+            let provider = ai::Provider::of_model(name);
+            if whose != Some(provider) {
+                whose = Some(provider);
+                rows.push(ModelRow::Heading(provider.name().to_string()));
+            }
+            rows.push(ModelRow::Model { name: name.to_string(), at, typed: false });
+        }
+        if let Some(name) = other {
+            rows.push(ModelRow::Heading("Any other name".to_string()));
+            rows.push(ModelRow::Model { name, at: known.len(), typed: true });
+        }
+        rows
+    }
+
+    /// Up and Down in the search: the keys go from model to model, round
+    /// the ends, and the list follows them.
+    fn move_among_models(&mut self, by: isize, cx: &mut Context<Self>) {
+        let rows = self.model_rows();
+        let count = rows.iter().filter(|row| matches!(row, ModelRow::Model { .. })).count();
+        if count == 0 {
+            return;
+        }
+        self.model_at = (self.model_at as isize + by).rem_euclid(count as isize) as usize;
+        let drawn = rows.iter().position(|row| matches!(row, ModelRow::Model { at, .. } if *at == self.model_at));
+        // The first model is shown with the heading over it.
+        self.model_scroll.scroll_to_item(drawn.map_or(0, |drawn| if self.model_at == 0 { 0 } else { drawn }));
+        cx.notify();
+    }
+
+    /// Enter in the search: the model the keys are on is taken.
+    fn pick_listed_model(&mut self, cx: &mut Context<Self>) {
+        let picked = self.model_rows().into_iter().find_map(|row| match row {
+            ModelRow::Model { name, at, .. } if at == self.model_at => Some(name),
+            _ => None,
+        });
+        if let Some(name) = picked {
+            self.choose_model(&name, cx);
+        }
+    }
+
+    /// What is typed in the prompt and in the key's field, for tests of
+    /// where the keyboard went.
+    #[cfg(test)]
+    pub fn prompt_text(&self, cx: &App) -> (String, String) {
+        (self.input.read(cx).text(), self.key_input.read(cx).text())
+    }
+
+    /// The names in the list of models as it stands, for tests of it: the
+    /// window keeps the place of what it drew last, also once it is gone.
+    #[cfg(test)]
+    pub fn models_listed(&self) -> Vec<String> {
+        let rows = self.model_rows().into_iter();
+        rows.filter_map(|row| match row {
+            ModelRow::Model { name, .. } => Some(name),
+            ModelRow::Heading(_) => None,
+        })
+        .collect()
+    }
+
     /// Makes `model` the one conversations are held with, here and in the
     /// settings, and asks for its provider's key if there is none: picked
-    /// from the list under the panel's heading, which is where one looks
-    /// for it.
+    /// from the list that comes up from the model's name under the prompt,
+    /// which is where one looks for it.
     fn choose_model(&mut self, model: &str, cx: &mut Context<Self>) {
         self.choosing_model = false;
+        self.focus_request = Some(self.input.clone());
         match (self.set_model)(model, cx) {
             Ok(()) => {
                 let provider = ai::Provider::of_model(model);
@@ -3356,11 +3495,99 @@ impl CodeColors {
     }
 }
 
+impl AiPanel {
+    /// The list of models, over the prompt and the end of the messages: a
+    /// search, then the models under the names of their makers, the one in
+    /// use marked.
+    fn render_models(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let current = ai::model();
+        let rows = self.model_rows();
+        let nothing = rows.is_empty();
+        let rows = rows.into_iter().map(|row| match row {
+            ModelRow::Heading(words) => div().flex_none().px_2().pt_2().pb_1().text_size(px(11.)).text_color(rgb(DIM)).child(words).into_any_element(),
+            ModelRow::Model { name, at, typed } => {
+                let label = if typed { format!("Use {name}") } else { name.clone() };
+                let selector = format!("ai-model-{name}");
+                div()
+                    .id(("ai-model-row", at))
+                    .debug_selector(move || selector)
+                    .flex_none()
+                    .h(px(26.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .when(at == self.model_at, |this| this.bg(rgb(Role::Selected)))
+                    .hover(|style| style.bg(rgb(Role::Selected)))
+                    .child(div().min_w_0().truncate().child(label))
+                    .when(name == current, |this| this.child(div().flex_none().text_color(rgb(ACCENT)).child("✓")))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_model(&name, cx)))
+                    .into_any_element()
+            }
+        });
+        div()
+            .debug_selector(|| "ai-models".into())
+            .absolute()
+            .left(px(12.))
+            .right(px(12.))
+            .bottom(px(MODELS_ABOVE_BOTTOM))
+            .max_w(px(MODELS_WIDTH))
+            .occlude()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(Role::PopupBorder))
+            .bg(rgb(Role::Popup))
+            .shadow_lg()
+            .overflow_hidden()
+            .text_size(px(12.))
+            .text_color(rgb(TEXT))
+            // A press on the list, between its rows as well, leaves the
+            // keyboard in its search, and so the list up.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(34.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(rgb(Role::PopupBorder))
+                    .text_size(px(13.))
+                    .child(div().flex_1().h(px(20.)).child(self.model_search.clone())),
+            )
+            .child(
+                div()
+                    .id("ai-model-list")
+                    .max_h(px(MODELS_HEIGHT))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.model_scroll)
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .children(rows)
+                    .when(nothing, |this| {
+                        this.child(div().px_2().py_2().text_color(rgb(DIM)).child("A model's name has no blanks."))
+                    }),
+            )
+    }
+}
+
 impl Render for AiPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.code_colors.get_mut().start_frame();
         if let Some(input) = self.focus_request.take() {
             window.focus(&input.focus_handle(cx));
+        }
+        // The list of models is up only while its search has the keyboard:
+        // a click anywhere else, in the panel or out of it, puts it away.
+        if self.choosing_model && !self.model_search.focus_handle(cx).is_focused(window) {
+            self.choosing_model = false;
         }
         let status: Option<SharedString> = self.pending.as_ref().map(|pending| {
             match pending.progress {
@@ -3384,6 +3611,7 @@ impl Render for AiPanel {
             .collect();
 
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -3409,31 +3637,12 @@ impl Render for AiPanel {
                     .text_size(px(12.))
                     .text_color(rgb(DIM))
                     .child(
-                        // In a narrow panel the count of tokens gives way
-                        // first; the model's name is cut, with a mark that
-                        // it is, only where the panel is narrower than it.
+                        // What the conversation weighs; in a narrow panel
+                        // it gives way to the links beside it.
                         div()
                             .flex_1()
                             .min_w_0()
-                            .flex()
-                            .gap_2()
                             .overflow_hidden()
-                            .child(
-                                div()
-                                    .id("ai-model")
-                                    .debug_selector(|| "ai-model-name".into())
-                                    .flex_none()
-                                    .max_w_full()
-                                    .truncate()
-                                    .cursor_pointer()
-                                    .hover(|style| style.text_color(rgb(ACCENT)))
-                                    .when(self.choosing_model, |this| this.text_color(rgb(ACCENT)))
-                                    .child(format!("{} ▾", ai::model()))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.choosing_model = !this.choosing_model;
-                                        cx.notify();
-                                    })),
-                            )
                             .children(tokens.map(|tokens| div().debug_selector(|| "ai-tokens".into()).min_w_0().truncate().child(tokens))),
                     )
                     .child(
@@ -3453,45 +3662,6 @@ impl Render for AiPanel {
                             )),
                     ),
             )
-            .when(self.choosing_model, |this| {
-                let current = ai::model();
-                let mut rows: Vec<gpui::AnyElement> = Vec::new();
-                let mut whose = None;
-                for (index, name) in ai::KNOWN_MODELS.into_iter().enumerate() {
-                    let provider = ai::Provider::of_model(name);
-                    if whose != Some(provider) {
-                        whose = Some(provider);
-                        rows.push(div().px_3().pt_1().text_size(px(11.)).text_color(rgb(DIM)).child(provider.name()).into_any_element());
-                    }
-                    let chosen = name == current;
-                    rows.push(
-                        div()
-                            .id(("ai-model-row", index))
-                            .debug_selector(move || format!("ai-model-{name}"))
-                            .px_3()
-                            .py(px(3.))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(Role::Hover)))
-                            .text_color(rgb(if chosen { ACCENT } else { TEXT }))
-                            .child(if chosen { format!("{name}  ✓") } else { name.to_string() })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_model(name, cx)))
-                            .into_any_element(),
-                    );
-                }
-                this.child(
-                    div()
-                        .debug_selector(|| "ai-models".into())
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .pb_2()
-                        .border_b_1()
-                        .border_color(rgb(BORDER))
-                        .text_size(px(12.))
-                        .children(rows)
-                        .child(div().px_3().pt_2().text_size(px(11.)).text_color(rgb(DIM)).child("Any other model: ai_model in the settings file (Cmd-,).")),
-                )
-            })
             .child(
                 div()
                     .id("ai-messages")
@@ -3690,8 +3860,36 @@ impl Render for AiPanel {
                             .border_color(rgb(BORDER))
                             .bg(rgb(Role::Input))
                             .child(self.input.clone()),
+                    )
+                    // The model in use, under what is typed to it: a click
+                    // brings up the list of models over it.
+                    .child(
+                        div().h(px(MODEL_ROW_HEIGHT)).flex().items_center().child(
+                            div()
+                                .id("ai-model")
+                                .debug_selector(|| "ai-model-name".into())
+                                .flex_none()
+                                .max_w_full()
+                                .truncate()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_md()
+                                .text_size(px(12.))
+                                .text_color(rgb(DIM))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(Role::Hover)).text_color(rgb(TEXT)))
+                                .when(self.choosing_model, |this| this.bg(rgb(Role::Hover)).text_color(rgb(TEXT)))
+                                .child(format!("{} ▾", ai::model()))
+                                // The press is not to take the keyboard
+                                // from the list's search: the list would be
+                                // put away by that and brought back by the
+                                // click, and never shut by its own name.
+                                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.show_models(!this.choosing_model, cx))),
+                        ),
                     ),
             )
+            .when(self.choosing_model, |this| this.child(self.render_models(cx)))
     }
 }
 

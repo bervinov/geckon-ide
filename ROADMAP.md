@@ -23,7 +23,7 @@ yours too.
 
 ## Where geckon stands
 
-About 62,600 lines of Rust on GPUI, 454 tests, and 25 more that are run by
+About 62,700 lines of Rust on GPUI, 454 tests, and 25 more that are run by
 hand: the ones that need a real language server or debugger, and the
 measurements.
 
@@ -1743,6 +1743,33 @@ Seen and left, with the reason:
 - Not walked: full screen (it would take the user's screen), Pull and
   Push (no remote in the walk's folder), a real answer from a model (a
   paid request, the user's to make), Save As (the system's panel).
+
+### 27. The model picked as Cursor has it (done 2026-12-07)
+
+Why: the user sent a picture of Cursor's model picker and asked for the
+same. Stage 23 put the list under the panel's heading, where it pushed
+the conversation down and could only be clicked.
+
+Done, the design taken from the picture in words:
+
+- The model's name sits under the prompt, as the prompt's own, with a
+  mark that it opens; the heading keeps the cost of the conversation and
+  the links.
+- A click brings up a list over the prompt and the end of the
+  conversation, inside the panel: a search on top, then the models under
+  their makers' names, the one in use ticked. It is as tall as the known
+  models need.
+- Typing finds a model by its name or its maker's. ↑↓ go among those
+  found, round the ends, the list following; Enter takes one, and so
+  does a click. When nothing known is found, the name as typed is
+  offered, so a model newer than geckon is one name away.
+- Escape, a second click on the name and a click anywhere else put the
+  list away. The keyboard goes back where it was: the prompt, or the
+  key's field if that is up.
+- Under test: all of it, with the list inside the panel and over the
+  name, and the name whole at the panel's usual widths.
+
+Seen in the window: the list, the search, the arrows, Escape.
 
 ## Left out on purpose
 

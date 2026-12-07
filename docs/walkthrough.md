@@ -113,10 +113,11 @@ Each step says what to do, then what to look at. Keys are the defaults.
 
 24. Cmd-L. **Look:** the panel, where the key goes if it is not set, and
     whose key it asks for: the provider's of the model in force. Click the
-    model's name at the top of the panel. **Look:** the list of Claude's,
-    GPT's and DeepSeek's models, the one in force marked; a click on
-    another changes it, says so, and asks for that provider's key if
-    there is none.
+    model's name under the prompt. **Look:** a list over the prompt with a
+    search on top and Claude's, GPT's and DeepSeek's models under their
+    makers' names, the one in force ticked. Type `gpt`, ↓, Enter: the model
+    changes, the panel says so and asks for that provider's key if there
+    is none. Escape and a click elsewhere put the list away.
 25. Ask it to add a comment to two files. **Look:** the cards for each edit,
     the "Review changes" link; Cmd-Shift-R and go through the review with
     `y`, `u`, `]`.

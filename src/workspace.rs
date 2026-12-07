@@ -5698,6 +5698,7 @@ mod tests {
         let folder = TempProject::new(&[("a.rs", "")]);
         let window = open(&folder.root, cx);
         let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.activate_window());
         let picked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let taken = picked.clone();
         window
@@ -5716,37 +5717,88 @@ mod tests {
         // last, also once it draws it no more.
         let listed = |cx: &mut VisualTestContext| {
             cx.run_until_parked();
-            window.update(cx, |workspace, _, cx| workspace.ai_panel.read(cx).is_choosing_model()).unwrap()
+            window
+                .update(cx, |workspace, _, cx| {
+                    let panel = workspace.ai_panel.read(cx);
+                    panel.is_choosing_model().then(|| panel.models_listed())
+                })
+                .unwrap()
         };
+        let notice = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, cx| workspace.ai_panel.read(cx).last_notice()).unwrap();
 
         cx.simulate_keystrokes("cmd-l");
         cx.run_until_parked();
-        // The list is not there until the name is clicked.
-        assert!(cx.debug_bounds("ai-models").is_none() && !listed(&mut cx));
-        let name = cx.debug_bounds("ai-model-name").expect("the model's name is in the panel's heading");
-        cx.simulate_click(name.center(), none);
-        cx.run_until_parked();
-        // Every known model is offered, inside the panel.
+        assert_eq!(listed(&mut cx), None);
+        // The model's name is under the prompt, as the prompt's own.
         let panel = cx.debug_bounds("ai-panel").unwrap();
-        for model in crate::ai::KNOWN_MODELS {
-            // The selector of a row is made of the model's name.
-            let selector: &'static str = Box::leak(format!("ai-model-{model}").into_boxed_str());
-            let row = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{model} is not offered"));
-            assert!(panel.contains(&row.center()), "{model} is drawn outside the panel");
-        }
-        // A click on one picks it and puts the list away; with no key for
-        // it, the key is asked for at once.
+        let name = cx.debug_bounds("ai-model-name").expect("the model's name is under the prompt");
+        assert!(panel.contains(&name.center()) && name.top() > panel.center().y, "{name:?} in {panel:?}");
+        cx.simulate_click(name.center(), none);
+        // Every known model is offered, in a list over the prompt, inside
+        // the panel.
+        let all: Vec<String> = crate::ai::KNOWN_MODELS.iter().map(|name| name.to_string()).collect();
+        assert_eq!(listed(&mut cx).as_ref(), Some(&all));
+        let list = cx.debug_bounds("ai-models").unwrap();
+        assert!(list.left() >= panel.left() && list.right() <= panel.right() && list.bottom() <= name.top(), "{list:?} over {name:?} in {panel:?}");
+
+        // What is typed finds a model by its name or its maker's; the
+        // arrows go among those found, and Enter takes one.
+        cx.simulate_input("deeps");
+        assert_eq!(listed(&mut cx), Some(vec!["deepseek-v4-pro".to_string(), "deepseek-flash".to_string()]));
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        assert_eq!(picked.borrow()[..], ["deepseek-flash"]);
+        assert_eq!(listed(&mut cx), None);
+        assert_eq!(notice(&mut cx).as_deref(), Some("The model is now deepseek-flash, DeepSeek's."));
+
+        // A click on a row takes that model; the list comes up clear of
+        // the last search.
+        cx.simulate_click(name.center(), none);
+        assert_eq!(listed(&mut cx).as_ref(), Some(&all));
         let row = cx.debug_bounds("ai-model-deepseek-v4-pro").unwrap();
         cx.simulate_click(row.center(), none);
-        cx.run_until_parked();
-        assert_eq!(picked.borrow()[..], ["deepseek-v4-pro"]);
-        assert!(!listed(&mut cx));
-        let notice = window.update(&mut cx, |workspace, _, cx| workspace.ai_panel.read(cx).last_notice()).unwrap();
-        assert_eq!(notice.as_deref(), Some("The model is now deepseek-v4-pro, DeepSeek's."));
-        // The name is clear of the links beside it and whole, also in a
-        // panel as narrow as the one it was first seen cut short in; in
-        // the narrowest there is, it is cut and still clear of them.
-        let heading = |width: f32, cx: &mut VisualTestContext| {
+        assert_eq!(picked.borrow().last().map(String::as_str), Some("deepseek-v4-pro"));
+        assert_eq!(listed(&mut cx), None);
+
+        // A name that is none of the known can be used as it is typed.
+        cx.simulate_click(name.center(), none);
+        cx.simulate_input("claude-next-7");
+        assert_eq!(listed(&mut cx), Some(vec!["claude-next-7".to_string()]));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(picked.borrow().last().map(String::as_str), Some("claude-next-7"));
+
+        // Escape puts the list away without taking anything, and so do a
+        // second click on the name and a click elsewhere.
+        let count = picked.borrow().len();
+        for close in ["elsewhere", "name", "escape"] {
+            cx.simulate_click(name.center(), none);
+            assert!(listed(&mut cx).is_some(), "the list did not come up before {close}");
+            match close {
+                "escape" => cx.simulate_keystrokes("escape"),
+                "name" => cx.simulate_click(name.center(), none),
+                _ => cx.simulate_click(point(panel.center().x, panel.top() + px(60.)), none),
+            }
+            assert_eq!(listed(&mut cx), None, "{close} left the list up");
+        }
+        assert_eq!(picked.borrow().len(), count);
+        // Put away by Escape or by its name, the list leaves the keys where
+        // they were: in the key's field, which is up for want of a key, and
+        // once that is put away, in the prompt.
+        let typed = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            window.update(cx, |workspace, _, cx| workspace.ai_panel.read(cx).prompt_text(cx)).unwrap()
+        };
+        cx.simulate_input("k");
+        assert_eq!(typed(&mut cx), (String::new(), "k".to_string()));
+        cx.simulate_keystrokes("escape");
+        cx.simulate_click(name.center(), none);
+        cx.simulate_keystrokes("escape");
+        cx.simulate_input("hello");
+        assert_eq!(typed(&mut cx), ("hello".to_string(), String::new()));
+
+        // The name is whole under the prompt and inside the panel at the
+        // widths the panel takes, and cut in the narrowest.
+        let width_of_name = |width: f32, cx: &mut VisualTestContext| {
             window
                 .update(cx, |workspace, _, cx| {
                     workspace.ai_panel_width = px(width);
@@ -5754,22 +5806,13 @@ mod tests {
                 })
                 .unwrap();
             cx.run_until_parked();
-            let (name, links, panel) = (cx.debug_bounds("ai-model-name").unwrap(), cx.debug_bounds("ai-heading-links").unwrap(), cx.debug_bounds("ai-panel").unwrap());
-            assert!(name.left() >= panel.left() && name.right() <= links.left(), "at {width}: the name {name:?} runs into the links {links:?}");
-            assert!(links.right() <= panel.right(), "at {width}: the links {links:?} leave the panel {panel:?}");
+            let (name, panel) = (cx.debug_bounds("ai-model-name").unwrap(), cx.debug_bounds("ai-panel").unwrap());
+            assert!(name.left() >= panel.left() && name.right() <= panel.right(), "at {width}: {name:?} leaves {panel:?}");
             name.size.width
         };
-        let whole = heading(AI_PANEL_WIDTH, &mut cx);
-        assert_eq!(heading(290., &mut cx), whole);
-        assert!(heading(MIN_PANEL_WIDTH, &mut cx) < whole);
-        heading(AI_PANEL_WIDTH, &mut cx);
-        // A second click on the name shuts the list without picking.
-        let name = cx.debug_bounds("ai-model-name").unwrap();
-        cx.simulate_click(name.center(), none);
-        assert!(listed(&mut cx));
-        cx.simulate_click(name.center(), none);
-        assert!(!listed(&mut cx));
-        assert_eq!(picked.borrow().len(), 1);
+        let whole = width_of_name(AI_PANEL_WIDTH, &mut cx);
+        assert_eq!(width_of_name(290., &mut cx), whole);
+        width_of_name(MIN_PANEL_WIDTH, &mut cx);
     }
 
     #[gpui::test]
