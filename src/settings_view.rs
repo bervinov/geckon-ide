@@ -16,6 +16,10 @@ const DIM: Role = Role::Dim;
 const ACCENT: Role = Role::Accent;
 const SELECTED: Role = Role::Selected;
 const ERROR: Role = Role::Error;
+const HOVER: Role = Role::Hover;
+/// How wide the settings are at most, in a window of any width: a label and
+/// its value further apart than this are hard to read as one line.
+const COLUMN_WIDTH: f32 = 720.;
 
 pub enum SettingsEvent {
     /// Escape, or the link that closes it.
@@ -200,30 +204,40 @@ impl Render for SettingsView {
         let link = |id: &'static str, label: &'static str| {
             div().id(id).flex_none().cursor_pointer().text_color(rgb(ACCENT)).hover(|style| style.text_color(rgb(TEXT))).child(label)
         };
-        div()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key_down))
-            .size_full()
+        // The screen is the window's; what is on it keeps to a column in
+        // the middle, so that a setting and its value stay within one look.
+        let column = div()
+            .debug_selector(|| "settings-column".into())
+            .h_full()
+            .w_full()
+            .max_w(px(COLUMN_WIDTH))
             .flex()
             .flex_col()
-            .bg(rgb(BACKGROUND))
-            .text_color(rgb(TEXT))
-            .text_size(px(13.))
             .child(
                 div()
-                    .h(px(32.))
                     .flex_none()
                     .flex()
                     .items_center()
                     .gap_4()
-                    .px_3()
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child(div().flex_1().child("Settings  ·  ↑↓ to move, Enter or → to change, ← back, Esc to close"))
+                    .px_4()
+                    .pt_6()
+                    .pb_1()
+                    .child(div().flex_1().text_size(px(20.)).child("Settings"))
                     .child(link("settings-file", "Open settings file").on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::OpenFile))))
                     .child(link("settings-close", "Close").on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::Closed)))),
             )
-            .children(self.error.clone().map(|error| div().px_3().py_1().text_color(rgb(ERROR)).child(error)))
+            .child(
+                div()
+                    .flex_none()
+                    .px_4()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .text_size(px(12.))
+                    .text_color(rgb(DIM))
+                    .child("Click a setting to change it, or ↑↓ to move, Enter or → to change, ← back. Esc closes."),
+            )
+            .children(self.error.clone().map(|error| div().px_4().py_1().text_color(rgb(ERROR)).child(error)))
             .child(
                 div().id("settings-rows").flex_1().overflow_y_scroll().py_2().children(ROWS.iter().enumerate().map(|(index, row)| {
                     div()
@@ -234,7 +248,9 @@ impl Render for SettingsView {
                         .flex()
                         .items_center()
                         .gap_4()
+                        .rounded_md()
                         .cursor_pointer()
+                        .hover(|row| row.bg(rgb(HOVER)))
                         .when(index == self.at, |row| row.bg(rgb(SELECTED)))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.at = index;
@@ -250,7 +266,17 @@ impl Render for SettingsView {
                         )
                         .child(div().flex_none().text_color(rgb(ACCENT)).child(shown(&values[row.key])))
                 })),
-            )
+            );
+        div()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .size_full()
+            .flex()
+            .justify_center()
+            .bg(rgb(BACKGROUND))
+            .text_color(rgb(TEXT))
+            .text_size(px(13.))
+            .child(column)
     }
 }
 

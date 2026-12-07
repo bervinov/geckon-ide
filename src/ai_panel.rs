@@ -3409,15 +3409,22 @@ impl Render for AiPanel {
                     .text_size(px(12.))
                     .text_color(rgb(DIM))
                     .child(
+                        // In a narrow panel the count of tokens gives way
+                        // first; the model's name is cut, with a mark that
+                        // it is, only where the panel is narrower than it.
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .gap_2()
                             .overflow_hidden()
-                            .child("AI  ·")
                             .child(
                                 div()
                                     .id("ai-model")
                                     .debug_selector(|| "ai-model-name".into())
+                                    .flex_none()
+                                    .max_w_full()
+                                    .truncate()
                                     .cursor_pointer()
                                     .hover(|style| style.text_color(rgb(ACCENT)))
                                     .when(self.choosing_model, |this| this.text_color(rgb(ACCENT)))
@@ -3427,12 +3434,15 @@ impl Render for AiPanel {
                                         cx.notify();
                                     })),
                             )
-                            .children(tokens.map(|tokens| div().debug_selector(|| "ai-tokens".into()).child(tokens))),
+                            .children(tokens.map(|tokens| div().debug_selector(|| "ai-tokens".into()).min_w_0().truncate().child(tokens))),
                     )
                     .child(
                         div()
+                            .debug_selector(|| "ai-heading-links".into())
+                            .flex_none()
                             .flex()
                             .gap_3()
+                            .pl_3()
                             .child(link("api-key", "API key").on_click(cx.listener(
                                 |this, _: &ClickEvent, _, cx| {
                                     this.show_key_field(!this.asking_for_key, cx);

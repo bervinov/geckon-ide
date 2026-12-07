@@ -4783,10 +4783,6 @@ impl Render for Workspace {
                                     // graph it was opened from.
                                     .children(self.diff.clone().map(|diff| {
                                         div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "diff".into()).child(kept(diff))
-                                    }))
-                                    // So do the settings, over that.
-                                    .children(self.settings_view.clone().map(|view| {
-                                        div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "settings".into()).child(kept(view))
                                     })),
                             )
                             .children(terminal.map(|terminal| {
@@ -4961,6 +4957,13 @@ impl Render for Workspace {
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, _, cx| this.press_panel_edge(Panel::Split, event, cx)),
                     )
+            }))
+            // The settings are a screen of their own: they take the whole
+            // window, the panels at its sides and the status bar included.
+            // Between the file list and the assistant they read as one more
+            // file. What is asked for a typed setting comes over them.
+            .children(self.settings_view.clone().map(|view| {
+                div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "settings".into()).child(kept(view))
             }))
             .children(self.render_tab_menu(cx))
             .children(completion)
@@ -5503,6 +5506,26 @@ mod tests {
         assert!(!listed(&mut cx));
         let notice = window.update(&mut cx, |workspace, _, cx| workspace.ai_panel.read(cx).last_notice()).unwrap();
         assert_eq!(notice.as_deref(), Some("The model is now deepseek-v4-pro, DeepSeek's."));
+        // The name is clear of the links beside it and whole, also in a
+        // panel as narrow as the one it was first seen cut short in; in
+        // the narrowest there is, it is cut and still clear of them.
+        let heading = |width: f32, cx: &mut VisualTestContext| {
+            window
+                .update(cx, |workspace, _, cx| {
+                    workspace.ai_panel_width = px(width);
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let (name, links, panel) = (cx.debug_bounds("ai-model-name").unwrap(), cx.debug_bounds("ai-heading-links").unwrap(), cx.debug_bounds("ai-panel").unwrap());
+            assert!(name.left() >= panel.left() && name.right() <= links.left(), "at {width}: the name {name:?} runs into the links {links:?}");
+            assert!(links.right() <= panel.right(), "at {width}: the links {links:?} leave the panel {panel:?}");
+            name.size.width
+        };
+        let whole = heading(AI_PANEL_WIDTH, &mut cx);
+        assert_eq!(heading(290., &mut cx), whole);
+        assert!(heading(MIN_PANEL_WIDTH, &mut cx) < whole);
+        heading(AI_PANEL_WIDTH, &mut cx);
         // A second click on the name shuts the list without picking.
         let name = cx.debug_bounds("ai-model-name").unwrap();
         cx.simulate_click(name.center(), none);
@@ -6120,6 +6143,14 @@ mod tests {
         cx.run_until_parked();
         assert!(wrap(&mut cx), "the click did not reach the row");
         assert_eq!(cursor(&mut cx), 0, "the text under the settings took the click");
+        // They take the whole window, not the place of the text alone.
+        let (settings, size) = (cx.debug_bounds("settings").unwrap(), cx.update(|window, _| window.viewport_size()));
+        assert_eq!((settings.origin, settings.size), (point(px(0.), px(0.)), size));
+        // The rows keep to a column in the middle, however wide the window.
+        let rows = cx.debug_bounds("settings-column").unwrap();
+        assert!(rows.size.width <= px(760.) && rows.size.width >= px(400.), "{:?}", rows.size.width);
+        let (left, right) = (rows.left() - settings.left(), settings.right() - rows.right());
+        assert!((left - right).abs() <= px(1.), "the column is {left:?} from the left and {right:?} from the right");
     }
 
     #[gpui::test]

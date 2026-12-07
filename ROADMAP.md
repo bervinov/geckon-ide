@@ -1601,6 +1601,22 @@ Done:
   are dragged, the place a tab is dropped on) is put in after what it
   lies over.
 
+Then seen by the user, the same day, and changed again:
+
+- The settings came up between the file list and the assistant's panel,
+  and read as one more file there, the label of a setting at one end of
+  the row and its value a screen's width away. They are now a screen of
+  their own over the whole window, a column 720 wide in its middle with
+  "Settings" at its head and a line under it that says how to change
+  one; a row lights up under the pointer.
+- In a narrow assistant's panel the model's name was cut off against the
+  links beside it ("clauAPI key"). The "AI ·" before the name is gone,
+  the name is whole wherever it fits (at 290 wide, where it was seen
+  cut), and in the narrowest panel it is cut with a mark and clear of
+  the links.
+- Under test: the settings cover the window exactly and their column is
+  in its middle; the name and the links at three widths of the panel.
+
 What is left, and why:
 
 - That they now look right is for the user's eyes; the test says they
