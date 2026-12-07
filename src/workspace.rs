@@ -4733,26 +4733,6 @@ impl Render for Workspace {
                                     .overflow_hidden()
                                     .flex()
                                     .flex_row()
-                                    // The branch graph lies over the tabs
-                                    // until it is closed.
-                                    .children(self.graph_view.clone().map(|graph| {
-                                        div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "graph".into()).child(kept(graph))
-                                    }))
-                                    // The plan of an interactive rebase lies
-                                    // over the graph it was made from.
-                                    .children(self.rebase_plan.clone().map(|plan| {
-                                        div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "rebase-plan".into()).child(kept(plan))
-                                    }))
-                                    // What changed in a file lies over the
-                                    // tabs until it is closed, and over the
-                                    // graph it was opened from.
-                                    .children(self.diff.clone().map(|diff| {
-                                        div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "diff".into()).child(kept(diff))
-                                    }))
-                                    // So do the settings, over that.
-                                    .children(self.settings_view.clone().map(|view| {
-                                        div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "settings".into()).child(kept(view))
-                                    }))
                                     .child(
                                         div()
                                             .h_full()
@@ -4782,6 +4762,31 @@ impl Render for Workspace {
                                             .children(find_bar.filter(|_| active_pane == Pane::Second))
                                             .children(inline_edit.filter(|_| active_pane == Pane::Second))
                                             .child(beside)
+                                    }))
+                                    // What lies over the tabs comes after
+                                    // them: a later child is drawn over an
+                                    // earlier one and takes the mouse from
+                                    // it. Put before them, these were drawn
+                                    // under the text and never seen.
+                                    // The branch graph lies over the tabs
+                                    // until it is closed.
+                                    .children(self.graph_view.clone().map(|graph| {
+                                        div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "graph".into()).child(kept(graph))
+                                    }))
+                                    // The plan of an interactive rebase lies
+                                    // over the graph it was made from.
+                                    .children(self.rebase_plan.clone().map(|plan| {
+                                        div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "rebase-plan".into()).child(kept(plan))
+                                    }))
+                                    // What changed in a file lies over the
+                                    // tabs until it is closed, and over the
+                                    // graph it was opened from.
+                                    .children(self.diff.clone().map(|diff| {
+                                        div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "diff".into()).child(kept(diff))
+                                    }))
+                                    // So do the settings, over that.
+                                    .children(self.settings_view.clone().map(|view| {
+                                        div().absolute().top_0().left_0().size_full().occlude().debug_selector(|| "settings".into()).child(kept(view))
                                     })),
                             )
                             .children(terminal.map(|terminal| {
@@ -6090,6 +6095,31 @@ mod tests {
         cx.simulate_keystrokes("tab");
         cx.simulate_input("total");
         assert_eq!(file_text(window, &mut cx), "fn main() {\n    dbg!(&total);\n}\n");
+    }
+
+    #[gpui::test]
+    fn the_settings_lie_over_the_text_and_take_its_clicks(cx: &mut TestAppContext) {
+        let state = TempProject::new(&[]);
+        let text = "a long line of text, long enough to lie under every row of the settings\n".repeat(60);
+        let folder = TempProject::new(&[("a.rs", text.as_str())]);
+        cx.update(|cx| cx.set_global(SettingsFile(state.path("settings.json"))));
+        let window = open(&folder.path("a.rs"), cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let wrap = |cx: &mut VisualTestContext| cx.update(|_, cx| Settings::get(cx).soft_wrap);
+        let cursor = |cx: &mut VisualTestContext| window.update(cx, |workspace, _, cx| workspace.active_editor(cx).unwrap().read(cx).cursor()).unwrap();
+        assert_eq!((cursor(&mut cx), wrap(&mut cx)), (0, false));
+
+        cx.simulate_keystrokes("cmd-,");
+        cx.run_until_parked();
+        // A click on a row changes its setting, and the text that lies
+        // under the row does not get the click: what is drawn later lies
+        // over what was drawn before it and takes the mouse from it, so a
+        // click that reached the text would say the text is on top.
+        let row = cx.debug_bounds("setting-3").expect("the settings are drawn");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(wrap(&mut cx), "the click did not reach the row");
+        assert_eq!(cursor(&mut cx), 0, "the text under the settings took the click");
     }
 
     #[gpui::test]

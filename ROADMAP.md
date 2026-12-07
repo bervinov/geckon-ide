@@ -23,7 +23,7 @@ yours too.
 
 ## Where geckon stands
 
-About 62,100 lines of Rust on GPUI, 449 tests, and 25 more that are run by
+About 62,200 lines of Rust on GPUI, 450 tests, and 25 more that are run by
 hand: the ones that need a real language server or debugger, and the
 measurements.
 
@@ -1569,6 +1569,44 @@ What is left, and why:
   there and takes the click, not how it looks.
 - A name set by `ai_provider` in the settings file still decides whose
   key is asked for; picking a model here does not change that setting.
+
+### 24. Four screens that lay under the text (done 2026-12-07)
+
+Why: the user pressed Cmd-, with a file open and nothing came up. The
+settings had opened, under the text. The settings screen, the comparison
+of a file's changes, the branch graph and the plan of an interactive
+rebase are laid over the tabs, and all four were put into the window
+before the tabs. What is put in later is drawn over what was put in
+before and takes the mouse from it, so with a file open the text covered
+each of them whole. The keys went to the screen nobody could see.
+
+How it stayed unseen since stage 4: every test of these screens asks the
+screen what it shows, or clicks where it was laid out. A click reached
+its row all the same, since the text above it does not keep the mouse to
+itself; no test asked what the text made of the same click. And nobody
+with eyes on the window had opened them: the walk of stage 0 is still
+not made, and I have no leave to look at the screen.
+
+Done:
+
+- The four are put in after the tabs and the second pane, in the order
+  they had among themselves: the graph, the plan, the comparison, the
+  settings on top.
+- A test that fails the old way: with a file of sixty long lines open and
+  the settings up, a click on a row must change that setting and must
+  not move the cursor in the text under it. Before the change the cursor
+  went to offset 647.
+- Looked through for the same mistake: everything else that is laid over
+  something (menus, the hover, the signature, the picker, the edges that
+  are dragged, the place a tab is dropped on) is put in after what it
+  lies over.
+
+What is left, and why:
+
+- That they now look right is for the user's eyes; the test says they
+  are on top and take the click.
+- The user's settings were not changed by keys that went to the unseen
+  screen: there is no settings file in their folder yet.
 
 ## Left out on purpose
 
