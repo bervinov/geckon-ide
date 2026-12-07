@@ -273,6 +273,15 @@ impl Buffer {
         self.version
     }
 
+    /// Makes this text the next version after `before`, the text it takes
+    /// the place of. A file read anew counts from nothing, as the one it
+    /// replaces once did: without this the two can bear the same number,
+    /// and whoever goes by the number (a language server's copy of the
+    /// file) would take the new text for the old.
+    pub fn follow(&mut self, before: &Buffer) {
+        self.version = self.version.max(before.version) + 1;
+    }
+
     /// The name of the language the text is highlighted as, if any.
     pub fn language_name(&self) -> Option<&'static str> {
         self.syntax.as_ref().map(|syntax| syntax.language().name)

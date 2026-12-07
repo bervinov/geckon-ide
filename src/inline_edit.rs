@@ -375,6 +375,10 @@ impl Render for InlineEdit {
                     .child(
                         div()
                             .flex_1()
+                            // The hint beside it gives way first: in a
+                            // narrow pane the field was left a few letters
+                            // wide, with the words to type cut off.
+                            .min_w(px(220.))
                             .h(px(26.))
                             .px_2()
                             .py(px(2.))
@@ -385,7 +389,7 @@ impl Render for InlineEdit {
                             .text_color(rgb(TEXT))
                             .child(self.input.clone()),
                     )
-                    .child(div().flex_none().child(status))
+                    .child(div().min_w_0().truncate().child(status))
                     .when(reviewing, |this| {
                         this.child(link("inline-keep", "Keep").on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.close(true, cx)),

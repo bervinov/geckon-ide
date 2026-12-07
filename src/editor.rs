@@ -1040,8 +1040,9 @@ impl Editor {
     /// Takes in the file as it is on disk now, after something else changed
     /// it. The view and the cursor stay where they were, as far as the new
     /// text allows; the undo history belongs to the old text and is dropped.
-    pub fn reload(&mut self, buffer: Buffer, cx: &mut Context<Self>) {
+    pub fn reload(&mut self, mut buffer: Buffer, cx: &mut Context<Self>) {
         let position = self.buffer.offset_to_position(self.cursor());
+        buffer.follow(&self.buffer);
         self.buffer = buffer;
         self.recheck_folds();
         let line = position.line.min(self.buffer.line_count() - 1);
@@ -2225,9 +2226,11 @@ impl Element for EditorElement {
             let max_y = match editor.mode {
                 // A file can scroll until its last line reaches the top.
                 Mode::Code => line_height * (line_count - 1) as f32,
-                Mode::Prompt | Mode::Line => {
-                    (line_height * line_count as f32 - bounds.size.height).max(px(0.))
-                }
+                Mode::Prompt => (line_height * line_count as f32 - bounds.size.height).max(px(0.)),
+                // A field of one line has nowhere to scroll to. Its box may
+                // be a hair lower than its line, and that hair is not a
+                // reason for a scrollbar in it.
+                Mode::Line => px(0.),
             };
             editor.scroll.y = editor.scroll.y.clamp(px(0.), max_y);
             // The lines that head what is at the top of a file stay in view
@@ -2919,6 +2922,21 @@ mod tests {
         assert_eq!(lock.filter(delta(1., 3.), false, at(500)), delta(0., 3.));
         // So does a new touch, however soon it comes.
         assert_eq!(lock.filter(delta(-4., 1.), true, at(510)), delta(-4., 0.));
+    }
+
+    /// What goes by a text's number, a language server's copy of the file
+    /// for one, must see a file read anew as a change. Both the old text and
+    /// the new count from nothing, so without care they bear one number.
+    #[gpui::test]
+    fn a_file_read_anew_is_a_later_version_of_the_old(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| Editor::new(Buffer::from_text("one\n"), cx));
+        let version = |cx: &mut TestAppContext| window.update(cx, |editor, _, _| editor.buffer().version()).unwrap();
+        let untouched = version(cx);
+        window.update(cx, |editor, _, cx| editor.reload(Buffer::from_text("one\ntwo\n"), cx)).unwrap();
+        let reloaded = version(cx);
+        assert!(reloaded > untouched, "{reloaded} after {untouched}");
+        window.update(cx, |editor, _, cx| editor.reload(Buffer::from_text("one\n"), cx)).unwrap();
+        assert!(version(cx) > reloaded);
     }
 
     #[gpui::test]

@@ -3883,6 +3883,8 @@ impl Workspace {
             buffer.slice(buffer.word_range(editor.selected_range().end))
         };
         if current.trim().is_empty() {
+            self.error = Some("There is no name under the cursor to rename.".into());
+            cx.notify();
             return;
         }
         let hint = format!("Enter renames {current} everywhere it is used");
@@ -4437,17 +4439,24 @@ impl Render for Workspace {
                     (0, 0) => {}
                     (errors, warnings) => parts.push(format!("✕ {errors}  ⚠ {warnings}")),
                 }
-                parts.extend(server_status);
                 parts.push(match editor.cursor_count() {
                     1 => format!("Ln {line}, Col {column}"),
                     cursors => format!("{cursors} cursors"),
                 });
-                parts.push(format!("{} lines", buffer.line_count()));
+                parts.push(match buffer.line_count() {
+                    1 => "1 line".to_string(),
+                    lines => format!("{lines} lines"),
+                });
                 parts.push(buffer.language_name().unwrap_or("Plain text").to_string());
                 (file, parts.join("  ·  "))
             }
             None => (project.name().unwrap_or_default(), String::new()),
         };
+        // What a language server says of itself can be a sentence long, a
+        // reason it stopped for one. It is given the room that is left and
+        // cut to it, so that it never pushes the rest off the bar.
+        // An error is of what the user just did, and has the bar before it.
+        let server_status = server_status.filter(|_| editor.is_some() && self.error.is_none());
         // The files on offer for a name being typed in the chat's prompt
         // are drawn the same way.
         let completion = completion
@@ -4869,6 +4878,8 @@ impl Render for Workspace {
                     .text_color(rgb(STATUS_TEXT))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .gap_4()
                             .overflow_hidden()
@@ -4891,7 +4902,12 @@ impl Render for Workspace {
                                     .child(branch)
                             }))
                             .child(match (self.error.clone(), problem) {
-                                (Some(error), _) => div().text_color(rgb(STATUS_ERROR)).child(error),
+                                (Some(error), _) => div()
+                                    .debug_selector(|| "status-error".into())
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgb(STATUS_ERROR))
+                                    .child(error),
                                 // In a conflict, the ways to resolve it.
                                 (None, _) if conflict.is_some() => {
                                     let (at, of) = conflict.unwrap_or_default();
@@ -4936,6 +4952,7 @@ impl Render for Workspace {
                                     )
                                     .child(div().truncate().text_color(rgb(color)).child(message)),
                                 (None, None) => div()
+                                    .min_w_0()
                                     .flex()
                                     .gap_4()
                                     .overflow_hidden()
@@ -4945,10 +4962,13 @@ impl Render for Workspace {
                     )
                     .child(
                         div()
-                            .flex_none()
+                            .max_w(gpui::relative(0.7))
                             .flex()
                             .gap_4()
-                            .child(status.1)
+                            .children(server_status.map(|status| {
+                                div().debug_selector(|| "server-status".into()).min_w_0().truncate().child(status)
+                            }))
+                            .child(div().flex_none().child(status.1))
                             .child(panel_switch("toggle-problems", problems_label, side_bar_shown && self.side_bar == SideBar::Problems).on_click(
                                 cx.listener(|this, _: &ClickEvent, window, cx| {
                                     if this.side_bar == SideBar::Problems && this.side_bar_visible {
@@ -5595,6 +5615,57 @@ mod tests {
         check("with no file open", false, &mut cx);
         cx.update(|window, _| window.blur());
         check("with no file open and the keyboard left nowhere", false, &mut cx);
+    }
+
+    /// A language server that stops says why at length, and the status
+    /// bar gave it all the room it asked for: the switches of the panels
+    /// went off the window's edge, the file's name with them, and what a
+    /// command had to say (that there are no symbols, no other folder) was
+    /// never seen.
+    #[gpui::test]
+    fn a_long_word_from_a_server_leaves_the_status_bar_whole(cx: &mut TestAppContext) {
+        let folder = TempProject::new(&[("a.rs", "fn a() {}\n")]);
+        let window = open(&folder.root, cx);
+        window.update(cx, |workspace, window, cx| workspace.open_path(&folder.path("a.rs"), window, cx)).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let long = "rust-analyzer has stopped: error: rustup could not choose a version of rust-analyzer to run, \
+                    because one wasn't specified explicitly, and no default is configured.";
+        // Longer than the window is wide, as the sentence was in the window it was seen in.
+        let long = long.repeat(4);
+        let long = long.as_str();
+        let servers = window.update(&mut cx, |workspace, _, _| workspace.language_servers.clone()).unwrap();
+        servers.update(&mut cx, |servers, cx| servers.tell(long, cx));
+        window.update(&mut cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        let width = cx.update(|window, _| window.viewport_size().width);
+        let whole = |cx: &mut VisualTestContext| {
+            let switches = ["toggle-side-bar", "toggle-problems", "toggle-tests", "toggle-debug", "toggle-terminal", "toggle-ai-panel"];
+            let mut right = px(0.);
+            for switch in switches {
+                let bounds = cx.debug_bounds(switch).unwrap_or_else(|| panic!("{switch} is not drawn"));
+                assert!(bounds.left() >= right && bounds.right() <= width, "{switch} is at {bounds:?} in a window {width:?} wide");
+                right = bounds.right();
+            }
+        };
+        whole(&mut cx);
+        // What the server says is cut to the room left before the switches.
+        let said = cx.debug_bounds("server-status").unwrap();
+        let problems = cx.debug_bounds("toggle-problems").unwrap();
+        assert!(said.size.width > px(100.) && said.right() <= problems.left(), "{said:?} before {problems:?}");
+
+        // What a command has to say is of the moment, and has the bar
+        // before the server; it is cut to the bar as well.
+        window
+            .update(&mut cx, |workspace, _, cx| {
+                workspace.error = Some(long.repeat(2).into());
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        whole(&mut cx);
+        let error = cx.debug_bounds("status-error").unwrap();
+        let problems = cx.debug_bounds("toggle-problems").unwrap();
+        assert!(error.size.width > px(100.) && error.right() <= problems.left(), "{error:?} before {problems:?}");
     }
 
     #[gpui::test]

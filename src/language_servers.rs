@@ -174,6 +174,10 @@ pub struct LanguageServers {
     starting: HashSet<&'static str>,
     /// Servers that could not be started, or stopped, and why.
     failed: HashMap<&'static str, String>,
+    /// What `status` is to say, whatever the servers are doing: for tests
+    /// of what shows it.
+    #[cfg(test)]
+    told: Option<String>,
     documents: HashMap<EntityId, Document>,
     start: Arc<Start>,
     /// Where "go to definition" was asked from, most recent last.
@@ -231,6 +235,8 @@ impl LanguageServers {
             servers: HashMap::new(),
             starting: HashSet::new(),
             failed: HashMap::new(),
+            #[cfg(test)]
+            told: None,
             documents: HashMap::new(),
             start,
             history: Vec::new(),
@@ -258,6 +264,14 @@ impl LanguageServers {
     pub fn problem_totals(&self) -> (usize, usize) {
         let count = |severity: Severity| self.problems.values().flatten().filter(|problem| problem.severity == severity).count();
         (count(Severity::Error), count(Severity::Warning))
+    }
+
+    /// Has `status` say `words`, as of a server that stopped and gave its
+    /// reason at length, for tests of what shows it.
+    #[cfg(test)]
+    pub fn tell(&mut self, words: &str, cx: &mut Context<Self>) {
+        self.told = Some(words.to_string());
+        cx.notify();
     }
 
     /// Puts problems in a file as a server would have, for tests of what
@@ -295,6 +309,10 @@ impl LanguageServers {
     /// What the user should know about the server of the file on screen:
     /// that it is still starting, or why it is not there.
     pub fn status(&self, cx: &App) -> Option<String> {
+        #[cfg(test)]
+        if self.told.is_some() {
+            return self.told.clone();
+        }
         let editor = self.project.read(cx).active_editor()?;
         let document = self.documents.get(&editor.entity_id())?;
         let name = document.kind.name;

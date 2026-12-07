@@ -585,7 +585,7 @@ impl Render for DiffView {
                     .border_color(rgb(BORDER))
                     .bg(rgb(PANEL))
                     .text_size(px(12.))
-                    .child(div().flex_1().truncate().text_color(rgb(DIM)).child(heading))
+                    .child(div().flex_1().min_w_0().truncate().text_color(rgb(DIM)).child(heading))
                     .when(several, |this| {
                         this.child(link("diff-previous", "Previous").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.previous_change(cx))))
                             .child(link("diff-next", "Next").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.next_change(cx))))

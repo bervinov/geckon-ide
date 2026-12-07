@@ -306,7 +306,7 @@ impl Render for GraphView {
                     .px_3()
                     .border_b_1()
                     .border_color(rgb(BORDER))
-                    .child(div().flex_1().child(format!("Branch graph  ·  ↑↓ to move, Enter for the commit's files, {rebase}, Esc to close")))
+                    .child(div().flex_1().min_w_0().truncate().child(format!("Branch graph  ·  ↑↓ to move, Enter for the commit's files, {rebase}, Esc to close")))
                     .child(
                         div()
                             .id("graph-close")

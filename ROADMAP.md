@@ -23,7 +23,7 @@ yours too.
 
 ## Where geckon stands
 
-About 62,500 lines of Rust on GPUI, 452 tests, and 25 more that are run by
+About 62,600 lines of Rust on GPUI, 454 tests, and 25 more that are run by
 hand: the ones that need a real language server or debugger, and the
 measurements.
 
@@ -1672,6 +1672,77 @@ What is left, and why:
   Each has its own test from the stage that made it.
 - The system's Open panel and the menu bar itself are the system's and
   are not driven by the tests.
+
+### 26. The first walk with eyes on the window (done 2026-12-07)
+
+Why: the user said to launch it, press everything and go through the
+whole flow, and gave leave to look at the window, which there was not
+before. Until now every screen was known by its tests alone.
+
+How: the build of stage 25 as an application (scripts/bundle.sh), on a
+small Rust folder of its own under target/walk with a home of its own, so
+that the user's settings, files and Keychain were not touched and no
+paid request could be made: with no key in that home the assistant can
+only ask for one. The menu bar was pressed through the system, the rest
+by clicks and typing in the window.
+
+Walked and seen to work: every menu of the bar; the text's commands
+after a click on the status bar (stage 25, now seen); the command
+palette, the themes, dark and light; going to a file, a line, a symbol;
+find in files; two panes and back; the terminal, source control, the
+comparison with the last commit, a new branch, the branch graph; the
+settings as a screen of their own, a click on a row, the wheel; the
+model's list and the key's field, and what the assistant says with no
+key; a new file and the question about its unsaved text, on closing and
+on quitting; the Open panel with a folder picked and its button alive;
+the keys file. With rust-analyzer: the definition, the references, the
+hover, the inlay hints, the rename, the tests (one failing on purpose,
+shown with its reason), the debugger at a breakpoint with its stack and
+variables, a step, a stop.
+
+Found and mended:
+
+- A language server that stopped gave its reason in the status bar at
+  whatever length, and the bar gave it the room: the switches of the
+  panels and the file's name went off the window's edges. Worse, what a
+  command has to say is shown in the same bar, so Go to Symbol and Open
+  Recent "did nothing" when they had in fact said why. The server's
+  words are now cut to the room left, an error has the bar before them,
+  and the switches stay. Under test, with a sentence wider than the
+  window, failing on the old layout.
+- A file changed by something else is read anew, and the new text
+  counted its versions from nothing as the old once had. With the same
+  number on both, the language server was not sent the new text: after
+  such a change the references missed the new lines, and a rename would
+  have been worked out against a text that was gone. A text read anew is
+  now the next version of the one it replaces. Under test.
+- Fields of one line (the palette's, find in files, the key's) drew a
+  scrollbar's thumb at their right end: the box is a hair lower than its
+  line. A field of one line now has nowhere to scroll.
+- The field of Edit with AI was left a few letters wide by the hint
+  beside it; the hint gives way now.
+- Rename with no name under the cursor did nothing and said nothing; it
+  says so.
+- "1 lines"; the headings of the comparison and of the graph running
+  under their links; a line of the no-key message that began with a
+  semicolon.
+
+Seen and left, with the reason:
+
+- Text cut to its room ends without a mark: gpui measures it at full
+  length inside a row, and the row cuts it. It reads as cut; a mark
+  wants the width passed down by hand, place by place.
+- In the light theme the title bar stays dark, as the system is set; it
+  is the system's bar.
+- Typing into the terminal from the tool that drove the window came out
+  as marks, not letters. The terminal reads keys, and that tool most
+  likely sends text without keys, as fields elsewhere took it well; not
+  proven, so a real keyboard has to be tried by the user.
+- The tabs of the last time are not opened again when a folder is given
+  at launch. Whether they should be is the user's to say.
+- Not walked: full screen (it would take the user's screen), Pull and
+  Push (no remote in the walk's folder), a real answer from a model (a
+  paid request, the user's to make), Save As (the system's panel).
 
 ## Left out on purpose
 

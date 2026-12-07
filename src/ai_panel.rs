@@ -220,7 +220,7 @@ fn no_credentials() -> String {
     let provider = ai::provider();
     format!(
         "There is no {name} API key yet, and {model} is {name}'s model. Paste the key into the field \
-         below and press Enter; it is kept in the macOS Keychain. The {variable} environment variable \
+         below and press Enter. It is kept in the macOS Keychain. The {variable} environment variable \
          works too, if geckon is started from a shell that has it.",
         name = provider.name(),
         model = ai::model(),
