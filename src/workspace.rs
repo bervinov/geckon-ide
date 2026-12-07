@@ -2188,10 +2188,14 @@ impl Workspace {
         self.focus_tab(window, cx);
     }
 
+    /// File ▸ Open…: files to open in tabs, or a folder to work in. One
+    /// asks to open what one has, without first sorting it into a file or
+    /// a folder: with files alone to pick, a folder picked left the
+    /// panel's Open button grey, and nothing said why.
     fn open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
-            directories: false,
+            directories: true,
             multiple: true,
             prompt: None,
         });
@@ -2199,14 +2203,28 @@ impl Workspace {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
             };
-            this.update_in(cx, |this, window, cx| {
-                for path in &paths {
-                    this.open_path(path, window, cx);
-                }
-            })
-            .ok();
+            this.update_in(cx, |this, window, cx| this.open_chosen(paths, window, cx)).ok();
         })
         .detach();
+    }
+
+    /// Opens what was picked in the panel: a folder among it becomes the
+    /// open folder, once what is unsaved has been asked about, and the
+    /// files picked are opened in tabs, after it if there is one.
+    pub fn open_chosen(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|path| path.is_dir());
+        let open_files = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            for path in &files {
+                this.open_path(path, window, cx);
+            }
+        };
+        match folders.into_iter().next() {
+            Some(folder) => self.confirm_discard_all(window, cx, move |this, window, cx| {
+                this.set_folder(&folder, window, cx);
+                open_files(this, window, cx);
+            }),
+            None => open_files(self, window, cx),
+        }
     }
 
     fn open_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
@@ -5454,6 +5472,31 @@ mod tests {
         drop(vec![outside.root.clone()], over_files, &mut cx);
         let root = window.update(&mut cx, |workspace, _, cx| workspace.project.read(cx).root().map(Path::to_path_buf)).unwrap();
         assert_eq!(root, Some(outside.root.clone()));
+    }
+
+    #[gpui::test]
+    fn what_is_picked_to_open_may_be_a_folder_or_files(cx: &mut TestAppContext) {
+        let first = TempProject::new(&[("a.rs", "fn a() {}\n")]);
+        let second = TempProject::new(&[("src/b.rs", "fn b() {}\n"), ("c.txt", "c\n")]);
+        let window = open(&first.root, cx);
+        let root = |cx: &mut TestAppContext| window.update(cx, |workspace, _, cx| workspace.project.read(cx).root().map(Path::to_path_buf)).unwrap();
+        let choose = |paths: Vec<PathBuf>, cx: &mut TestAppContext| {
+            window.update(cx, |workspace, window, cx| workspace.open_chosen(paths, window, cx)).unwrap();
+            cx.run_until_parked();
+        };
+
+        // Files alone open in tabs, and the folder stays.
+        choose(vec![first.path("a.rs")], cx);
+        assert_eq!(tabs(window, cx), ["[a.rs]"]);
+        assert_eq!(root(cx), Some(first.root.clone()));
+        // A folder becomes the open one, and its tabs are its own.
+        choose(vec![second.root.clone()], cx);
+        assert_eq!(root(cx), Some(second.root.clone()));
+        assert!(tabs(window, cx).is_empty(), "{:?}", tabs(window, cx));
+        // A folder and files picked together: the folder, then the files in it.
+        choose(vec![second.path("c.txt"), first.root.clone(), first.path("a.rs")], cx);
+        assert_eq!(root(cx), Some(first.root.clone()));
+        assert_eq!(tabs(window, cx), ["c.txt", "[a.rs]"]);
     }
 
     #[gpui::test]

@@ -23,7 +23,7 @@ yours too.
 
 ## Where geckon stands
 
-About 62,200 lines of Rust on GPUI, 450 tests, and 25 more that are run by
+About 62,300 lines of Rust on GPUI, 451 tests, and 25 more that are run by
 hand: the ones that need a real language server or debugger, and the
 measurements.
 
@@ -1616,6 +1616,13 @@ Then seen by the user, the same day, and changed again:
   the links.
 - Under test: the settings cover the window exactly and their column is
   in its middle; the name and the links at three widths of the panel.
+- File ▸ Open… took files alone, so with a folder picked the panel's
+  Open button was grey and the user's projects "did not open"; the
+  folder's own command, Open Folder…, was one line below and not what
+  one tries first. Open… now takes either: a folder becomes the open
+  folder, once what is unsaved has been asked about, and files open in
+  tabs, after the folder if both were picked. Under test without the
+  panel, which is the system's: files alone, a folder alone, both.
 
 What is left, and why:
 
