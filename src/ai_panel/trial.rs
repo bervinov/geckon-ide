@@ -19,7 +19,7 @@ use gpui::{App, AppContext, AsyncApp, Context, Task};
 use serde_json::Value;
 
 use super::{AiPanel, CommandCard, CommandState, Entry, measuring, thousands};
-use crate::ai::Client;
+use crate::ai::{Client, Provider};
 use crate::command;
 use crate::edits::{DiffLine, diff_lines};
 use crate::project::Project;
@@ -182,6 +182,12 @@ pub fn start(folder: PathBuf, cx: &mut App) {
     }
     let model = format!("{}, {}'s", crate::ai::model(), crate::ai::provider().name());
     println!("The model is {model}.");
+    // Without a key every job would fail the same way, and the report would
+    // tell of a field to paste the key into, which a trial has none of.
+    if Client::connect().is_none() {
+        println!("{}", no_key(crate::ai::provider()));
+        std::process::exit(2);
+    }
     let only = std::env::var(JOBS_VARIABLE).unwrap_or_default();
     let only: Vec<&str> = only.split(',').map(str::trim).filter(|name| !name.is_empty()).collect();
     let trial = Trial {
@@ -204,6 +210,20 @@ pub fn start(folder: PathBuf, cx: &mut App) {
         cx.update(|cx| cx.quit()).ok();
     })
     .detach();
+}
+
+/// What a trial says when its model's provider has no key: where one may
+/// come from, since the trial has no field to take it.
+fn no_key(provider: Provider) -> String {
+    format!(
+        "There is no {name} API key, so nothing was asked and nothing was spent. Give the key in one of \
+         two ways and run the trial again:\n  - in this shell, without it showing or staying in the \
+         history:\n        read -rs {variable} && export {variable}\n  - or start geckon, set \"AI model\" \
+         in the settings to one of {name}'s, and paste the key into the assistant's panel; it is kept in \
+         the macOS Keychain.",
+        name = provider.name(),
+        variable = provider.key_variable(),
+    )
 }
 
 /// Works through the jobs of `trial`, one after another.
@@ -671,6 +691,15 @@ fn steps(messages: &[Value], answer: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trial_without_a_key_says_where_one_may_come_from() {
+        let said = no_key(Provider::DeepSeek);
+        assert!(said.contains("no DeepSeek API key"), "{said}");
+        assert!(said.contains("read -rs DEEPSEEK_API_KEY && export DEEPSEEK_API_KEY"), "{said}");
+        assert!(!said.contains("field below"), "{said}");
+        assert!(no_key(Provider::OpenAi).contains("OPENAI_API_KEY"));
+    }
 
     #[test]
     fn the_guard_allows_looking_building_and_running_what_was_built() {

@@ -23,7 +23,7 @@ yours too.
 
 ## Where geckon stands
 
-About 61,800 lines of Rust on GPUI, 444 tests, and 25 more that are run by
+About 61,800 lines of Rust on GPUI, 445 tests, and 25 more that are run by
 hand: the ones that need a real language server or debugger, and the
 measurements.
 

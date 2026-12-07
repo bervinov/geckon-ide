@@ -54,7 +54,8 @@ if [ "${TRIAL_YES:-}" != 1 ]; then
 fi
 
 cargo build --release --offline
-GECKON_TRIAL="$folder" target/release/geckon
+# It leaves with 2, having asked nothing, when there is no key to ask with.
+GECKON_TRIAL="$folder" target/release/geckon || exit $?
 
 if [ -f "$folder/report.md" ]; then
     mkdir -p target/trial
