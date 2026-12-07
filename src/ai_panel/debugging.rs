@@ -189,7 +189,7 @@ impl AiPanel {
                 .map_err(|_| gone())?;
             if !allowed.await.unwrap_or(false) {
                 this.update(cx, |this, cx| this.set_command_state(card, CommandState::Refused, cx)).map_err(|_| gone())?;
-                return Err("The user did not allow the program to be debugged. Do not try to get the same thing done another way; say what you wanted to look at and why, and let them decide.".to_string());
+                return Err(format!("The user did not allow the program to be debugged. {}", super::AFTER_REFUSAL));
             }
             let (saved, settled) = this
                 .update(cx, |this, cx| {

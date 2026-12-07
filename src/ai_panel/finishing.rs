@@ -183,7 +183,7 @@ impl AiPanel {
             let gone = || "The panel was closed.".to_string();
             if !allowed.await.unwrap_or(false) {
                 this.update(cx, |this, cx| this.set_command_state(card, CommandState::Refused, cx)).map_err(|_| gone())?;
-                return Err("The user did not allow the tests to be run. Do not try to run them another way; say what you wanted to check, and let them decide.".to_string());
+                return Err(format!("The user did not allow the tests to be run. {}", super::AFTER_REFUSAL));
             }
             let (_, saved) = this
                 .update(cx, |this, cx| {

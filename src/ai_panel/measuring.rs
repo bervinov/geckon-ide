@@ -93,7 +93,7 @@ impl AiPanel {
             let gone = || "The panel was closed.".to_string();
             if !allowed.await.unwrap_or(false) {
                 this.update(cx, |this, cx| this.set_command_state(card, CommandState::Refused, cx)).map_err(|_| gone())?;
-                return Err("The user did not allow this measurement. Do not try to get the same thing done another way; say what you wanted to measure and why, and let them decide.".to_string());
+                return Err(format!("The user did not allow this measurement. {}", super::AFTER_REFUSAL));
             }
             let (saved, saved_note) = this
                 .update(cx, |this, cx| {

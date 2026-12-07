@@ -181,8 +181,9 @@ first, and what the user has not saved in other files is not there.
 
 When you change code that has tests, finish the job rather than hand it over untried: run the \
 tests with run_tests, and if any fail, read the failures, find the cause (with the debugger \
-when it is not plain from the code), fix it and run them again, until they pass. Do not weaken, skip or delete a test to make it pass unless the user asked for that, and \
-say so if a test itself looks wrong. The tests can be run a limited number of times in one \
+when it is not plain from the code), fix it and run them again, until they pass. Do not \
+weaken, skip or delete a test to make it pass unless the user asked for that, and say so if a \
+test itself looks wrong. The tests can be run a limited number of times in one \
 turn; if they still fail by then, stop and tell the user what fails, what you found and what \
 you tried. Tests that failed before you started are worth telling apart from those you broke.
 
@@ -226,6 +227,14 @@ fn no_credentials() -> String {
         variable = provider.key_variable(),
     )
 }
+
+/// What the model is told after the user refused something it wanted to
+/// run. The refusal is of that one thing: a real model, told only to stop
+/// and explain, left undone the half of the job that had nothing to do
+/// with it.
+pub(crate) const AFTER_REFUSAL: &str = "Do not try to get the same thing done another way. Go on with \
+    whatever else the user asked for that does not depend on it, and tell them what you wanted to do \
+    and why, so that they can decide.";
 
 /// Appended to every notice about a turn that failed.
 const NOT_RECORDED: &str = "This exchange is not part of the conversation.";
@@ -2137,10 +2146,7 @@ impl AiPanel {
             if !allowed.await.unwrap_or(false) {
                 this.update(cx, |this, cx| this.set_command_state(card, CommandState::Refused, cx))
                     .map_err(|_| gone())?;
-                return Err("The user did not allow this command. Do not try to get the same \
-                    thing done another way; say what you wanted to run and why, and let them \
-                    decide."
-                    .to_string());
+                return Err(format!("The user did not allow this command. {AFTER_REFUSAL}"));
             }
             let (_, saved) = this
                 .update(cx, |this, cx| {
@@ -2230,9 +2236,7 @@ impl AiPanel {
             if !allowed.await.unwrap_or(false) {
                 this.update(cx, |this, cx| this.set_command_state(card, CommandState::Refused, cx))
                     .map_err(|_| gone())?;
-                return Err("The user did not allow this call. Do not try to get the same thing \
-                    done another way; say what you wanted it for, and let them decide."
-                    .to_string());
+                return Err(format!("The user did not allow this call. {AFTER_REFUSAL}"));
             }
             this.update(cx, |this, cx| this.set_command_state(card, CommandState::Running, cx))
                 .map_err(|_| gone())?;
@@ -4571,6 +4575,15 @@ mod tests {
 
         let requests = bodies(server);
         assert_eq!(requests.len(), 6);
+        // A refusal is of that command, not of the rest of the job.
+        assert_eq!(
+            tool_result(&requests, 5),
+            (
+                "The user did not allow this command. Do not try to get the same thing done another way. Go on with whatever else the user asked for that does not depend on it, and tell them what you wanted to do and why, so that they can decide."
+                    .to_string(),
+                true
+            )
+        );
         // It saw the assistant's edit, and the user's file as it is on disk.
         assert_eq!(
             tool_result(&requests, 2),
@@ -4584,7 +4597,6 @@ mod tests {
                 false
             )
         );
-        assert!(tool_result(&requests, 5).1);
         assert_eq!(folder.read("note.txt"), "written by something else\n");
         assert_eq!(folder.read("mine.txt"), "as saved\n");
         assert!(mine.read_with(cx, |editor, _| editor.buffer().is_dirty()));
