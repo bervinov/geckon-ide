@@ -161,8 +161,9 @@ pub fn definitions(has_folder: bool) -> Vec<Value> {
                 things outside the project or reaches the network unless the user asked \
                 for exactly that. The command gets no input and is stopped after two \
                 minutes, so it must not wait for a prompt or keep running like a server. \
-                It sees the files as they are on disk: changes the user has not saved \
-                are not there yet.",
+                It sees the files as they are on disk: the files you changed in this turn \
+                are saved first, and the answer says which; changes the user has not saved \
+                in other files are not there.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -221,10 +222,10 @@ pub fn definitions(has_folder: bool) -> Vec<Value> {
         ),
         json!({
             "name": SAVE_FILES,
-            "description": "Write files you changed to disk, so that what runs from the \
-                disk sees your changes: run_tests, run_command and debug all build from \
-                the files on disk. Without paths it saves every file you changed in this \
-                turn. The user still sees each change and can undo it in the editor; saving \
+            "description": "Write files you changed to disk. run_command, run_tests, \
+                measure and the debugger's start do this themselves before they run, so \
+                call it when you have changed files and there is nothing to run. Without \
+                paths it saves every file you changed in this turn. The user still sees each change and can undo it in the editor; saving \
                 does not take that away. A file that something else has changed on disk \
                 since it was opened is not saved, and the answer says so: ask the user \
                 about it.",
@@ -248,7 +249,8 @@ pub fn definitions(has_folder: bool) -> Vec<Value> {
                 not build. Cargo, Go, pytest and npm projects are known; of npm projects, \
                 those that test with Jest or node --test are read test by test, and the \
                 others' output is handed back as it is. It runs the files on \
-                disk, so save your edits with save_files first. The user is asked before \
+                disk; the files you changed in this turn are saved first, and the answer \
+                says which. The user is asked before \
                 the first run unless they have allowed it for good. Pass a filter to run \
                 only the tests whose names contain it, which is quicker while you work on \
                 one failure; run them all before you say you are done.",
@@ -279,8 +281,8 @@ fn measure_tool() -> Value {
             judging by eye whenever speed or memory is the point: to check that a change \
             made something faster, or that it did not make it slower. One run with `time` \
             proves nothing, because runs differ among themselves. To compare before and \
-            after an edit, measure first with save_as, make the change, save it, build if \
-            the program is built, then measure again with compare_to: the answer says for \
+            after an edit, measure first with save_as, make the change, build if \
+            the program is built (your edits are saved before the build runs), then measure again with compare_to: the answer says for \
             each number whether the difference is shown, that is, larger than chance \
             would make it, or not shown. When the old and the new can both be run (the old \
             program kept under another name, a flag, another script), give the other as \

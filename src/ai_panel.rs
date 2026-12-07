@@ -161,8 +161,10 @@ editing. Read a file before you edit it, unless it is the one attached. Each cha
 their editor immediately, in a tab, unsaved, and shows up in this panel as a diff with Keep and \
 Undo buttons. So do not repeat the changed code in your reply: once the edits are made, say in \
 a sentence or two what you changed, in which files, and anything they should check. Nothing is \
-written to disk until it is saved, by the user or by you with save_files; save when something \
-has to be built, run or tested from the disk. The user can still undo a saved change.
+written to disk until it is saved. What you run sees your edits all the same: run_command, \
+run_tests, measure and the debugger's start save the files you changed in this turn before \
+they run, and say so in their answer. save_files is for saving when there is nothing to run. \
+The user can still undo a saved change.
 
 The editor's language servers check the code as it stands in the editor, unsaved edits \
 included. After your edits their new errors and warnings come back to you with the result of \
@@ -174,20 +176,19 @@ returns. When no server covers a file these tools say so, and search_files is th
 
 With a folder open you can also run shell commands in it with run_command, to build the project \
 or run its tests. The user has to allow each command and sees it first, so run what the task \
-needs and no more. Commands see the files on disk, not the unsaved edits in the editor: save \
-your changes with save_files before you run something that depends on them.
+needs and no more. Commands see the files on disk: your own edits of this turn are saved \
+first, and what the user has not saved in other files is not there.
 
-When you change code that has tests, finish the job rather than hand it over untried: save your \
-edits, run the tests with run_tests, and if any fail, read the failures, find the cause (with \
-the debugger when it is not plain from the code), fix it, save and run them again, until they \
-pass. Do not weaken, skip or delete a test to make it pass unless the user asked for that, and \
+When you change code that has tests, finish the job rather than hand it over untried: run the \
+tests with run_tests, and if any fail, read the failures, find the cause (with the debugger \
+when it is not plain from the code), fix it and run them again, until they pass. Do not weaken, skip or delete a test to make it pass unless the user asked for that, and \
 say so if a test itself looks wrong. The tests can be run a limited number of times in one \
 turn; if they still fail by then, stop and tell the user what fails, what you found and what \
 you tried. Tests that failed before you started are worth telling apart from those you broke.
 
 When speed or memory is the point of a change, or a change may have cost some, measure rather \
 than judge by eye: the measure tool runs a command several times and says what it takes. \
-Measure before the change and keep the result under a name, make the change, save, build, and \
+Measure before the change and keep the result under a name, make the change, build, and \
 measure again against that name; or, when the old and the new can both be run, give both to \
 one call, which runs them in turn. Tell the user what it found, in its numbers. When it says \
 a difference is not shown, say that the change made no difference that could be measured; do \
@@ -2141,7 +2142,13 @@ impl AiPanel {
                     decide."
                     .to_string());
             }
-            this.update(cx, |this, cx| this.set_command_state(card, CommandState::Running, cx))
+            let (_, saved) = this
+                .update(cx, |this, cx| {
+                    // A command sees the disk, and is run to see the change.
+                    let saved = this.save_before_running(cx);
+                    this.set_command_state(card, CommandState::Running, cx);
+                    saved
+                })
                 .map_err(|_| gone())?;
             // Stopping the turn drops this task, and with it the command.
             let cancelled = Arc::new(AtomicBool::new(false));
@@ -2181,7 +2188,7 @@ impl AiPanel {
             let output = if output.trim().is_empty() { "(It printed nothing.)" } else { &output };
             // A failing build is an answer, not a broken tool: it goes back as
             // a normal result.
-            Ok(format!("{status}\n{output}"))
+            Ok(format!("{status}\n{saved}{output}"))
         }))
     }
 
@@ -4500,6 +4507,90 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_command_sees_what_the_assistant_changed(cx: &mut TestAppContext) {
+        use crate::project::testing::TempProject;
+        cx.executor().allow_parking();
+        let folder = TempProject::new(&[("note.txt", "one\n"), ("mine.txt", "as saved\n")]);
+        let edit = |id: &str, old: &str, new: &str| tool_call(id, tools::EDIT_FILE, json!({"path": "note.txt", "old_text": old, "new_text": new}));
+        let (url, server) = serve(vec![
+            edit("t1", "one", "two"),
+            tool_call("t2", tools::RUN_COMMAND, json!({"command": "cat note.txt mine.txt"})),
+            edit("t3", "two", "three"),
+            tool_call("t4", tools::RUN_COMMAND, json!({"command": "cat note.txt"})),
+            tool_call("t5", tools::RUN_COMMAND, json!({"command": "true"})),
+            answer("Done."),
+        ]);
+        let project = cx.new(|_| Project::new());
+        // The user has a file of their own open, with text not saved.
+        let mine = project.update(cx, |project, cx| {
+            project.set_root(&folder.root, cx).unwrap();
+            project.open(&folder.path("mine.txt"), cx).unwrap()
+        });
+        mine.update(cx, |editor, cx| editor.apply_edit(0..0, "not saved, ", cx));
+        let panel = cx.new(|cx| {
+            let mut panel = AiPanel::new(project.clone(), cx);
+            panel.connect = Box::new(move || Some(test_client(url.clone())));
+            panel
+        });
+        panel.update(cx, |panel, cx| {
+            panel.input.update(cx, |input, cx| input.set_text("Count on", cx));
+            panel.submit(cx);
+        });
+        let wait = |cx: &mut TestAppContext| -> Option<usize> {
+            for _ in 0..1000 {
+                cx.run_until_parked();
+                let waiting = panel.read_with(cx, |panel, _| {
+                    let asking = |entry: &Entry| matches!(entry, Entry::Command(card) if matches!(card.state, CommandState::Asking(_)));
+                    (panel.entries.iter().position(asking), panel.pending.is_none())
+                });
+                match waiting {
+                    (Some(card), _) => return Some(card),
+                    (None, true) => return None,
+                    (None, false) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            panic!("the turn neither asked nor finished");
+        };
+
+        // Nothing is written while the command waits for the user's answer.
+        let first = wait(cx).expect("the first command should ask");
+        assert_eq!(folder.read("note.txt"), "one\n");
+        panel.update(cx, |panel, cx| panel.answer_command(first, true, cx));
+
+        // Something else writes the file while the second command waits:
+        // the assistant's text is not put over it.
+        let second = wait(cx).expect("the second command should ask");
+        assert_eq!(folder.read("note.txt"), "two\n");
+        folder.write("note.txt", "written by something else\n");
+        panel.update(cx, |panel, cx| panel.answer_command(second, true, cx));
+
+        // A command the user refuses saves nothing either.
+        let third = wait(cx).expect("the third command should ask");
+        panel.update(cx, |panel, cx| panel.answer_command(third, false, cx));
+        assert_eq!(wait(cx), None);
+
+        let requests = bodies(server);
+        assert_eq!(requests.len(), 6);
+        // It saw the assistant's edit, and the user's file as it is on disk.
+        assert_eq!(
+            tool_result(&requests, 2),
+            ("The command succeeded.\nSaved before this ran, so that it saw your edits: note.txt.\ntwo\nas saved\n".to_string(), false)
+        );
+        assert_eq!(
+            tool_result(&requests, 4),
+            (
+                "The command succeeded.\nThis ran without some of your edits. note.txt was not saved: something else has changed it on disk since it was opened. Ask the user which version to keep.\nwritten by something else\n"
+                    .to_string(),
+                false
+            )
+        );
+        assert!(tool_result(&requests, 5).1);
+        assert_eq!(folder.read("note.txt"), "written by something else\n");
+        assert_eq!(folder.read("mine.txt"), "as saved\n");
+        assert!(mine.read_with(cx, |editor, _| editor.buffer().is_dirty()));
+    }
+
+    #[gpui::test]
     fn a_command_runs_only_once_the_user_allows_it(cx: &mut TestAppContext) {
         use crate::project::testing::TempProject;
         let folder = TempProject::new(&[("a.txt", "old\n")]);
@@ -4594,10 +4685,11 @@ mod tests {
         let (url, server) = serve(vec![
             tool_call("t1", tools::RUN_TESTS, json!({})),
             edit("t2", "values.len() as i32 + 1", "values.len() as i32"),
-            edit("t3", "iter().min()", "iter().max()"),
-            // Forgetting to save: the tests still see the old code, and say so.
-            tool_call("t4", tools::RUN_TESTS, json!({"filter": "average"})),
-            tool_call("t5", tools::SAVE_FILES, json!({})),
+            // It never saves: the tests save what it changed before they run.
+            tool_call("t3", tools::RUN_TESTS, json!({"filter": "average"})),
+            edit("t4", "iter().min()", "iter().max()"),
+            tool_call("t5", tools::RUN_TESTS, json!({})),
+            // With nothing changed since, nothing is saved and nothing said of it.
             tool_call("t6", tools::RUN_TESTS, json!({})),
             answer("Both functions are fixed and the tests pass."),
         ]);
@@ -4637,10 +4729,9 @@ mod tests {
         assert!(first.contains("FAILED tests::average_of_three  at src/lib.rs:16\n  assertion `left == right` failed\n    left: 3\n   right: 4\n"), "{first}");
         assert!(first.contains("FAILED tests::largest_of_three  at src/lib.rs:21\n"), "{first}");
 
-        let (unsaved, _) = tool_result(&requests, 4);
-        assert!(unsaved.starts_with("1 of 1 tests failed.\n"), "{unsaved}");
-        assert!(unsaved.ends_with("These files have changes that are not saved, so the tests did not see them: src/lib.rs. Save them with save_files and run the tests again.\n"), "{unsaved}");
-        assert_eq!(tool_result(&requests, 5), ("Saved src/lib.rs.".to_string(), false));
+        let saved = "\nSaved before this ran, so that it saw your edits: src/lib.rs.\n";
+        assert_eq!(tool_result(&requests, 3), (format!("The 1 test passed.{saved}"), false));
+        assert_eq!(tool_result(&requests, 5), (format!("All 2 tests passed.{saved}"), false));
         assert_eq!(tool_result(&requests, 6), ("All 2 tests passed.".to_string(), false));
         assert!(folder.read("src/lib.rs").contains("total / (values.len() as i32)\n"));
         assert!(folder.read("src/lib.rs").contains("*values.iter().max().unwrap()"));
@@ -4657,9 +4748,11 @@ mod tests {
                 .collect();
             assert_eq!(cards, [
                 ("Tests  ›  cargo test --no-fail-fast", "2 of 2 tests failed."),
-                ("Tests  ›  cargo test --no-fail-fast 'average'  ·  run 2", "1 of 1 tests failed."),
+                ("Tests  ›  cargo test --no-fail-fast 'average'  ·  run 2", "The 1 test passed."),
                 ("Saved  ›  src/lib.rs", "Written to disk"),
                 ("Tests  ›  cargo test --no-fail-fast  ·  run 3", "All 2 tests passed."),
+                ("Saved  ›  src/lib.rs", "Written to disk"),
+                ("Tests  ›  cargo test --no-fail-fast  ·  run 4", "All 2 tests passed."),
             ]);
         });
     }
@@ -4677,7 +4770,7 @@ mod tests {
         let (url, server) = serve(vec![
             measure("t1", json!({"command": "sh work.sh", "runs": 4, "save_as": "before"})),
             tool_call("t2", tools::EDIT_FILE, json!({"path": "pause.txt", "old_text": "0.3", "new_text": "0.03"})),
-            // Forgetting to save: what is measured is still the old file, and it is told so.
+            // It does not save: the measurement saves what it changed before it runs.
             measure("t3", json!({"command": "sh work.sh", "runs": 4, "compare_to": "before"})),
             tool_call("t4", tools::SAVE_FILES, json!({})),
             measure("t5", json!({"command": "sh work.sh", "runs": 4, "compare_to": "before"})),
@@ -4736,15 +4829,21 @@ mod tests {
         assert!(before.contains("\ntime       median ") && before.contains("\nprocessor  median ") && before.contains("\nmemory     median "), "{before}");
         assert!(before.ends_with("Kept as \"before\", to compare a later measurement to with compare_to.\n"), "{before}");
 
+        // The change shows at once: no run of the new is as slow as any of the old.
+        let in_time = |told: &str| told.lines().skip_while(|line| !line.starts_with("Against ")).find(|line| line.starts_with("time ")).unwrap_or_default().to_string();
         let (unsaved, is_error) = tool_result(&requests, 3);
         assert!(!is_error && unsaved.contains("\nAgainst \"before\", 4 runs of: sh work.sh\n"), "{unsaved}");
-        assert!(unsaved.ends_with("These files have changes that are not saved, so what was measured did not see them: pause.txt. Save them with save_files, build again if the program is built, and measure again.\n"), "{unsaved}");
+        assert!(in_time(&unsaved).ends_with("% less: shown (by chance 1 time in 35)"), "{unsaved}");
+        assert!(
+            unsaved.ends_with("Saved before this ran, so that it saw your edits: pause.txt.\nA program built from them was not built again by this: if that is what was measured, build it and measure again.\n"),
+            "{unsaved}"
+        );
+        assert_eq!(tool_result(&requests, 4), ("Nothing needed saving.".to_string(), false));
 
-        // Saved, the change shows: no run of the new is as slow as any of the old.
+        // With nothing unsaved, nothing is said of saving.
         let (after, is_error) = tool_result(&requests, 5);
-        let in_time = |told: &str| told.lines().skip_while(|line| !line.starts_with("Against ")).find(|line| line.starts_with("time ")).unwrap_or_default().to_string();
         assert!(!is_error && in_time(&after).ends_with("% less: shown (by chance 1 time in 35)"), "{after}");
-        assert!(!after.contains("not saved") && !after.contains("Kept as"), "{after}");
+        assert!(!after.contains("Saved") && !after.contains("built again") && !after.contains("Kept as"), "{after}");
 
         assert_eq!(
             tool_result(&requests, 6),

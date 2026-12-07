@@ -23,7 +23,7 @@ yours too.
 
 ## Where geckon stands
 
-About 61,800 lines of Rust on GPUI, 445 tests, and 25 more that are run by
+About 62,000 lines of Rust on GPUI, 447 tests, and 25 more that are run by
 hand: the ones that need a real language server or debugger, and the
 measurements.
 
@@ -33,7 +33,7 @@ measurements.
 | Languages | tree-sitter colours for 14 languages; LSP for Rust, Go, C/C++, Python, TypeScript: completion, hover, rename, format, quick fixes, references, problems list | language extensions |
 | Git | changes, side-by-side diff, commit of files or single changes, discard or revert one change, branches, push/pull/fetch and fetch in the background, blame, history of the branch and of a file, a graph of every branch, merge conflicts, rebase with its conflicts, interactive rebase, stash | stopping at a commit to change it in a rebase |
 | Debugging | DAP with LLDB: breakpoints with conditions and hit counts, stepping, variables, run to cursor, stdin | other adapters tested for real |
-| AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), saving its own edits, the tests run and their failures read (Cargo, Go, pytest, Jest, node --test; other npm runners as text) with a cap per turn, measuring a command before and after a change and saying whether the difference is real, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching; the models of Anthropic, OpenAI and DeepSeek, each with its own key | checks against a real model; other providers, and servers that only speak like OpenAI |
+| AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), saving its own edits, the tests run and their failures read (Cargo, Go, pytest, Jest, node --test; other npm runners as text) with a cap per turn, measuring a command before and after a change and saying whether the difference is real, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching; what it runs sees its own edits, saved first; the models of Anthropic, OpenAI and DeepSeek, each with its own key; one job done by DeepSeek's real model | the rest of the trial with a real model, and any of it with OpenAI's or Claude's; other providers, and servers that only speak like OpenAI |
 | App | settings file and screen, start screen, own keys, themes, session, terminal, benchmark harness, headless measurements, a trial of the assistant with a real model, recovery of unsaved text, crash log, optional auto-save | updates, signing |
 
 ## What the survey found
@@ -1243,7 +1243,7 @@ What is left, and why:
   own marks, as `scripts/bench.sh` has for geckon.
 - A measurement is forgotten when the conversation ends or geckon closes.
 
-### 19. A trial with a real model (built 2026-12-06; the run is yours)
+### 19. A trial with a real model (built 2026-12-06; first run 2026-12-07, one job with DeepSeek)
 
 Why: stages 7, 8 and 18 each end with the same line, "not tried with a real
 model". Every test of the agent plays a made-up model that calls the tools
@@ -1302,16 +1302,17 @@ Built:
 
 What is left, and why:
 
-- The run itself, which is yours: `scripts/trial.sh`, or
-  `GECKON_TRIAL_JOBS=fix scripts/trial.sh` first. The Keychain may ask to
-  let the build read the key. Then the report is read, and what the model
-  did not do by itself becomes the next change to the prompt or the tools.
+- The first run was made on 2026-12-07, the `fix` job with DeepSeek's
+  model; stage 21 is what its report led to. The other three jobs, and
+  any of them with another model, are still yours: `scripts/trial.sh`.
+  Each report is read, and what the model did not do by itself becomes
+  the next change to the prompt or the tools.
 - The debugger is not in the trial: it is the window's, and the trial has
   no window. A job for it needs the debugger made without one.
 - Four jobs show how one model behaves on four jobs. They are a look, not
   a score.
 
-### 20. Other models: Claude's, OpenAI's, DeepSeek's (done 2026-12-07; the first real request is yours)
+### 20. Other models: Claude's, OpenAI's, DeepSeek's (done 2026-12-07; DeepSeek tried for real the same day, OpenAI not yet)
 
 Why: asked for by the user on 2026-12-07, who has a DeepSeek key and no
 Anthropic one at hand, so that the trial of stage 19, and geckon's
@@ -1406,7 +1407,9 @@ design in words; none of its code, which is GPL):
 
 Not known until a real request is made:
 
-- Whether OpenAI and DeepSeek take every field as written. The documents
+- DeepSeek took every field as written, on 2026-12-07: eight requests
+  of one job, tool calls, their results and its reasoning included (see
+  stage 21). Whether OpenAI does is still not known. The documents
   were read; the last event of a Responses stream was not seen word for
   word, and the code takes the items from the events before it, or from
   the last one if they come only there.
@@ -1414,6 +1417,86 @@ Not known until a real request is made:
   written for Claude. The trial's report is where that shows.
 - `deepseek-v4-pro` takes no pictures; a picture sent to it is refused by
   DeepSeek, not by geckon.
+
+### 21. What the first real run showed (done 2026-12-07)
+
+Why: stage 19 ends with "the report is read, and what the model did not do
+by itself becomes the next change to the prompt or the tools". The user
+made that run on 2026-12-07: the `fix` job with `deepseek-v4-pro`, their
+own key, `target/trial/20261207-131744.md`.
+
+What it showed:
+
+- It works. 8 requests in 19 seconds, none refused: DeepSeek took the
+  conversation as `src/ai/chat.rs` writes it, tool calls and their results
+  included, two calls in one answer twice, and its own reasoning handed
+  back with every later request (it answers 400 without). 42.6k tokens
+  sent, 37.0k of them read from its cache, 592 answered. The model found
+  both bugs, fixed them and ran the tests until they passed.
+- One thing went wrong, and it is geckon's: after its two edits the model
+  ran the tests without saving. The run cost a build and a request, told
+  it nothing new, and counted against the turn's ten runs; only then did
+  it save and run again. The prompt says to save first in three places
+  and the tool's description says it once more. Words did not do it.
+- The report is hard to read where the model made two calls at once: both
+  calls are listed and then both results, so which result is whose has to
+  be worked out.
+- The trial without a key spoke of a field to paste it into. Put right the
+  same day, before this stage (`0f9ed36`).
+
+Plan:
+
+- What the assistant runs sees what the assistant wrote. `run_tests`,
+  `measure` and `run_command` save the files the assistant changed in the
+  turn before they run, once the user has allowed the run, and say which
+  in their answer. Why a tool and not more words: the save needs no leave
+  of the user's as it is (`save_files` asks nothing), so nothing is given
+  away, and a run that cannot see the change it is there to check is never
+  what was meant. Only the assistant's own edits of the turn: a file the
+  user has unsaved and the assistant did not touch stays as it is. A file
+  that cannot be saved (changed on disk meanwhile, or without a name) is
+  still left alone and still said to be, as before.
+- `measure` adds that a program built from those files is not built again
+  by it: a measurement of a stale build reads as "no difference", which is
+  the one answer that must not be wrong.
+- `save_files` stays, for saving with nothing to run. The prompt and the
+  tools' descriptions say what is now so, in fewer words than before.
+- The report puts each result under its own call.
+- Under test: the turn that forgot to save now passes at the second run of
+  the tests, not the third, and is told what was saved; the same for a
+  measurement and for a command; a file changed on disk meanwhile is not
+  saved and the answer says so.
+
+Not in this stage, and why: the other three jobs with DeepSeek, and any
+job with OpenAI, are requests that cost money and are the user's to make.
+
+Done, 2026-12-07:
+
+| Part | What it does | Why |
+|---|---|---|
+| `save_before_running` in `src/ai_panel/finishing.rs` | Saves the files the assistant changed in the turn and has not saved, and gives a line for the model: which were saved, which were not and why | One place for the four tools that run something |
+| `run_tests`, `measure`, `run_command`, the debugger's start | Call it once the user has allowed the run, and put its line in their answer. A run the user refuses saves nothing | The run is there to try the change; before leave is given nothing should be written |
+| `measure` | Adds that a program built from those files was not built again | A stale build measures as "no difference" |
+| The prompt and four tool descriptions | Say that what is run sees the assistant's edits, and that `save_files` is for when there is nothing to run. The three places that told the model to save first are gone | Fewer words, and none that the tools now contradict |
+| `steps` in `src/ai_panel/trial.rs` | Lists each result under its own call, found by the call's id | Two calls in one answer were listed before both their results |
+
+Checked: 447 tests, 2 of them new, none making a request that costs
+anything. The turn with real cargo that used to forget to save now passes
+at its second run and is told what was saved; a measurement shows the
+change at once; a command sees the assistant's edit and not the user's
+unsaved text in another file, which stays unsaved; a file something else
+wrote meanwhile is not written over and the answer says so; a refused
+command saves nothing. Rehearsed with the release build against the local
+stand-in for DeepSeek, the `fix` job as the real model did it but for the
+save: 5 requests where the real run took 8 (it also read more), the tests
+passing at the second run, nothing wrong with any request.
+
+What is left, and why:
+
+- Whether a real model now does the job in fewer requests is seen at the
+  next real run, which is the user's: the same command as before.
+- The debugger's start saves too, by the same line of code, but no test
+  runs it: the tests of the debugger need a real one and are run by hand.
 
 ## Left out on purpose
 

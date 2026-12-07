@@ -649,19 +649,22 @@ pub fn report(outcomes: &[Outcome], model: &str, token_limit: u64) -> String {
     text
 }
 
-/// The calls of a turn in order, each with what it was made with and what
-/// came back, and what the model said in between; not what it said last,
-/// `answer`, which the report gives whole.
+/// The calls of a turn in order, each with what it was made with and, under
+/// it, what came back; and what the model said in between; not what it said
+/// last, `answer`, which the report gives whole.
 fn steps(messages: &[Value], answer: &str) -> String {
     let indented = |text: &str| text.trim_end().replace('\n', "\n   ");
+    // A model may make several calls in one answer, and their results then
+    // come together in the next message: each is found by its call's id.
+    let blocks = |message: &'_ Value| message["content"].as_array().cloned().unwrap_or_default();
+    let results: Vec<Value> = messages.iter().flat_map(blocks).filter(|block| block["type"] == "tool_result").collect();
     let mut text = String::new();
     let mut number = 0;
     // Skips the user's own message, which opens the turn.
-    for message in messages.iter().skip(1) {
-        let blocks = message["content"].as_array().map(Vec::as_slice).unwrap_or_default();
-        for block in blocks {
+    for message in messages.iter().skip(1).filter(|message| message["role"] == "assistant") {
+        for block in blocks(message) {
             match block["type"].as_str() {
-                Some("text") if message["role"] == "assistant" => {
+                Some("text") => {
                     let said = block["text"].as_str().unwrap_or_default().trim();
                     if !said.is_empty() && said != answer.trim() {
                         text.push_str(&format!("   It said: {}\n", indented(&clip(said, SHOWN_REMARK))));
@@ -671,15 +674,16 @@ fn steps(messages: &[Value], answer: &str) -> String {
                     number += 1;
                     let input = block["input"].to_string();
                     text.push_str(&format!("{number}. `{}` {}\n", block["name"].as_str().unwrap_or_default(), clip(&input, SHOWN_INPUT)));
-                }
-                Some("tool_result") => {
-                    let result = match &block["content"] {
-                        Value::String(result) => result.clone(),
+                    let Some(result) = results.iter().find(|result| result["tool_use_id"] == block["id"]) else {
+                        continue;
+                    };
+                    let came = match &result["content"] {
+                        Value::String(came) => came.clone(),
                         Value::Array(parts) => parts.iter().filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join("\n"),
                         _ => String::new(),
                     };
-                    let mark = if block["is_error"] == true { "an error: " } else { "" };
-                    text.push_str(&format!("   → {mark}{}\n", indented(&clip(result.trim(), SHOWN_RESULT))));
+                    let mark = if result["is_error"] == true { "an error: " } else { "" };
+                    text.push_str(&format!("   → {mark}{}\n", indented(&clip(came.trim(), SHOWN_RESULT))));
                 }
                 _ => {}
             }
@@ -690,7 +694,26 @@ fn steps(messages: &[Value], answer: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn each_result_is_listed_under_its_own_call() {
+        let call = |id: &str, path: &str| json!({"type": "tool_use", "id": id, "name": "read_file", "input": {"path": path}});
+        let result = |id: &str, came: &str| json!({"type": "tool_result", "tool_use_id": id, "content": came});
+        let messages = [
+            json!({"role": "user", "content": [{"type": "text", "text": "Look."}]}),
+            // Two calls in one answer, and their results the other way round.
+            json!({"role": "assistant", "content": [{"type": "text", "text": "Both at once."}, call("a", "one.txt"), call("b", "two.txt")]}),
+            json!({"role": "user", "content": [result("b", "second"), result("a", "first")]}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "Done."}]}),
+        ];
+        assert_eq!(
+            steps(&messages, "Done."),
+            "   It said: Both at once.\n1. `read_file` {\"path\":\"one.txt\"}\n   → first\n2. `read_file` {\"path\":\"two.txt\"}\n   → second\n"
+        );
+    }
 
     #[test]
     fn a_trial_without_a_key_says_where_one_may_come_from() {

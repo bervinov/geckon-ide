@@ -191,18 +191,20 @@ impl AiPanel {
                 this.update(cx, |this, cx| this.set_command_state(card, CommandState::Refused, cx)).map_err(|_| gone())?;
                 return Err("The user did not allow the program to be debugged. Do not try to get the same thing done another way; say what you wanted to look at and why, and let them decide.".to_string());
             }
-            let settled = this
+            let (saved, settled) = this
                 .update(cx, |this, cx| {
+                    // The program is built from the disk before it is run.
+                    let (_, saved) = this.save_before_running(cx);
                     this.set_command_state(card, CommandState::Running, cx);
                     this.place_breakpoints(&debugger, wanted, cx);
                     this.debug_mark = debugger.read(cx).output_mark();
                     debugger.update(cx, |debugger, cx| debugger.start(Some(launch.name.clone()), cx));
-                    this.settled(debugger.clone(), cx)
+                    (saved, this.settled(debugger.clone(), cx))
                 })
                 .map_err(|_| gone())?;
             let report = settled.await;
             this.update(cx, |this, cx| this.finish_debug_card(card, &report, cx)).ok();
-            Ok(report)
+            Ok(format!("{saved}{report}"))
         })
     }
 

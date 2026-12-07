@@ -75,8 +75,6 @@ impl AiPanel {
             },
             None => None,
         };
-        let unsaved = self.unsaved_edits(cx);
-
         let (allow, allowed) = oneshot::channel();
         let against = match (&compare_to, &other) {
             (Some(name), _) => format!("against \"{name}\""),
@@ -97,7 +95,14 @@ impl AiPanel {
                 this.update(cx, |this, cx| this.set_command_state(card, CommandState::Refused, cx)).map_err(|_| gone())?;
                 return Err("The user did not allow this measurement. Do not try to get the same thing done another way; say what you wanted to measure and why, and let them decide.".to_string());
             }
-            this.update(cx, |this, cx| this.set_command_state(card, CommandState::Running, cx)).map_err(|_| gone())?;
+            let (saved, saved_note) = this
+                .update(cx, |this, cx| {
+                    // What is measured is what was just changed.
+                    let saved = this.save_before_running(cx);
+                    this.set_command_state(card, CommandState::Running, cx);
+                    saved
+                })
+                .map_err(|_| gone())?;
             // Stopping the turn drops this task, and with it the runs.
             let cancelled = Arc::new(AtomicBool::new(false));
             let _guard = CancelOnDrop(cancelled.clone());
@@ -138,11 +143,10 @@ impl AiPanel {
             if let Some(name) = &save_as {
                 told.push_str(&format!("Kept as \"{name}\", to compare a later measurement to with compare_to.\n"));
             }
-            if !unsaved.is_empty() {
-                told.push_str(&format!(
-                    "These files have changes that are not saved, so what was measured did not see them: {}. Save them with save_files, build again if the program is built, and measure again.\n",
-                    unsaved.join(", ")
-                ));
+            told.push_str(&saved_note);
+            if !saved.is_empty() {
+                // A stale build measures as "no difference", wrongly.
+                told.push_str("A program built from them was not built again by this: if that is what was measured, build it and measure again.\n");
             }
             this.update(cx, |this, cx| {
                 this.set_command_state(card, CommandState::Finished { output: report.shown, status: report.headline }, cx);
