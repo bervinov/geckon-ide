@@ -111,7 +111,9 @@ Each step says what to do, then what to look at. Keys are the defaults.
 
 ## 5. Assistant (5 min; costs a few cents of API use)
 
-24. Cmd-L. **Look:** the panel, where the key goes if it is not set.
+24. Cmd-L. **Look:** the panel, where the key goes if it is not set, and
+    whose key it asks for: the provider's of the model in the settings
+    (Cmd-, and "AI model" goes through Claude's, GPT's and DeepSeek's).
 25. Ask it to add a comment to two files. **Look:** the cards for each edit,
     the "Review changes" link; Cmd-Shift-R and go through the review with
     `y`, `u`, `]`.

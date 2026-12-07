@@ -213,9 +213,18 @@ Reply in the language the user writes in.";
 /// model has seen. No file can have this name.
 const PROJECT_INSTRUCTIONS: &str = "\0project instructions";
 
-const NO_CREDENTIALS: &str = "There is no API key yet. Paste your Anthropic API key into the \
-field below and press Enter; it is kept in the macOS Keychain. The ANTHROPIC_API_KEY \
-environment variable works too, if geckon is started from a shell that has it.";
+/// What is said when the provider of the model in force has no key yet.
+fn no_credentials() -> String {
+    let provider = ai::provider();
+    format!(
+        "There is no {name} API key yet, and {model} is {name}'s model. Paste the key into the field \
+         below and press Enter; it is kept in the macOS Keychain. The {variable} environment variable \
+         works too, if geckon is started from a shell that has it.",
+        name = provider.name(),
+        model = ai::model(),
+        variable = provider.key_variable(),
+    )
+}
 
 /// Appended to every notice about a turn that failed.
 const NOT_RECORDED: &str = "This exchange is not part of the conversation.";
@@ -642,8 +651,9 @@ impl AiPanel {
             key_input,
             asking_for_key: false,
             focus_request: None,
-            store_key: Box::new(crate::keychain::store_api_key),
-            remove_key: Box::new(crate::keychain::remove_api_key),
+            // The key asked for is that of the provider whose model is in force.
+            store_key: Box::new(|key| crate::keychain::store_api_key(ai::provider(), key)),
+            remove_key: Box::new(|| crate::keychain::remove_api_key(ai::provider())),
             scroll: ScrollHandle::new(),
             code_colors: RefCell::default(),
             attachments: Vec::new(),
@@ -1055,7 +1065,7 @@ impl AiPanel {
         }
         // The question stays in the prompt, to be sent once there is a key.
         let Some(client) = (self.connect)() else {
-            self.notice(NO_CREDENTIALS, true);
+            self.notice(&no_credentials(), true);
             self.show_key_field(true, cx);
             return;
         };
@@ -1203,8 +1213,10 @@ impl AiPanel {
     /// Shows or hides the field for the API key, and moves the keyboard with it.
     fn show_key_field(&mut self, show: bool, cx: &mut Context<Self>) {
         self.asking_for_key = show;
-        self.key_input
-            .update(cx, |input, cx| input.set_buffer(Buffer::new(), cx));
+        self.key_input.update(cx, |input, cx| {
+            input.set_buffer(Buffer::new(), cx);
+            input.set_placeholder(ai::provider().key_hint(), cx);
+        });
         let target = if show { &self.key_input } else { &self.input };
         self.focus_request = Some(target.clone());
         cx.notify();
@@ -1218,7 +1230,7 @@ impl AiPanel {
         }
         match (self.store_key)(&key) {
             Ok(()) => {
-                self.notice("The API key is saved in the Keychain.", false);
+                self.notice(&format!("The {} API key is saved in the Keychain.", ai::provider().name()), false);
                 self.show_key_field(false, cx);
                 self.submit(cx);
             }
@@ -1231,7 +1243,7 @@ impl AiPanel {
 
     fn remove_key(&mut self, cx: &mut Context<Self>) {
         match (self.remove_key)() {
-            Ok(()) => self.notice("The API key was removed from the Keychain.", false),
+            Ok(()) => self.notice(&format!("The {} API key was removed from the Keychain.", ai::provider().name()), false),
             Err(cause) => self.notice(&format!("The API key could not be removed: {cause}"), true),
         }
         self.show_key_field(false, cx);
@@ -1548,7 +1560,7 @@ impl AiPanel {
             return;
         }
         let Some(client) = (self.connect)() else {
-            self.fail(NO_CREDENTIALS);
+            self.fail(&no_credentials());
             cx.notify();
             return;
         };
@@ -3535,7 +3547,7 @@ impl Render for AiPanel {
                                 .gap_1()
                                 .text_size(px(11.))
                                 .text_color(rgb(DIM))
-                                .child("Anthropic API key. Enter saves it in the Keychain, Escape cancels.")
+                                .child(format!("{} API key. Enter saves it in the Keychain, Escape cancels.", ai::provider().name()))
                                 .child(
                                     div()
                                         .h(px(28.))
@@ -3732,6 +3744,64 @@ mod tests {
         panel.read_with(cx, |panel, _| {
             assert!(matches!(&panel.entries[card_index], Entry::Edit(card) if card.state == EditState::Undone));
         });
+    }
+
+    #[gpui::test]
+    fn the_model_edits_the_file_whichever_provider_it_is_of(cx: &mut TestAppContext) {
+        use ai::Provider;
+        use ai::testing::{chat_text_response, chat_tool_response, responses_text_response, responses_tool_response, test_client_of};
+        let edit = json!({"old_text": "a = 1", "new_text": "a = 2"});
+        for (provider, responses) in [
+            (Provider::DeepSeek, vec![chat_tool_response("call_1", tools::EDIT_FILE, edit.clone()), chat_text_response("Changed a to 2.")]),
+            (Provider::OpenAi, vec![responses_tool_response("call_1", tools::EDIT_FILE, edit.clone()), responses_text_response("Changed a to 2.")]),
+        ] {
+            let (url, server) = serve(responses);
+            let project = cx.new(|_| Project::new());
+            let editor = project.update(cx, |project, cx| project.add(Buffer::from_text("let a = 1;\nlet b = 1;\n"), cx));
+            let panel = cx.new(|cx| {
+                let mut panel = AiPanel::new(project, cx);
+                panel.connect = Box::new(move || Some(test_client_of(provider, url.clone())));
+                panel
+            });
+            ask(&panel, "Set a to 2", cx);
+
+            assert_eq!(file_text(&editor, cx), "let a = 2;\nlet b = 1;\n", "{provider:?}");
+            let requests = bodies(server);
+            assert_eq!(requests.len(), 2, "{provider:?}");
+            // The second request hands back the call, the reasoning before
+            // it and what the edit came to, each in the provider's own words.
+            match provider {
+                Provider::DeepSeek => {
+                    assert_eq!(requests[0]["tools"][0]["function"]["name"], tools::EDIT_FILE);
+                    let messages = requests[1]["messages"].as_array().unwrap();
+                    let called = messages.iter().find(|message| message["role"] == "assistant").unwrap();
+                    assert_eq!(called["reasoning_content"], "It needs a tool.");
+                    assert_eq!(called["tool_calls"][0]["function"]["name"], tools::EDIT_FILE);
+                    assert_eq!(messages.last().unwrap(), &json!({"role": "tool", "tool_call_id": "call_1", "content": "Applied."}));
+                }
+                _ => {
+                    assert_eq!(requests[0]["tools"][0]["name"], tools::EDIT_FILE);
+                    let input = requests[1]["input"].as_array().unwrap();
+                    let kinds: Vec<&str> = input.iter().map(|item| item["type"].as_str().unwrap_or("message")).collect();
+                    assert_eq!(kinds, ["message", "reasoning", "function_call", "function_call_output"]);
+                    assert_eq!(input[1]["encrypted_content"], "sealed");
+                    assert_eq!(input[3], json!({"type": "function_call_output", "call_id": "call_1", "output": "Applied."}));
+                }
+            }
+            panel.read_with(cx, |panel, _| {
+                // The conversation is kept as it always is, whoever answered.
+                assert_eq!(panel.history.len(), 4, "{provider:?}");
+                assert_eq!(panel.history[1]["content"][0]["type"], "reasoning");
+                assert_eq!(panel.history[1]["content"][0]["of"], provider.key());
+                assert_eq!(panel.history[2]["content"][0]["type"], "tool_result");
+                let mut answers = panel.entries.iter().filter_map(|entry| match entry {
+                    Entry::Assistant(text) => Some(text.as_str()),
+                    _ => None,
+                });
+                assert_eq!(answers.next_back(), Some("Changed a to 2."));
+                assert!(panel.entries.iter().any(|entry| matches!(entry, Entry::Edit(_))));
+            });
+        }
     }
 
     /// A response in which the model calls one tool.

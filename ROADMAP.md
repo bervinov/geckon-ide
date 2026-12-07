@@ -16,11 +16,14 @@ with launch counted from what the system takes for any window (stage 17).
 Stage 10, a test panel for the user, is done. Stage 18, the agent measuring
 its own change before and after, is done. Stage 19, a trial of the agent
 with a real model, is built and rehearsed; running it is yours
-(`scripts/trial.sh`), since it spends on your key.
+(`scripts/trial.sh`), since it spends on your key. Stage 20, the assistant
+on OpenAI's and DeepSeek's models as well as Claude's, is done in code and
+rehearsed against local stand-ins; the first real request to either is
+yours too.
 
 ## Where geckon stands
 
-About 60,300 lines of Rust on GPUI, 426 tests, and 25 more that are run by
+About 61,800 lines of Rust on GPUI, 444 tests, and 25 more that are run by
 hand: the ones that need a real language server or debugger, and the
 measurements.
 
@@ -30,7 +33,7 @@ measurements.
 | Languages | tree-sitter colours for 14 languages; LSP for Rust, Go, C/C++, Python, TypeScript: completion, hover, rename, format, quick fixes, references, problems list | language extensions |
 | Git | changes, side-by-side diff, commit of files or single changes, discard or revert one change, branches, push/pull/fetch and fetch in the background, blame, history of the branch and of a file, a graph of every branch, merge conflicts, rebase with its conflicts, interactive rebase, stash | stopping at a commit to change it in a rebase |
 | Debugging | DAP with LLDB: breakpoints with conditions and hit counts, stepping, variables, run to cursor, stdin | other adapters tested for real |
-| AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), saving its own edits, the tests run and their failures read (Cargo, Go, pytest, Jest, node --test; other npm runners as text) with a cap per turn, measuring a command before and after a change and saying whether the difference is real, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching | checks against a real model |
+| AI | chat with tools (read, edit, create, list, search, run a command, problems, definition, references, MCP), problems an edit caused handed back, approval of commands, checkpoints that last, review of its changes change by change, the debugger (breakpoints, stops, values, steps), saving its own edits, the tests run and their failures read (Cargo, Go, pytest, Jest, node --test; other npm runners as text) with a cap per turn, measuring a command before and after a change and saying whether the difference is real, compaction, token counts, inline edit, Tab suggestions, project rules, prompt caching; the models of Anthropic, OpenAI and DeepSeek, each with its own key | checks against a real model; other providers, and servers that only speak like OpenAI |
 | App | settings file and screen, start screen, own keys, themes, session, terminal, benchmark harness, headless measurements, a trial of the assistant with a real model, recovery of unsaved text, crash log, optional auto-save | updates, signing |
 
 ## What the survey found
@@ -1307,6 +1310,110 @@ What is left, and why:
   no window. A job for it needs the debugger made without one.
 - Four jobs show how one model behaves on four jobs. They are a look, not
   a score.
+
+### 20. Other models: Claude's, OpenAI's, DeepSeek's (done 2026-12-07; the first real request is yours)
+
+Why: asked for by the user on 2026-12-07, who has a DeepSeek key and no
+Anthropic one at hand, so that the trial of stage 19, and geckon's
+assistant altogether, was out of reach. An editor whose assistant talks to
+one company's models is also a smaller thing than one that takes the model
+the user has.
+
+Plan:
+
+- The model is still one setting, `ai_model`, and its name says whose it
+  is: `claude-…` Anthropic's, `gpt-…` and `o…` OpenAI's, `deepseek-…`
+  DeepSeek's. `ai_provider` says it outright for a name that does not, and
+  `ai_base_url` sends the requests to another address that speaks the same
+  way. The settings screen offers the known models in turn; the file takes
+  any name.
+- A key for each, kept apart in the Keychain, with `OPENAI_API_KEY` and
+  `DEEPSEEK_API_KEY` read from the environment as `ANTHROPIC_API_KEY` is.
+  The panel asks for the key of the provider in force and removes that one.
+- Three ways of speaking, one conversation. The panel keeps the
+  conversation as it does now, in the shape of Anthropic's Messages, and
+  nothing in the panel changes; the client turns it into the other two
+  shapes on the way out and turns the answer back on the way in:
+  - Chat Completions for DeepSeek (`POST /chat/completions`): tool calls
+    and their results as messages of their own, pictures as data URLs,
+    and the model's reasoning sent back with every later request, which
+    DeepSeek demands when tools are offered and answers 400 without.
+  - Responses for OpenAI (`POST /v1/responses`), because its current
+    models call tools only there: the conversation as a list of items,
+    nothing stored on OpenAI's side, and the reasoning items sent back
+    sealed as they came.
+- Reasoning is kept in the conversation marked with whose it is, and left
+  out of a request to anyone else: a model changed in the middle of a
+  conversation must not be sent another's.
+- The small model that suggests how a line goes on is each provider's own
+  small one, asked not to reason first.
+- The trial of stage 19 takes `GECKON_TRIAL_MODEL`, so that it can be run
+  with any of them without touching the settings.
+- Under test without a request that costs anything: each shape built from
+  one conversation with text, a picture, tool calls and results; each
+  stream read back from fragments, tool calls and usage included; over
+  real HTTP against a local stand-in; and a whole turn of the panel with
+  an edit through each.
+- Not possible here: a request to OpenAI or DeepSeek themselves. I have no
+  key for either and am not to have one. What is written follows their
+  documents as read on 2026-12-07; the first real request is the user's,
+  and the trial is the cheap way to make it.
+
+Done, 2026-12-07:
+
+| Part | What it does | Why |
+|---|---|---|
+| `src/ai/provider.rs` | Whose a model is, by its name or by `ai_provider`; for each provider its address, its path, the variable of the environment and the Keychain account its key is under, and its small model. The settings screen goes through ten known models; the file takes any name | One place that knows what differs between the three |
+| `src/ai/chat.rs` | Chat Completions for DeepSeek: the conversation turned into its messages, and its stream read back into the same blocks the panel has always kept | DeepSeek speaks nothing else natively |
+| `src/ai/responses.rs` | Responses for OpenAI: the conversation as a list of items, nothing stored on their side, reasoning handed back sealed | Its current models call tools only there |
+| `src/ai.rs` | The client carries its provider: the address, the path, the key as a bearer token, and Anthropic's own headers only for Anthropic. A stream that ends without an event that says so is an answer if the model had said why it stopped | The panel, inline edit, the changes panel and Tab ask as they did, and get the same events back |
+| Reasoning | Kept in the conversation as a block marked with whose it is, sent back to that provider and left out for any other | DeepSeek answers 400 to a tool call that comes back without its reasoning; a model changed in the middle of a conversation must not be sent another's |
+| Keys | One Keychain account per provider; the panel asks for, stores and removes the key of the provider in force and names it | A key typed for one provider is never sent to another |
+| `ai_base_url` | Taken only together with `ai_provider`, and used only for that provider | An address alone would get whichever key the model's name called for |
+| The trial | `GECKON_TRIAL_MODEL=deepseek-v4-pro scripts/trial.sh` tries a model without touching the settings; the report names the provider | The cheap way to make the first real request |
+
+Checked: 18 new tests, none of which makes a request that costs anything.
+Each shape is built from one conversation with text, a picture, two tool
+calls, their results and all three kinds of reasoning; each stream is read
+from its pieces, tool calls, usage, refusals and cut-off answers included;
+both go over real HTTP against a local stand-in, as does a whole turn of
+the panel with an edit; and the trial was rehearsed with the release build
+against a local server that speaks Chat Completions and checks every
+request it is sent (9 requests, the `fix` and `refused` jobs, nothing
+found wrong).
+
+Compared with Zed, whose sources were read for this on 2026-12-07 (its
+design in words; none of its code, which is GPL):
+
+- The same: one neutral conversation that every provider's adapter turns
+  into its own shape; Responses for OpenAI with nothing stored and the
+  reasoning sealed; Chat Completions for DeepSeek with the reasoning sent
+  back; a key from the environment before the one in the Keychain; a
+  small model per provider for the small jobs.
+- Taken from it: reading the stream leniently (reasoning under either of
+  its two names, a call with no index or no id, usage in a piece of its
+  own, an error in the middle of the stream), and the thought behind its
+  keys being tied to an address, which here became the rule for
+  `ai_base_url` above.
+- Different on purpose: Zed does not mark whose reasoning a block is, and
+  so sends Claude's thinking to DeepSeek as its own; here it is marked and
+  held back. Zed takes any ending it does not know for a finished answer;
+  here "length" is a cut-off answer and is said to be.
+- Not taken: a registry of providers each with its own list of models and
+  capabilities, and servers that only speak like OpenAI (Ollama, LM
+  Studio, OpenRouter). Three providers do not need the first; the second
+  is the next thing to add if it is asked for.
+
+Not known until a real request is made:
+
+- Whether OpenAI and DeepSeek take every field as written. The documents
+  were read; the last event of a Responses stream was not seen word for
+  word, and the code takes the items from the events before it, or from
+  the last one if they come only there.
+- How well either model works with geckon's tools and prompt, which were
+  written for Claude. The trial's report is where that shows.
+- `deepseek-v4-pro` takes no pictures; a picture sent to it is refused by
+  DeepSeek, not by geckon.
 
 ## Left out on purpose
 

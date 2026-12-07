@@ -4518,7 +4518,7 @@ impl Render for Workspace {
                         .mt_4()
                         .w(px(360.))
                         .text_size(px(12.))
-                        .child("The assistant asks for an Anthropic API key the first time it is used, and keeps it in the macOS Keychain.")
+                        .child("The assistant asks for the API key of its model's provider (Anthropic, OpenAI or DeepSeek) the first time it is used, and keeps it in the macOS Keychain.")
                 }))
                 // The folders opened lately, a click away.
                 .children((!recent.is_empty()).then(|| {

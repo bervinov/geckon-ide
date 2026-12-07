@@ -39,8 +39,15 @@ pub struct Settings {
     /// Show what a language server adds to be read with the code: the
     /// types of names, the names of parameters.
     pub inlay_hints: bool,
-    /// The model the AI panel and inline edits talk to.
+    /// The model the AI panel and inline edits talk to: one of Claude's,
+    /// OpenAI's or DeepSeek's, by its name.
     pub ai_model: String,
+    /// Whose the model is: "auto" goes by its name, and "anthropic",
+    /// "openai" or "deepseek" says it for a name that does not.
+    pub ai_provider: String,
+    /// Where that provider's requests go, if not to its own address. Empty
+    /// unless `ai_provider` names the provider whose address it is.
+    pub ai_base_url: String,
     /// Suggest how the line goes on while typing; Tab takes the suggestion.
     /// Off unless asked for, because every suggestion is a paid request.
     pub ai_completions: bool,
@@ -70,6 +77,8 @@ impl Default for Settings {
             soft_wrap: false,
             inlay_hints: true,
             ai_model: ai::MODEL.to_string(),
+            ai_provider: "auto".to_string(),
+            ai_base_url: String::new(),
             ai_completions: false,
             ai_summarise_at_tokens: SUMMARISE_AT_TOKENS,
             git_fetch_minutes: 5,
@@ -144,6 +153,21 @@ impl Settings {
         };
         text_of("font_family", &mut settings.font_family)?;
         text_of("ai_model", &mut settings.ai_model)?;
+        // These two may be left empty, which is to leave them out.
+        let any_text_of = |key: &str, target: &mut String| match &saved[key] {
+            Value::Null => Ok(()),
+            Value::String(value) => {
+                *target = value.trim().to_string();
+                Ok(())
+            }
+            _ => Err(format!("\"{key}\" must be a string")),
+        };
+        any_text_of("ai_provider", &mut settings.ai_provider)?;
+        any_text_of("ai_base_url", &mut settings.ai_base_url)?;
+        settings.ai_provider = match ai::provider::chosen(&settings.ai_provider, &settings.ai_base_url)?.0 {
+            Some(provider) => provider.key().to_string(),
+            None => "auto".to_string(),
+        };
         flag_of("format_on_save", &mut settings.format_on_save)?;
         flag_of("tidy_on_save", &mut settings.tidy_on_save)?;
         flag_of("auto_save", &mut settings.auto_save)?;
@@ -197,6 +221,8 @@ impl Settings {
             "soft_wrap": self.soft_wrap,
             "inlay_hints": self.inlay_hints,
             "ai_model": self.ai_model,
+            "ai_provider": self.ai_provider,
+            "ai_base_url": self.ai_base_url,
             "ai_completions": self.ai_completions,
             "ai_summarise_at_tokens": self.ai_summarise_at_tokens,
             "git_fetch_minutes": self.git_fetch_minutes,
@@ -235,6 +261,8 @@ impl Settings {
     /// Puts the settings in force for the whole app.
     pub fn apply(self, cx: &mut App) {
         ai::set_model(&self.ai_model);
+        // What `parse` took, this takes.
+        ai::provider::choose(&self.ai_provider, &self.ai_base_url).ok();
         theme::set(self.theme.theme(cx.window_appearance()));
         cx.set_global(self);
         cx.refresh_windows();
@@ -299,5 +327,22 @@ mod tests {
         assert_eq!(error(r#"{"font_family": ""}"#), "\"font_family\" must be a non-empty string");
         assert!(error(r#"{"theme": "neon"}"#).starts_with("\"theme\" must be one of dark, light, graphite, gecko,"));
         assert!(error(r#"{"theme": 1}"#).ends_with("contrast-light, auto"));
+    }
+
+    #[test]
+    fn the_provider_and_its_address_are_read_together() {
+        let settings = Settings::parse(r#"{"ai_model": "deepseek-v4-pro"}"#).unwrap();
+        assert_eq!((settings.ai_provider.as_str(), settings.ai_base_url.as_str()), ("auto", ""));
+        let settings = Settings::parse(r#"{"ai_model": "my-model", "ai_provider": " OpenAI ", "ai_base_url": "http://127.0.0.1:8080"}"#).unwrap();
+        assert_eq!((settings.ai_provider.as_str(), settings.ai_base_url.as_str()), ("openai", "http://127.0.0.1:8080"));
+        // Left empty is left out.
+        let settings = Settings::parse(r#"{"ai_provider": "", "ai_base_url": ""}"#).unwrap();
+        assert_eq!(settings.ai_provider, "auto");
+        assert!(Settings::parse(r#"{"ai_provider": "mistral"}"#).unwrap_err().contains("ai_provider"));
+        assert!(Settings::parse(r#"{"ai_base_url": "https://example.com"}"#).unwrap_err().contains("ai_provider"));
+        assert!(Settings::parse(r#"{"ai_provider": 3}"#).unwrap_err().contains("must be a string"));
+        // What is written out is read back the same.
+        let written = Settings::parse(&settings.to_json()).unwrap();
+        assert_eq!((written.ai_provider.as_str(), written.ai_base_url.as_str()), ("auto", ""));
     }
 }

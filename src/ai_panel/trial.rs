@@ -32,6 +32,9 @@ const VARIABLE: &str = "GECKON_TRIAL";
 const TOKENS_VARIABLE: &str = "GECKON_TRIAL_TOKENS";
 /// The jobs to do, by name with commas between, if not all of them.
 const JOBS_VARIABLE: &str = "GECKON_TRIAL_JOBS";
+/// The model to try, if not the one the settings name. Its name says whose
+/// it is, and so which key the trial needs.
+const MODEL_VARIABLE: &str = "GECKON_TRIAL_MODEL";
 /// A trial that has sent this many tokens starts no further request. Most
 /// of what is sent is read from the cache, at a fraction of the price.
 const USUAL_TOKENS: u64 = 3_000_000;
@@ -174,6 +177,11 @@ pub fn asked() -> Option<PathBuf> {
 /// Makes the usual trial in `folder`, as far as the environment does not
 /// say otherwise, writes its report there and quits geckon.
 pub fn start(folder: PathBuf, cx: &mut App) {
+    if let Some(model) = std::env::var(MODEL_VARIABLE).ok().map(|model| model.trim().to_string()).filter(|model| !model.is_empty()) {
+        crate::ai::set_model(&model);
+    }
+    let model = format!("{}, {}'s", crate::ai::model(), crate::ai::provider().name());
+    println!("The model is {model}.");
     let only = std::env::var(JOBS_VARIABLE).unwrap_or_default();
     let only: Vec<&str> = only.split(',').map(str::trim).filter(|name| !name.is_empty()).collect();
     let trial = Trial {
@@ -189,7 +197,7 @@ pub fn start(folder: PathBuf, cx: &mut App) {
     cx.spawn(async move |cx| {
         let outcomes = running.await;
         let file = folder.join("report.md");
-        match std::fs::write(&file, report(&outcomes, &crate::ai::model(), limit)) {
+        match std::fs::write(&file, report(&outcomes, &model, limit)) {
             Ok(()) => println!("The report is in {}", file.display()),
             Err(cause) => println!("The report could not be written to {}: {cause}", file.display()),
         }

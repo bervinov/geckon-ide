@@ -25,6 +25,16 @@ source tree instead:
 cargo run --release
 ```
 
+## The assistant's model
+
+The assistant talks to Anthropic's, OpenAI's or DeepSeek's models with a
+key of your own. Pick the model in the settings (Cmd-,) or name any other
+in the settings file as `ai_model`; its name says whose it is, and
+`ai_provider` says so for a name that does not. The panel asks for that
+provider's key the first time and keeps it in the macOS Keychain;
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `DEEPSEEK_API_KEY` in the
+environment works too.
+
 ## More
 
 - [ROADMAP.md](ROADMAP.md): what geckon has, what it does not have yet, and

@@ -1,8 +1,17 @@
-//! Claude API client: one streaming Messages request per chat turn.
+//! The client of the model: one streaming request per chat turn, to
+//! Anthropic, OpenAI or DeepSeek.
+//!
+//! The conversation is kept in the shape of Anthropic's Messages whoever
+//! the model belongs to; for the others it is turned into their shape on
+//! the way out and their answer is turned back (`chat`, `responses`).
 //!
 //! The request runs on its own thread with a blocking HTTP client and reports
 //! progress over a channel, so the UI thread never waits on the network.
 //! Dropping the receiver cancels the request.
+
+mod chat;
+pub mod provider;
+mod responses;
 
 use std::io::{BufRead, BufReader};
 use std::sync::RwLock;
@@ -11,6 +20,8 @@ use std::time::Duration;
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use serde_json::{Value, json};
+
+pub use provider::{KNOWN_MODELS, Provider, Wire};
 
 /// The model used unless the settings name another.
 pub const MODEL: &str = "claude-opus-5-5";
@@ -31,6 +42,12 @@ pub fn model() -> String {
     chosen.unwrap_or_else(|| MODEL.to_string())
 }
 
+/// Whose model conversations are held with: the provider the settings
+/// name, or else the one the model's name says.
+pub fn provider() -> Provider {
+    Provider::for_model(&model())
+}
+
 /// Whether a declined request can be re-run on another model by the API.
 /// The Haiku models have no such fallback, and reject the field.
 fn has_fallback(model: &str) -> bool {
@@ -38,14 +55,11 @@ fn has_fallback(model: &str) -> bool {
 }
 
 const API_VERSION: &str = "2026-10-21";
-const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 /// Lets the API re-run a request that a safety classifier declined on another model.
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 /// Required when authenticating with an OAuth token instead of an API key.
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const MAX_TOKENS: u32 = 64_000;
-/// The small, fast model that suggests how a line goes on.
-const COMPLETION_MODEL: &str = "claude-haiku-5-5";
 /// A suggestion is one line; this is room to spare.
 const COMPLETION_MAX_TOKENS: u32 = 256;
 const MAX_RETRIES: u32 = 2;
@@ -58,12 +72,13 @@ enum Credentials {
 }
 
 impl Credentials {
-    /// `ANTHROPIC_API_KEY` wins over `ANTHROPIC_AUTH_TOKEN`, as in the official SDKs.
-    fn from_env() -> Option<Self> {
+    /// The provider's key in the environment. For Anthropic
+    /// `ANTHROPIC_API_KEY` wins over `ANTHROPIC_AUTH_TOKEN`, as in the
+    /// official SDKs; the others have keys only.
+    fn from_env(provider: Provider) -> Option<Self> {
         let read = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-        read("ANTHROPIC_API_KEY")
-            .map(Self::ApiKey)
-            .or_else(|| read("ANTHROPIC_AUTH_TOKEN").map(Self::AuthToken))
+        let token = || read("ANTHROPIC_AUTH_TOKEN").filter(|_| provider == Provider::Anthropic);
+        read(provider.key_variable()).map(Self::ApiKey).or_else(|| token().map(Self::AuthToken))
     }
 }
 
@@ -197,6 +212,7 @@ impl Response {
 }
 
 pub struct Client {
+    provider: Provider,
     base_url: String,
     credentials: Credentials,
     /// Wait before the first retry; doubles on each further one.
@@ -204,17 +220,16 @@ pub struct Client {
 }
 
 impl Client {
-    /// A client for the credentials in the environment or, failing that, the
-    /// API key stored in the Keychain. `None` if there are neither.
+    /// A client for the provider of the model in force, with its
+    /// credentials from the environment or, failing that, its API key
+    /// stored in the Keychain. `None` if there are neither.
     pub fn connect() -> Option<Self> {
-        let base_url = std::env::var("ANTHROPIC_BASE_URL")
-            .ok()
-            .filter(|url| !url.is_empty())
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        let provider = provider();
         Some(Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
-            credentials: Credentials::from_env()
-                .or_else(|| crate::keychain::api_key().map(Credentials::ApiKey))?,
+            provider,
+            base_url: provider.address(),
+            credentials: Credentials::from_env(provider)
+                .or_else(|| crate::keychain::api_key(provider).map(Credentials::ApiKey))?,
             retry_delay: Duration::from_secs(1),
         })
     }
@@ -228,32 +243,45 @@ impl Client {
         tools: &[Value],
         messages: &[Value],
     ) -> UnboundedReceiver<StreamEvent> {
-        // Tool inputs stream as they are written only against the real API: a
-        // proxy behind a custom base URL may reject the field.
-        let eager_tool_input = self.base_url == DEFAULT_BASE_URL;
-        self.start(request_body(system, tools, messages, eager_tool_input))
+        let model = model();
+        self.start(match self.provider.wire() {
+            Wire::Messages => {
+                // Tool inputs stream as they are written only against the real
+                // API: a proxy behind a custom base URL may reject the field.
+                let eager_tool_input = self.base_url == self.provider.usual_address();
+                request_body(system, tools, messages, eager_tool_input)
+            }
+            Wire::ChatCompletions => chat::body(&model, system, tools, messages),
+            Wire::Responses => responses::body(&model, system, tools, messages),
+        })
     }
 
     /// Asks the small model for a short completion of `prompt`. It answers
     /// at once, without reasoning first: a suggestion that comes late is of
     /// no use.
     pub fn complete(&self, system: &str, prompt: &str) -> UnboundedReceiver<StreamEvent> {
-        self.start(json!({
-            "model": COMPLETION_MODEL,
-            "max_tokens": COMPLETION_MAX_TOKENS,
-            "stream": true,
-            "thinking": {"type": "disabled"},
-            "output_config": {"effort": "low"},
-            "system": system,
-            "messages": [{"role": "user", "content": prompt}],
-        }))
+        let model = self.provider.small_model();
+        self.start(match self.provider.wire() {
+            Wire::Messages => json!({
+                "model": model,
+                "max_tokens": COMPLETION_MAX_TOKENS,
+                "stream": true,
+                "thinking": {"type": "disabled"},
+                "output_config": {"effort": "low"},
+                "system": system,
+                "messages": [{"role": "user", "content": prompt}],
+            }),
+            Wire::ChatCompletions => chat::short_body(model, system, prompt, COMPLETION_MAX_TOKENS),
+            Wire::Responses => responses::short_body(model, system, prompt, COMPLETION_MAX_TOKENS),
+        })
     }
 
     /// Sends a request body on a thread of its own and streams the answer.
     fn start(&self, body: Value) -> UnboundedReceiver<StreamEvent> {
         let (sender, receiver) = unbounded();
         let request = Request {
-            url: format!("{}/v1/messages", self.base_url),
+            provider: self.provider,
+            url: format!("{}{}", self.base_url, self.provider.path()),
             credentials: self.credentials.clone(),
             retry_delay: self.retry_delay,
             body: body.to_string(),
@@ -300,7 +328,7 @@ fn request_body(system: &str, tools: &[Value], messages: &[Value], eager_tool_in
         // Caches the conversation so far; each turn only pays for what is new.
         "cache_control": {"type": "ephemeral"},
         "system": system,
-        "messages": messages,
+        "messages": own_blocks(messages),
     });
     if has_fallback(&model) {
         body["fallbacks"] = json!("default");
@@ -312,7 +340,40 @@ fn request_body(system: &str, tools: &[Value], messages: &[Value], eager_tool_in
     body
 }
 
+/// The conversation with only what Claude can be sent: the reasoning of
+/// another provider's model, kept in case the conversation goes back to
+/// it, is left out, and so is a turn that held nothing else.
+fn own_blocks(messages: &[Value]) -> Vec<Value> {
+    let foreign = |block: &Value| block["type"] == chat::REASONING;
+    let mut own = Vec::new();
+    for message in messages {
+        let Some(blocks) = message["content"].as_array().filter(|blocks| blocks.iter().any(|block| foreign(block) || block.get("phase").is_some())) else {
+            own.push(message.clone());
+            continue;
+        };
+        let kept: Vec<Value> = blocks
+            .iter()
+            .filter(|block| !foreign(block))
+            .cloned()
+            .map(|mut block| {
+                // OpenAI's note of whether words were a remark or the answer.
+                if let Some(fields) = block.as_object_mut() {
+                    fields.remove("phase");
+                }
+                block
+            })
+            .collect();
+        if !kept.is_empty() {
+            let mut message = message.clone();
+            message["content"] = json!(kept);
+            own.push(message);
+        }
+    }
+    own
+}
+
 struct Request {
+    provider: Provider,
     url: String,
     credentials: Credentials,
     retry_delay: Duration,
@@ -383,14 +444,20 @@ impl Request {
         };
 
         let reader = BufReader::new(response.into_body().into_reader());
-        read_stream(reader, |event| sender.unbounded_send(event).is_ok());
+        read_stream(reader, self.provider.wire(), |event| sender.unbounded_send(event).is_ok());
     }
 
     fn send(&self, agent: &ureq::Agent) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-        let request = agent
-            .post(&self.url)
-            .header("content-type", "application/json")
-            .header("anthropic-version", API_VERSION);
+        let request = agent.post(&self.url).header("content-type", "application/json");
+        let key = match (self.provider, &self.credentials) {
+            (Provider::Anthropic, _) => None,
+            (_, Credentials::ApiKey(key) | Credentials::AuthToken(key)) => Some(key),
+        };
+        // The others take the key as a bearer token, and nothing else.
+        if let Some(key) = key {
+            return request.header("authorization", format!("Bearer {key}")).send(self.body.as_str());
+        }
+        let request = request.header("anthropic-version", API_VERSION);
         // Each beta feature in use has to be announced.
         let mut betas = Vec::new();
         if self.body.contains("\"fallbacks\"") {
@@ -422,16 +489,57 @@ fn describe_http_error(status: u16, body: &str) -> String {
         .ok()
         .map(|body| body["error"].clone())
         .unwrap_or_default();
-    match (error["type"].as_str(), error["message"].as_str()) {
+    // Anthropic names the kind of error in `type`; some others only in `code`.
+    let kind = error["type"].as_str().or(error["code"].as_str()).filter(|kind| !kind.is_empty());
+    match (kind, error["message"].as_str()) {
         (Some(kind), Some(message)) => format!("API error {status} ({kind}): {message}"),
+        (None, Some(message)) => format!("API error {status}: {message}"),
         _ => format!("API error {status}"),
+    }
+}
+
+/// Puts the answer together from the events of the stream, in whichever
+/// of the three shapes it comes.
+enum Builder {
+    Messages(ResponseBuilder),
+    Chat(chat::Builder),
+    Responses(responses::Builder),
+}
+
+impl Builder {
+    fn of(wire: Wire) -> Self {
+        match wire {
+            Wire::Messages => Self::Messages(ResponseBuilder::default()),
+            Wire::ChatCompletions => Self::Chat(chat::Builder::default()),
+            Wire::Responses => Self::Responses(responses::Builder::default()),
+        }
+    }
+
+    /// Takes in the data of one event and returns what the UI should hear
+    /// about it, if anything.
+    fn apply(&mut self, data: &str) -> Option<StreamEvent> {
+        match self {
+            Self::Messages(builder) => builder.apply(&serde_json::from_str::<Value>(data).ok()?),
+            Self::Chat(builder) => builder.apply(data),
+            Self::Responses(builder) => builder.apply(data),
+        }
+    }
+
+    /// The answer, if the stream ended having said all of one without an
+    /// event that says so.
+    fn close(&mut self) -> Option<StreamEvent> {
+        match self {
+            Self::Messages(_) => None,
+            Self::Chat(builder) => builder.close(),
+            Self::Responses(builder) => builder.close(),
+        }
     }
 }
 
 /// Reads server-sent events until the response ends. `emit` returns false
 /// once nobody is listening, which stops the read.
-fn read_stream(reader: impl BufRead, mut emit: impl FnMut(StreamEvent) -> bool) {
-    let mut builder = ResponseBuilder::default();
+fn read_stream(reader: impl BufRead, wire: Wire, mut emit: impl FnMut(StreamEvent) -> bool) {
+    let mut builder = Builder::of(wire);
     let mut data = String::new();
     for line in reader.lines() {
         let line = match line {
@@ -454,21 +562,22 @@ fn read_stream(reader: impl BufRead, mut emit: impl FnMut(StreamEvent) -> bool) 
         if !line.is_empty() || data.is_empty() {
             continue;
         }
-        let event = serde_json::from_str::<Value>(&data);
+        let update = builder.apply(&data);
         data.clear();
-        let Ok(event) = event else {
-            continue;
-        };
-        if let Some(update) = builder.apply(&event) {
+        if let Some(update) = update {
             let last = matches!(update, StreamEvent::Done(_) | StreamEvent::Failed(_));
             if !emit(update) || last {
                 return;
             }
         }
     }
-    emit(StreamEvent::Failed(
-        "The connection closed before the response finished.".into(),
-    ));
+    // An event the stream ended in the middle of may still be the last one.
+    let unfinished = Some(data).filter(|data| !data.is_empty()).and_then(|data| builder.apply(&data));
+    let ended = match unfinished {
+        Some(update) if matches!(update, StreamEvent::Done(_) | StreamEvent::Failed(_)) => Some(update),
+        _ => builder.close(),
+    };
+    emit(ended.unwrap_or_else(|| StreamEvent::Failed("The connection closed before the response finished.".into())));
 }
 
 /// Rebuilds the response's content blocks from stream events.
@@ -590,7 +699,7 @@ pub mod testing {
     use std::thread;
     use std::time::Duration;
 
-    use super::{Client, Credentials};
+    use super::{Client, Credentials, Provider};
 
     /// Serves canned HTTP responses on a local port, one per connection, and
     /// returns the requests it received.
@@ -666,8 +775,73 @@ pub mod testing {
         http_response("200 OK", "text/event-stream", &body)
     }
 
+    fn sse(events: &[serde_json::Value], ends: &str) -> String {
+        let body: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+        http_response("200 OK", "text/event-stream", &format!("{body}{ends}"))
+    }
+
+    /// As `text_response`, from a server that speaks Chat Completions.
+    pub fn chat_text_response(text: &str) -> String {
+        let events = [
+            serde_json::json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": null}]}),
+            serde_json::json!({"choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 5, "prompt_cache_hit_tokens": 60}}),
+        ];
+        sse(&events, "data: [DONE]\n\n")
+    }
+
+    /// As `tool_response`, from a server that speaks Chat Completions; the
+    /// model reasons first, as DeepSeek's do.
+    pub fn chat_tool_response(id: &str, name: &str, input: serde_json::Value) -> String {
+        let call = |function: serde_json::Value| serde_json::json!({"choices": [{"index": 0, "delta": {"tool_calls": [function]}, "finish_reason": null}]});
+        let events = [
+            serde_json::json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": null, "reasoning_content": "It needs "}, "finish_reason": null}]}),
+            serde_json::json!({"choices": [{"index": 0, "delta": {"reasoning_content": "a tool."}, "finish_reason": null}]}),
+            call(serde_json::json!({"index": 0, "id": id, "type": "function", "function": {"name": name, "arguments": ""}})),
+            call(serde_json::json!({"index": 0, "function": {"arguments": input.to_string()}})),
+            serde_json::json!({"choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20}}),
+        ];
+        sse(&events, "data: [DONE]\n\n")
+    }
+
+    /// As `text_response`, from a server that speaks Responses.
+    pub fn responses_text_response(text: &str) -> String {
+        let said = serde_json::json!({"type": "message", "id": "msg_1", "role": "assistant", "content": [{"type": "output_text", "text": text}]});
+        let events = [
+            serde_json::json!({"type": "response.created", "response": {"id": "resp_1"}}),
+            serde_json::json!({"type": "response.output_text.delta", "output_index": 0, "delta": text}),
+            serde_json::json!({"type": "response.output_item.done", "output_index": 0, "item": said}),
+            serde_json::json!({"type": "response.completed", "response": {"id": "resp_1",
+                "usage": {"input_tokens": 100, "input_tokens_details": {"cached_tokens": 60}, "output_tokens": 5}}}),
+        ];
+        sse(&events, "")
+    }
+
+    /// As `tool_response`, from a server that speaks Responses; the model
+    /// reasons first and hands its reasoning over sealed.
+    pub fn responses_tool_response(id: &str, name: &str, input: serde_json::Value) -> String {
+        let reasoning = serde_json::json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "sealed"});
+        let call = serde_json::json!({"type": "function_call", "id": "fc_1", "call_id": id, "name": name, "arguments": input.to_string()});
+        let events = [
+            serde_json::json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "summary": []}}),
+            serde_json::json!({"type": "response.output_item.done", "output_index": 0, "item": reasoning}),
+            serde_json::json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "call_id": id, "name": name, "arguments": ""}}),
+            serde_json::json!({"type": "response.function_call_arguments.delta", "output_index": 1, "delta": input.to_string()}),
+            serde_json::json!({"type": "response.output_item.done", "output_index": 1, "item": call}),
+            serde_json::json!({"type": "response.completed", "response": {"id": "resp_1", "usage": {"input_tokens": 100, "output_tokens": 20}}}),
+        ];
+        sse(&events, "")
+    }
+
     pub fn test_client(base_url: String) -> Client {
+        test_client_of(Provider::Anthropic, base_url)
+    }
+
+    /// A client that speaks to the stand-in as it would to `provider`.
+    pub fn test_client_of(provider: Provider, base_url: String) -> Client {
         Client {
+            provider,
             base_url,
             credentials: Credentials::ApiKey("test-key".into()),
             retry_delay: Duration::from_millis(10),
@@ -679,7 +853,7 @@ pub mod testing {
 mod tests {
     use futures::StreamExt;
 
-    use super::testing::{http_response, serve, test_client};
+    use super::testing::{chat_text_response, chat_tool_response, http_response, responses_text_response, responses_tool_response, serve, test_client, test_client_of};
     use super::*;
 
     const ANSWER: &str = concat!(
@@ -709,7 +883,7 @@ mod tests {
 
     fn collect(stream: &str) -> Vec<StreamEvent> {
         let mut events = Vec::new();
-        read_stream(stream.as_bytes(), |event| {
+        read_stream(stream.as_bytes(), Wire::Messages, |event| {
             events.push(event);
             true
         });
@@ -819,7 +993,7 @@ mod tests {
     #[test]
     fn reading_stops_when_nobody_listens() {
         let mut seen = 0;
-        read_stream(ANSWER.as_bytes(), |_| {
+        read_stream(ANSWER.as_bytes(), Wire::Messages, |_| {
             seen += 1;
             false
         });
@@ -880,6 +1054,12 @@ mod tests {
             "API error 401 (authentication_error): invalid x-api-key"
         );
         assert_eq!(describe_http_error(502, "<html>"), "API error 502");
+        // As OpenAI and DeepSeek write theirs, with or without a kind.
+        let body = r#"{"error":{"message":"Incorrect API key provided.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}"#;
+        assert_eq!(describe_http_error(401, body), "API error 401 (invalid_request_error): Incorrect API key provided.");
+        let body = r#"{"error":{"message":"Insufficient Balance","type":null,"code":"insufficient_balance"}}"#;
+        assert_eq!(describe_http_error(402, body), "API error 402 (insufficient_balance): Insufficient Balance");
+        assert_eq!(describe_http_error(400, r#"{"error":{"message":"Bad request"}}"#), "API error 400: Bad request");
     }
 
     #[test]
@@ -905,6 +1085,164 @@ mod tests {
         assert_eq!(body["messages"], json!(messages));
         // A custom base URL may be a proxy, so the tool is sent without eager streaming.
         assert_eq!(body["tools"], json!(tools));
+    }
+
+    /// What the stand-in was sent: the headers in small letters, and the body.
+    fn sent(request: &str) -> (String, Value) {
+        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+        (headers.to_lowercase(), serde_json::from_str(body).unwrap())
+    }
+
+    #[test]
+    fn a_request_to_deepseek_is_a_chat_completion() {
+        let (url, server) = serve(vec![chat_tool_response("call_1", "edit_file", json!({"old_text": "a", "new_text": "b"})), chat_text_response("Done.")]);
+        let client = test_client_of(Provider::DeepSeek, url);
+        let tools = [json!({"name": "edit_file", "description": "Edits.", "input_schema": {"type": "object"}})];
+        let mut messages = vec![json!({"role": "user", "content": "Change a to b"})];
+        let events: Vec<StreamEvent> = futures::executor::block_on(client.stream("Be brief.", &tools, &messages).collect());
+        assert_eq!(events[..2], [StreamEvent::Thinking, StreamEvent::CallingTool]);
+        let Some(StreamEvent::Done(response)) = events.last() else {
+            panic!("{events:?}");
+        };
+        assert!(response.wants_tools());
+        assert_eq!(response.tool_calls()[0].input, Ok(json!({"old_text": "a", "new_text": "b"})));
+        assert_eq!(response.usage, Usage { input: 100, cache_read: 0, cache_write: 0, output: 20 });
+
+        // The turn goes on as it would with Claude: the call, then its result.
+        messages.push(json!({"role": "assistant", "content": response.replay_content()}));
+        messages.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "Applied.", "is_error": false}]}));
+        let events: Vec<StreamEvent> = futures::executor::block_on(client.stream("Be brief.", &tools, &messages).collect());
+        assert_eq!(events[0], StreamEvent::Text("Done.".into()));
+        let Some(StreamEvent::Done(response)) = events.last() else {
+            panic!("{events:?}");
+        };
+        assert!(response.is_complete());
+        assert_eq!(response.usage, Usage { input: 40, cache_read: 60, cache_write: 0, output: 5 });
+
+        let requests = server.join().unwrap();
+        let (headers, body) = sent(&requests[1]);
+        assert!(headers.starts_with("post /chat/completions "));
+        assert!(headers.contains("authorization: bearer test-key"));
+        // Nothing that is only Anthropic's goes to another provider.
+        assert!(!headers.contains("x-api-key") && !headers.contains("anthropic"));
+        assert_eq!(body["tools"][0]["function"]["name"], "edit_file");
+        assert_eq!(body["messages"], json!([
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Change a to b"},
+            {"role": "assistant", "content": null, "reasoning_content": "It needs a tool.",
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "edit_file", "arguments": "{\"old_text\":\"a\",\"new_text\":\"b\"}"}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "Applied."},
+        ]));
+        for field in ["system", "thinking", "cache_control", "fallbacks", "max_tokens"] {
+            assert!(body.get(field).is_none(), "{field}");
+        }
+    }
+
+    #[test]
+    fn a_request_to_openai_is_a_response() {
+        let (url, server) = serve(vec![responses_tool_response("call_1", "edit_file", json!({"old_text": "a", "new_text": "b"})), responses_text_response("Done.")]);
+        let client = test_client_of(Provider::OpenAi, url);
+        let tools = [json!({"name": "edit_file", "description": "Edits.", "input_schema": {"type": "object"}})];
+        let mut messages = vec![json!({"role": "user", "content": "Change a to b"})];
+        let events: Vec<StreamEvent> = futures::executor::block_on(client.stream("Be brief.", &tools, &messages).collect());
+        assert_eq!(events[..2], [StreamEvent::Thinking, StreamEvent::CallingTool]);
+        let Some(StreamEvent::Done(response)) = events.last() else {
+            panic!("{events:?}");
+        };
+        assert!(response.wants_tools());
+        assert_eq!(response.tool_calls()[0].input, Ok(json!({"old_text": "a", "new_text": "b"})));
+
+        messages.push(json!({"role": "assistant", "content": response.replay_content()}));
+        messages.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "Applied.", "is_error": false}]}));
+        let events: Vec<StreamEvent> = futures::executor::block_on(client.stream("Be brief.", &tools, &messages).collect());
+        assert_eq!(events[0], StreamEvent::Text("Done.".into()));
+        let Some(StreamEvent::Done(response)) = events.last() else {
+            panic!("{events:?}");
+        };
+        assert!(response.is_complete());
+        assert_eq!(response.usage, Usage { input: 40, cache_read: 60, cache_write: 0, output: 5 });
+
+        let requests = server.join().unwrap();
+        let (headers, body) = sent(&requests[1]);
+        assert!(headers.starts_with("post /v1/responses "));
+        assert!(headers.contains("authorization: bearer test-key"));
+        assert!(!headers.contains("x-api-key") && !headers.contains("anthropic"));
+        assert_eq!(body["instructions"], "Be brief.");
+        assert_eq!(body["store"], false);
+        assert_eq!(body["tools"][0]["name"], "edit_file");
+        assert_eq!(body["input"], json!([
+            {"role": "user", "content": [{"type": "input_text", "text": "Change a to b"}]},
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "sealed"},
+            {"type": "function_call", "call_id": "call_1", "name": "edit_file", "arguments": "{\"old_text\":\"a\",\"new_text\":\"b\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "Applied."},
+        ]));
+        for field in ["system", "messages", "thinking", "cache_control", "fallbacks", "max_tokens"] {
+            assert!(body.get(field).is_none(), "{field}");
+        }
+    }
+
+    #[test]
+    fn a_suggestion_is_asked_of_each_providers_small_model() {
+        for (provider, answer, path, model) in [
+            (Provider::Anthropic, testing::text_response("in()"), "/v1/messages", "claude-haiku-5-5"),
+            (Provider::DeepSeek, chat_text_response("in()"), "/chat/completions", "deepseek-flash"),
+            (Provider::OpenAi, responses_text_response("in()"), "/v1/responses", "gpt-6-luna"),
+        ] {
+            let (url, server) = serve(vec![answer]);
+            let events: Vec<StreamEvent> = futures::executor::block_on(test_client_of(provider, url).complete("Go on.", "fn ma").collect());
+            assert_eq!(events[0], StreamEvent::Text("in()".into()), "{provider:?}");
+            assert!(matches!(events.last(), Some(StreamEvent::Done(response)) if response.is_complete()), "{provider:?}");
+            let (headers, body) = sent(&server.join().unwrap()[0]);
+            assert!(headers.starts_with(&format!("post {path} ")), "{provider:?}");
+            assert_eq!(body["model"], model);
+            // None of them is to think before a suggestion.
+            let unthinking = body["thinking"]["type"] == "disabled" || body["reasoning"]["effort"] == "none";
+            assert!(unthinking, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn another_providers_reasoning_is_not_sent_to_claude() {
+        let messages = [
+            json!({"role": "user", "content": "Hi"}),
+            json!({"role": "assistant", "content": [
+                {"type": "reasoning", "of": "deepseek", "text": "Hm."},
+                {"type": "reasoning", "of": "openai", "item": {"type": "reasoning", "id": "rs_1"}},
+                {"type": "text", "text": "Hello.", "phase": "final_answer"},
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+            ]}),
+            // A turn of nothing but another's reasoning is left out whole.
+            json!({"role": "assistant", "content": [{"type": "reasoning", "of": "deepseek", "text": "Hm."}]}),
+            json!({"role": "user", "content": [{"type": "text", "text": "Bye"}]}),
+        ];
+        let body = request_body("", &[], &messages, false);
+        assert_eq!(body["messages"], json!([
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": [{"type": "text", "text": "Hello."}, {"type": "thinking", "thinking": "", "signature": "sig"}]},
+            {"role": "user", "content": [{"type": "text", "text": "Bye"}]},
+        ]));
+    }
+
+    #[test]
+    fn a_chat_completion_may_end_without_its_last_line() {
+        let ended = |stream: &str| {
+            let mut events = Vec::new();
+            read_stream(stream.as_bytes(), Wire::ChatCompletions, |event| {
+                events.push(event);
+                true
+            });
+            events
+        };
+        let said = r#"data: {"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#;
+        // With the line that says it is done, without it, and cut off in the middle of it.
+        for stream in [format!("{said}\n\ndata: [DONE]\n\n"), format!("{said}\n\n"), format!("{said}\n\ndata: [DONE]")] {
+            let events = ended(&stream);
+            assert_eq!(events[0], StreamEvent::Text("Hi".into()));
+            assert!(matches!(&events[1..], [StreamEvent::Done(response)] if response.is_complete()), "{stream}");
+        }
+        // Cut off before the model said it had finished, it is no answer.
+        let cut = ended("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\n");
+        assert_eq!(cut.last(), Some(&StreamEvent::Failed("The connection closed before the response finished.".into())));
     }
 
     #[test]
